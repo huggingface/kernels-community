@@ -27,10 +27,8 @@ parameter at all. A frozen quantized base with trainable high-precision adapters
 (QLoRA) is therefore the shape this serves, and the only gradient it needs is the one that flows
 THROUGH the weight to whatever precedes it.
 
-Block-FP8 and per-tensor formats reach that product on the forward kernel via transposed views
-(their scale grids subdivide both axes). MX/NVFP4 cannot be reoriented by a view — group scales
-bind to K and packed E2M1 packs along K — so they contract N against the weight's natural (N, K)
-tile, dequantized per-tile in-register; see ``backward.py``. Either way the FORWARD-oriented
+dY stays in the activation dtype, as QLoRA's backward runs it: every format contracts N against the
+weight's own (N, K) tile, decoded in registers. Nothing is re-quantized, dY included, and the FORWARD-oriented
 weight is the only copy that exists.
 
 ── the gradient products ──
@@ -70,6 +68,7 @@ import triton.language as tl
 from .autotune import bayesian_autotune
 from ._ops import add_op_namespace_prefix
 from .compat import (
+    clone_config,
     compile_time_only_triton_op,
     compile_time_only_triton_wrap,
     device_context,
@@ -79,7 +78,7 @@ from .compat import (
 )
 from .descriptors import maybe_descriptor, rebind_dgrad_descriptors, rebind_dgrad_grouped_descriptors, weight_descriptor
 from . import batched, grouped, matmul, moe
-from .matmul import SPLIT_K_VALUES, matmul_2d, split_k_reduce, split_k_workspace
+from .matmul import DENSE_GROUP_SIZES_M, SPLIT_K_VALUES, split_k_reduce, split_k_workspace
 from .pruners import (
     PATH_ANCHOR_AXES,
     block_within_dim_pruner,
@@ -87,17 +86,22 @@ from .pruners import (
     descriptor_support_pruner,
     dgrad_grouped_warps_pruner,
     compose_pruners,
+    group_size_m_pruner,
+    k_slices_pruner,
+    swap_max_m_pruner,
     int_split_k_pruner,
     smem_pruner,
     warp_spec_compile_guard_pruner,
     warp_spec_small_act_box_pruner,
+    dgrad_subtile_pruner,
 )
 from .formats import global_scale_stride, normalize_global_scale, ue8m0_as_uint8
 from .swizzle import unswizzle_mx_scales
 from .quant import e2m1_cols_to_bf16, e2m1_cols_to_f32
 from .loading.scales import decode_group_scale
-from .mma import int_dequant_tile
-from .loading.tiles import load_grouped_act_tile, operand_tile_ptrs
+from .epilogue import acc_init
+from .mma import int_dequant_tile, k_slices_sum, plain_dot
+from .loading.tiles import load_grouped_act_tile, operand_tile_ptrs, swizzle_offsets
 from .norm import norm_column_factor
 from .scheduling import build_tile_layout, is_off_rank, resolve_grouped_tile
 
@@ -151,11 +155,13 @@ def _dgrad_weight_tile(
     Materializing the broadcast first and reshaping it does not lower — the same trap
     ``mx_weight_upcast`` documents.
 
-    ``OUT_DTYPE`` picks the arm, and both are this codebase's measured verdicts:
-    bf16 for the MMA consumers (exact — E2M1/E4M3 codes and power-of-two UE8M0 scales all fit in
-    bf16, and the multiply is a cheap exponent shift), fp32 for the scalar reduce, which widens
-    anyway and for which the bf16/E4M3 hop is pure cost. Single return; only the taken arm
-    compiles."""
+    ``OUT_DTYPE`` picks the arm:
+    - bf16 for the MMA consumers, multiplied in bf16 where that is exact (E2M1 x E4M3 is at most 6 significant bits,
+      and power-of-two UE8M0 scales only shift the exponent);
+    - an fp32 scale (block / per-tensor FP8) times an E4M3 value is not exact in bf16, so that product is taken in fp32
+      and rounded once, as a bf16 dequantize of the weight would;
+    - fp32 for the scalar reduce, which widens anyway.
+    Single return; only the taken arm compiles."""
     TILE_GROUP: tl.constexpr = (
         SCALE_GROUP_K if SCALE_GROUP_K < BLOCK_SIZE_K else BLOCK_SIZE_K
     )  # a group wider than the tile
@@ -165,7 +171,10 @@ def _dgrad_weight_tile(
     elif OUT_DTYPE == tl.float32:  # scalar-reduce arm: unpack straight to fp32, no narrow hop
         vals = e2m1_cols_to_f32(w) if w.dtype == tl.uint8 else w.to(tl.float32)
         sc = decode_group_scale(w_scale).to(tl.float32)[:, :, None]
-    else:  # MMA arm: dequantize in bf16, exactly as the forward's weight upcast does
+    elif w_scale.dtype == tl.float32:  # MMA arm, fp32 scale: one rounding, in the final cast
+        vals = w.to(tl.float32)
+        sc = w_scale[:, :, None]
+    else:  # MMA arm: dequantize in bf16, exact for these scales
         vals = e2m1_cols_to_bf16(w) if w.dtype == tl.uint8 else w.to(tl.bfloat16)
         sc = decode_group_scale(w_scale).to(tl.bfloat16)[:, :, None]
     if w_scale is not None:
@@ -180,6 +189,75 @@ def _dgrad_scale_cols(pid_k, K, BLOCK_SIZE_K: tl.constexpr, SCALE_GROUP_K: tl.co
     TILE_GROUP: tl.constexpr = SCALE_GROUP_K if SCALE_GROUP_K < BLOCK_SIZE_K else BLOCK_SIZE_K
     starts = pid_k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K // TILE_GROUP) * TILE_GROUP
     return tl.minimum(starts // SCALE_GROUP_K, K // SCALE_GROUP_K - 1)
+
+
+@triton.jit
+def _dgrad_mma_step(
+    accumulator,
+    dy_ptrs,
+    a_descriptor,
+    a_row0,
+    a_mask,
+    a_rows,
+    b_ptrs,
+    b_descriptor,
+    b_row0,
+    n_off,
+    kb_off,
+    bs_ptrs,
+    bz_ptrs,
+    divisor,
+    stride_a_n,
+    stride_b_n,
+    stride_bs_n,
+    stride_bz_n,
+    SCALE_GROUP_K: tl.constexpr,
+    SCALE_ROW_DIV: tl.constexpr,
+    WEIGHT_VALUES_PER_BYTE: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    A_MEMORY_MODE: tl.constexpr,
+    B_MEMORY_MODE: tl.constexpr,
+    A_GATHER: tl.constexpr,
+    B_GROUPED: tl.constexpr,
+    INT_BITS: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+    K_SLICES: tl.constexpr,
+    N_SUBTILES: tl.constexpr,
+):
+    """One N step of the dgrad MMA loop (2D and grouped), as ``N_SUBTILES`` sub-steps of ``BN / N_SUBTILES`` rows.
+    - Triton stages a register-decoded MMA operand through ONE shared buffer, so with a single sub-step the next
+      decode waits for the MMA still reading it; a buffer per sub-step lets one decode overlap the other's MMA.
+    - A sub-step's pointers are a constant offset from the step's; ``SCALE_ROW_DIV`` and the sub-tile are powers
+      of two, so its scale rows are a whole-row shift."""
+    BN_SUB: tl.constexpr = BLOCK_SIZE_N // N_SUBTILES
+    for h in tl.static_range(N_SUBTILES):
+        sub_off = n_off + h * BN_SUB
+        dy = load_grouped_act_tile(
+            dy_ptrs + h * BN_SUB * stride_a_n, a_descriptor, a_row0, sub_off, a_mask, a_rows, A_MEMORY_MODE, A_GATHER
+        )
+        # the tile the reduction wants is the weight's NATURAL layout: n leads, k contiguous
+        w = _dgrad_load_weight(
+            b_ptrs + h * BN_SUB * stride_b_n,
+            b_descriptor,
+            b_row0,
+            sub_off,
+            kb_off,
+            BN_SUB,
+            BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE,
+            B_MEMORY_MODE,
+            B_GROUPED,
+        )
+        w_scale = tl.load(bs_ptrs + (h * BN_SUB // SCALE_ROW_DIV) * stride_bs_n) if bs_ptrs is not None else None
+        if INT_BITS:
+            w_zero = tl.load(bz_ptrs + h * BN_SUB * stride_bz_n) if bz_ptrs is not None else None
+            w_tile = _dgrad_int_tile(w, w_scale, w_zero, divisor, BLOCK_SIZE_K, SCALE_GROUP_K, INT_BITS, dy.dtype)
+        else:
+            dy = dy.to(tl.bfloat16)
+            w_tile = _dgrad_weight_tile(w, w_scale, BN_SUB, BLOCK_SIZE_K, SCALE_GROUP_K, tl.bfloat16)
+        # the tile is [BN (reduced), BK (out)]; swapped, plain_dot takes the weight as the [out, reduced] lhs
+        accumulator = plain_dot(accumulator, dy, tl.trans(w_tile) if SWAP_AB else w_tile, SWAP_AB, K_SLICES)
+    return accumulator
 
 
 @triton.jit
@@ -212,10 +290,16 @@ DGRAD_SPLIT_MIN_BLOCK = 16
 DGRAD_SPLIT_MAX_BLOCK_K = 512
 
 
+def _with_dgrad_step_axes(configs):
+    """``configs`` plus a ``N_SUBTILES=2`` copy of each warp-specialized one: only a warp-specialized loop overlaps
+    one sub-step's decode with the other's MMA (``dgrad_subtile_pruner``), so the axis is not crossed elsewhere."""
+    return configs + [clone_config(c, N_SUBTILES=2) for c in configs if c.kwargs.get("WARP_SPEC")]
+
+
 def _dgrad_2d_configs():
     """The plain-dot grid, plus decode tiles splitting the N reduction: the output is only ``M x K``, so at decode a
     ``K=2048`` dgrad runs 16 programs that each stream all of N (7168x2048 block FP8, M=1, B200: 48us unsplit)."""
-    configs = get_accelerator_autotuning_configs(
+    base = get_accelerator_autotuning_configs(
         tune_block_nk=True,
         tune_block_m=True,
         warp_spec=True,
@@ -223,8 +307,36 @@ def _dgrad_2d_configs():
         b_memory_modes=("descriptor", "pointer"),
         pre_hook=rebind_dgrad_descriptors,
     )
-    decode = [c for c in configs if c.kwargs["BLOCK_SIZE_M"] <= DGRAD_SPLIT_MAX_BLOCK_M and not c.kwargs["WARP_SPEC"]]
-    return configs + split_k_autotuning_configs(SPLIT_K_VALUES, decode)
+    # Each axis is added to the tiles it serves, never crossed over the whole grid:
+    # - the forward's grouped tile order (GROUP_SIZE_M) on the prefill tiles;
+    # - decode as the forward runs it, from the small unspecialized tiles: output columns on the MMA M (SWAP_AB, a
+    #   1-16 token tile) or warps splitting the reduction (K_SLICES);
+    # - BM=256 output tiles: each register-decoded weight tile feeds twice the dY rows, halving the re-decodes a
+    #   prefill pays (INT4 4096x4096 M=1024, B200: 84 -> 53us at BM=256 BN=128 BK=128, warp-specialized, 2 stages).
+    small = [c for c in base if c.kwargs["BLOCK_SIZE_M"] == 16 and not c.kwargs["WARP_SPEC"]]
+    ordered = [
+        clone_config(c, GROUP_SIZE_M=g)
+        for c in base
+        if c.kwargs["BLOCK_SIZE_M"] >= 64
+        for g in DENSE_GROUP_SIZES_M
+        if g is not None
+    ]
+    swapped = [clone_config(c, SWAP_AB=True, BLOCK_SIZE_M=bm) for c in small for bm in (1, 2, 4, 8, 16)]
+    sliced = [clone_config(c, K_SLICES=s) for c in small for s in (2, 4)]
+    wide = [
+        clone_config(c, BLOCK_SIZE_M=256)
+        for c in base
+        if c.kwargs["BLOCK_SIZE_M"] == 128
+        and c.kwargs["BLOCK_SIZE_N"] <= 128
+        and c.kwargs["BLOCK_SIZE_K"] <= 128
+        and c.num_warps in (4, 8)
+    ]
+    decode = [
+        c for c in base + swapped if c.kwargs["BLOCK_SIZE_M"] <= DGRAD_SPLIT_MAX_BLOCK_M and not c.kwargs["WARP_SPEC"]
+    ]
+    return _with_dgrad_step_axes(base + ordered + swapped + sliced + wide) + split_k_autotuning_configs(
+        SPLIT_K_VALUES, decode
+    )
 
 
 @bayesian_autotune(
@@ -247,8 +359,12 @@ def _dgrad_2d_configs():
                 or a.get("SCALE_GROUP_K", 1) % c.kwargs["BLOCK_SIZE_K"] == 0
             ),
             int_split_k_pruner("M", DGRAD_SPLIT_MAX_M, dim="N", tile="BLOCK_SIZE_N"),
+            group_size_m_pruner(),
+            swap_max_m_pruner("M", max_m=16),
+            k_slices_pruner(reduce_tile="BLOCK_SIZE_N", out_tile="BLOCK_SIZE_K"),
             warp_spec_compile_guard_pruner(),
             warp_spec_small_act_box_pruner(),
+            dgrad_subtile_pruner(),
             descriptor_support_pruner(),
             smem_pruner("BLOCK_SIZE_K"),
         )
@@ -294,11 +410,16 @@ def dgrad_matmul_2d_kernel(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     WARP_SPEC: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr = None,
+    SWAP_AB: tl.constexpr = False,  # decode: the output columns on the MMA M (``plain_dot``)
+    K_SLICES: tl.constexpr = 1,  # warps split the N reduction inside the tile (``plain_dot``)
     SPLIT_K: tl.constexpr = 1,  # decode: the N reduction split across SPLIT_K programs (grid axis 2), reduced in-kernel
     INT_BITS: tl.constexpr = 0,  # integer weight width; 0: E2M1 / E4M3 / full-precision weight
+    N_SUBTILES: tl.constexpr = 1,  # sub-steps per N step: one decode buffer each, so a decode overlaps the last MMA
 ):
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
+    # the forward's grouped tile order with the output columns as K: a group of M-tiles shares one weight column tile,
+    # and each M-tile's dY rows stay L2-hot across the K-tiles instead of re-streaming from HBM once per K-tile
+    pid_m, pid_k, _, _, _ = swizzle_offsets(M, K, BLOCK_SIZE_M, BLOCK_SIZE_K, BLOCK_SIZE_N, GROUP_SIZE_M=GROUP_SIZE_M)
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_k = pid_k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
@@ -314,42 +435,53 @@ def dgrad_matmul_2d_kernel(
     # mask on the activation, no clamp on the weight rows, and the addresses advance by a constant
     # stride instead of being rebuilt from offsets each step — the forward's loop shape.
     split = tl.program_id(2) if SPLIT_K > 1 else 0
-    offs_n0 = split * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    offs_n0 = split * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N // N_SUBTILES)  # one sub-step's rows (_dgrad_mma_step)
     # SWAP_AB is the WEIGHT's viewpoint, inverted for activations: True = rows-major [BM, BN]
     dy_ptrs = operand_tile_ptrs(A, offs_m, offs_n0, stride_a_m, stride_a_n, A_MEMORY_MODE, True)
     b_ptrs = operand_tile_ptrs(B, offs_n0, offs_kb, stride_b_n, stride_b_k, B_MEMORY_MODE, True)
-    if Bs is not None:
-        bs_ptrs = Bs + (offs_n0[:, None] // SCALE_ROW_DIV) * stride_bs_n + offs_kg[None, :] * stride_bs_k
-    if Bz is not None:
-        bz_ptrs = Bz + offs_n0[:, None] * stride_bz_n + offs_kg[None, :] * stride_bz_k
+    bs_ptrs = (
+        Bs + (offs_n0[:, None] // SCALE_ROW_DIV) * stride_bs_n + offs_kg[None, :] * stride_bs_k
+        if Bs is not None
+        else None
+    )
+    bz_ptrs = Bz + offs_n0[:, None] * stride_bz_n + offs_kg[None, :] * stride_bz_k if Bz is not None else None
+    divisor = tl.load(BsGlobal) if INT_BITS and BsGlobal is not None else None
 
-    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_K), dtype=tl.float32)
+    accumulator = acc_init("dot", BLOCK_SIZE_M, BLOCK_SIZE_K, False, K_SLICES=K_SLICES)
     for n in tl.range(split, tl.cdiv(N, BLOCK_SIZE_N), SPLIT_K, warp_specialize=WARP_SPEC):
-        n_off = n * BLOCK_SIZE_N
-        dy = load_grouped_act_tile(dy_ptrs, ADescriptor, pid_m * BLOCK_SIZE_M, n_off, m_mask, 0, A_MEMORY_MODE)
-        # the tile the reduction wants is the weight's NATURAL layout: n leads, k contiguous
-        w = _dgrad_load_weight(
+        accumulator = _dgrad_mma_step(
+            accumulator,
+            dy_ptrs,
+            ADescriptor,
+            pid_m * BLOCK_SIZE_M,
+            m_mask,
+            0,
             b_ptrs,
             BDescriptor,
             0,
-            n_off,
+            n * BLOCK_SIZE_N,
             pid_k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
+            bs_ptrs,
+            bz_ptrs,
+            divisor,
+            stride_a_n,
+            stride_b_n,
+            stride_bs_n,
+            stride_bz_n,
+            SCALE_GROUP_K,
+            SCALE_ROW_DIV,
+            WEIGHT_VALUES_PER_BYTE,
             BLOCK_SIZE_N,
-            BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE,
+            BLOCK_SIZE_K,
+            A_MEMORY_MODE,
             B_MEMORY_MODE,
+            False,
+            False,
+            INT_BITS,
+            SWAP_AB,
+            K_SLICES,
+            N_SUBTILES,
         )
-        w_scale = tl.load(bs_ptrs) if Bs is not None else None
-        if INT_BITS:
-            w_zero = tl.load(bz_ptrs) if Bz is not None else None
-            divisor = tl.load(BsGlobal) if BsGlobal is not None else None
-            accumulator += tl.dot(
-                dy, _dgrad_int_tile(w, w_scale, w_zero, divisor, BLOCK_SIZE_K, SCALE_GROUP_K, INT_BITS, dy.dtype)
-            )
-        else:
-            accumulator += tl.dot(
-                dy.to(tl.bfloat16),
-                _dgrad_weight_tile(w, w_scale, BLOCK_SIZE_N, BLOCK_SIZE_K, SCALE_GROUP_K, tl.bfloat16),
-            )
         dy_ptrs += SPLIT_K * BLOCK_SIZE_N * stride_a_n
         b_ptrs += SPLIT_K * BLOCK_SIZE_N * stride_b_n
         if Bs is not None:
@@ -357,6 +489,7 @@ def dgrad_matmul_2d_kernel(
         if Bz is not None:
             bz_ptrs += SPLIT_K * BLOCK_SIZE_N * stride_bz_n
 
+    accumulator = k_slices_sum(accumulator, K_SLICES)
     if SPLIT_K > 1:
         accumulator, last = split_k_reduce(
             accumulator,
@@ -471,13 +604,15 @@ def dgrad_matmul_2d(
     # Persistent grouped loop, plain dot over the N reduction. No memory-mode axis (the
     # dequantize is in-tile, so both operands read through pointers) and no COMPUTE_MODE axis
     # (the scaled MMA cannot reduce over an unscaled axis — see the module docstring).
-    get_accelerator_autotuning_configs(
-        tune_block_nk=True,
-        tune_block_m=True,
-        warp_spec=True,
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=rebind_dgrad_grouped_descriptors,
+    _with_dgrad_step_axes(
+        get_accelerator_autotuning_configs(
+            tune_block_nk=True,
+            tune_block_m=True,
+            warp_spec=True,
+            a_memory_modes=("descriptor", "pointer"),
+            b_memory_modes=("descriptor", "pointer"),
+            pre_hook=rebind_dgrad_grouped_descriptors,
+        )
     ),
     ["N", "K", "tokens_per_expert_bit_length"],
     n_trials=100,
@@ -495,6 +630,7 @@ def dgrad_matmul_2d(
                 or a.get("SCALE_GROUP_K", 1) % c.kwargs["BLOCK_SIZE_K"] == 0
             ),
             warp_spec_compile_guard_pruner(),
+            dgrad_subtile_pruner(),
             descriptor_support_pruner(),
             smem_pruner("BLOCK_SIZE_K"),
         )
@@ -551,6 +687,7 @@ def dgrad_matmul_grouped_kernel(
     B_MEMORY_MODE: tl.constexpr,
     STORE: tl.constexpr = "position",
     INT_BITS: tl.constexpr = 0,  # integer weight width; 0: E2M1 / E4M3 / full-precision weight
+    N_SUBTILES: tl.constexpr = 1,  # see _dgrad_mma_step
 ):
     """Grouped dgrad. The tile resolver is reused verbatim with K-tiles in its N-tile slot —
     it is generic in that second axis, so ``offs_bn`` comes back as this kernel's K offsets and
@@ -588,64 +725,68 @@ def dgrad_matmul_grouped_kernel(
         b_base = B + expert_id64 * stride_b_e
 
         # exact N-loop (BLOCK_SIZE_N divides N): maskless weight, constant-stride advance
-        offs_n0 = tl.arange(0, BLOCK_SIZE_N)
+        offs_n0 = tl.arange(0, BLOCK_SIZE_N // N_SUBTILES)  # one sub-step's rows (_dgrad_mma_step)
         # SWAP_AB is the WEIGHT's viewpoint and activation callers pass it INVERTED: False builds
         # [K, rows], so both of these want True to get the rows-major tiles the dot expects
         # ([BM, BN] and [BN, BK]). Only the pointer arm is affected — the descriptor arm returns
         # the scalar base and reads its box from the descriptor.
         dy_ptrs = operand_tile_ptrs(A, out_row, offs_n0, stride_a_m, stride_a_n, A_MEMORY_MODE, True)
         b_ptrs = operand_tile_ptrs(b_base, offs_n0, offs_kb, stride_b_n, stride_b_k, B_MEMORY_MODE, True)
-        if Bs is not None:
-            bs_ptrs = (
-                Bs
-                + expert_id64 * stride_bs_e
-                + (offs_n0[:, None] // SCALE_ROW_DIV) * stride_bs_n
-                + offs_kg[None, :] * stride_bs_k
-            )
-        if Bz is not None:
-            bz_ptrs = Bz + expert_id64 * stride_bz_e + offs_n0[:, None] * stride_bz_n + offs_kg[None, :] * stride_bz_k
+        bs_ptrs = (
+            Bs
+            + expert_id64 * stride_bs_e
+            + (offs_n0[:, None] // SCALE_ROW_DIV) * stride_bs_n
+            + offs_kg[None, :] * stride_bs_k
+            if Bs is not None
+            else None
+        )
+        bz_ptrs = (
+            Bz + expert_id64 * stride_bz_e + offs_n0[:, None] * stride_bz_n + offs_kg[None, :] * stride_bz_k
+            if Bz is not None
+            else None
+        )
         divisor = tl.load(BsGlobal + expert_id64 * stride_bs_global) if INT_BITS and BsGlobal is not None else None
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_K), dtype=tl.float32)
         for n in tl.range(0, tl.cdiv(N, BLOCK_SIZE_N), warp_specialize=WARP_SPEC):
-            n_off = n * BLOCK_SIZE_N
             # the forward gathered A at in_row and scattered C to out_row, so its gradient READS
             # at out_row — ScatterIdx is this pass's gather map. The box anchor must be out_row's
             # tile start too: the resolver's `m_start` is min(in_row) — the FORWARD's read side —
             # and with a gather-only launch (ScatterIdx None, in_row = the accumulation targets)
             # it anchors the box at a TOKEN id, reading the wrong dY rows.
-            dy = load_grouped_act_tile(
+            accumulator = _dgrad_mma_step(
+                accumulator,
                 dy_ptrs,
                 ADescriptor,
                 tl.min(out_row).to(tl.int32),
-                n_off,
                 row_mask,
                 out_row,
-                A_MEMORY_MODE,
-                ScatterIdx is not None,
-            )
-            w = _dgrad_load_weight(
                 b_ptrs,
                 BDescriptor,
                 row0,
-                n_off,
+                n * BLOCK_SIZE_N,
                 pid_k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
+                bs_ptrs,
+                bz_ptrs,
+                divisor,
+                stride_a_n,
+                stride_b_n,
+                stride_bs_n,
+                stride_bz_n,
+                SCALE_GROUP_K,
+                SCALE_ROW_DIV,
+                WEIGHT_VALUES_PER_BYTE,
                 BLOCK_SIZE_N,
-                BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE,
+                BLOCK_SIZE_K,
+                A_MEMORY_MODE,
                 B_MEMORY_MODE,
+                ScatterIdx is not None,
                 True,
+                INT_BITS,
+                False,
+                1,
+                N_SUBTILES,
             )
-            w_scale = tl.load(bs_ptrs) if Bs is not None else None
-            if INT_BITS:
-                w_zero = tl.load(bz_ptrs) if Bz is not None else None
-                accumulator += tl.dot(
-                    dy, _dgrad_int_tile(w, w_scale, w_zero, divisor, BLOCK_SIZE_K, SCALE_GROUP_K, INT_BITS, dy.dtype)
-                )
-            else:
-                accumulator += tl.dot(
-                    dy.to(tl.bfloat16),
-                    _dgrad_weight_tile(w, w_scale, BLOCK_SIZE_N, BLOCK_SIZE_K, SCALE_GROUP_K, tl.bfloat16),
-                )
             dy_ptrs += BLOCK_SIZE_N * stride_a_n
             b_ptrs += BLOCK_SIZE_N * stride_b_n
             if Bs is not None:
@@ -1310,18 +1451,6 @@ def _dgrad_2d(ctx, dY, B, Bs, b_global_scale=None):
     )
 
 
-def _dgrad_transposed_weight(ctx, dY, B, Bs):
-    """dA on the quantized weight reoriented by transposition: a per-tensor scalar is orientation-free and a block
-    grid subdivides both axes, so transposing the grid is the tile's own reindexing. The grid is made contiguous
-    (strided, every tile's re-read cost 79 us of a 4096x8192x6144 dgrad for a ~3 KB copy); the weight stays a view.
-    A gate|up weight's grid is per row by then (``_ungated_scale_rows``), which only the dgrad kernel reads."""
-    if ctx.fused_glu:
-        return _dgrad_2d(ctx, dY, B, Bs)
-    return matmul_2d(
-        dY.contiguous(), B.t(), None, Bs if Bs.numel() == 1 else Bs.t().contiguous(), output_dtype=ctx.a_dtype
-    )
-
-
 def _dgrad_full_precision_2d(ctx, dY, B):
     """dA for an unquantized weight: ``dY @ B``."""
     return (dY.to(B.dtype) @ B).to(ctx.a_dtype)
@@ -1445,12 +1574,14 @@ def _register(op, reads, dgrad):
 
 
 _GROUPED = ("B", "Bs", "expert_start", "gather_idx", "scatter_idx", "routed_idx")
-# 2D. Block FP8: the transposed weight view on the forward GEMM (a block grid subdivides both axes). Per-tensor /
-# row-wise FP8, MX / NVFP4 and weight-only (the QLoRA base): the dgrad kernel contracts N against the forward-oriented
-# tile, so a scale bound to the output rows or to K-groups decodes as stored.
-for _op in (matmul.w8a8_block_dynamic_fp8_matmul, matmul.w8a8_block_static_fp8_matmul):
-    _register(_op, ("B", "Bs"), _dgrad_transposed_weight)
-_register(matmul.w8a8_tensor_dynamic_fp8_matmul, ("B", "Bs"), _dgrad_2d)
+# 2D: every format on the dgrad kernel, which contracts N against the forward-oriented tile, so a scale bound to
+# blocks, output rows or K-groups decodes as stored.
+for _op in (
+    matmul.w8a8_block_dynamic_fp8_matmul,
+    matmul.w8a8_block_static_fp8_matmul,
+    matmul.w8a8_tensor_dynamic_fp8_matmul,
+):
+    _register(_op, ("B", "Bs"), _dgrad_2d)
 _register(
     matmul.mx_dynamic_matmul,
     ("B", "Bs", "b_global_scale", "a_pre_quant_scale", "svdquant_lora_a"),

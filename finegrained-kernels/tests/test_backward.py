@@ -39,7 +39,6 @@ from utils import (  # type: ignore
     is_memory_overflow,
     make_gptq_act_order,
     make_weights,
-    quant_dequant_a,
     SUPPORTS_FP8,
     sweep_configs,
     TEST_DEVICE,
@@ -221,24 +220,6 @@ def test_glu_backward_arms_match_autograd(act_fn, alpha, limit):
 
     dZ = glu_backward(dH, Z.detach(), act_fn=act_fn, swiglu_alpha=alpha, swiglu_limit=limit)
     assert _rel(dZ, Z.grad) < 1e-5, f"{act_fn} a={alpha} lim={limit}: {_rel(dZ, Z.grad):.2e}"
-
-
-def test_dgrad_block_fp8_transposed_views():
-    """dA = dY @ B on the forward kernel: the weight and its 128x128 scale grid both arrive as
-    transposed VIEWS — no copy, no re-quantization, because a block scale spans both axes."""
-    torch.manual_seed(0)
-    B, Bs = make_weights(N, K, TEST_DEVICE, [128, 128])
-    dY = torch.randn(M, N, device=TEST_DEVICE, dtype=torch.bfloat16)
-
-    dA = fg.matmul_2d(dY, B.t(), None, Bs.t(), output_dtype=torch.bfloat16)
-    assert dA.shape == (M, K), f"expected {(M, K)}, got {tuple(dA.shape)}"
-
-    # Floor = what the kernel itself had to work with: the dequantized weight AND dY put
-    # through the kernel's own inline activation quant. Comparing against raw bf16 dY instead
-    # folds in the activation's rounding and inflates the error by ~5x, which is the trap here.
-    B_deq = WEIGHTS["fp8_128x128"]["dequant"](B, Bs).reshape(N, K)
-    floor = quant_dequant_a(dY, 128) @ B_deq
-    assert _rel(dA, floor) < 5e-3, f"dgrad diverges from its own quantization floor: {_rel(dA, floor):.2e}"
 
 
 # ── end to end: the public op, .backward(), and the gradient that comes out ──────

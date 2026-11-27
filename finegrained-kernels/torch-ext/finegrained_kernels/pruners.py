@@ -1647,24 +1647,27 @@ def scalar_max_m_pruner(m_arg: str, max_m: int = 64):
     return config_filter(ok, when=lambda args: args[m_arg] > max_m)
 
 
-def k_slices_pruner(max_bm: int = 32, max_bn: int = 64):
+def k_slices_pruner(
+    max_bm: int = 32, max_bn: int = 64, reduce_tile: str = "BLOCK_SIZE_K", out_tile: str = "BLOCK_SIZE_N"
+):
     """``early_config_prune`` keeping ``K_SLICES > 1`` (the in-CTA K split of ``plain_dot``) to the tiles it serves:
     non-swapped, ``BLOCK_SIZE_M <= max_bm`` (from M=64 the tile already holds enough independent MMA chains: no gain
     measured), ``BLOCK_SIZE_N <= max_bn`` (every K-split winner measured was BN32; the wider tiles only dilute the
     trial budget: FP8 W8A16 M=32 crowned a 11% slower unsplit tile with them in the grid), no warp specialization, and
-    a K slice of at least one 16-deep MMA step."""
+    a K slice of at least one 16-deep MMA step. ``reduce_tile``/``out_tile`` name the reduction and output tiles (the
+    dgrad reduces over ``BLOCK_SIZE_N`` into ``BLOCK_SIZE_K`` columns)."""
 
     def ok(c, args):
         s = c.kwargs.get("K_SLICES", 1)
         if s == 1:
             return True
-        bk = config_dim(c, args, "BLOCK_SIZE_K")
+        bk = config_dim(c, args, reduce_tile)
         return (
             c.kwargs.get("COMPUTE_MODE", "dot") == "dot"
             and not c.kwargs.get("SWAP_AB")
             and not c.kwargs.get("WARP_SPEC")
             and c.kwargs.get("BLOCK_SIZE_M", 16) <= max_bm
-            and config_dim(c, args, "BLOCK_SIZE_N") <= max_bn
+            and config_dim(c, args, out_tile) <= max_bn
             and bk // s >= 16
         )
 
@@ -1818,9 +1821,33 @@ def warp_spec_small_act_box_pruner(
     def ok(c, args):
         if not c.kwargs.get("WARP_SPEC") or c.kwargs.get("A_MEMORY_MODE", "pointer") == "pointer":
             return True
-        return config_dim(c, args, row_tile) * config_dim(c, args, col_tile) * args["A"].element_size() >= min_box_bytes
+        cols = config_dim(c, args, col_tile) // c.kwargs.get("N_SUBTILES", 1)  # the dgrad loads one sub-step per box
+        return config_dim(c, args, row_tile) * cols * args["A"].element_size() >= min_box_bytes
 
     return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
+
+
+def dgrad_subtile_pruner(min_rows: int = 16):
+    """Dgrad ``N_SUBTILES``:
+    - a sub-step keeps at least ``min_rows`` reduction rows (the MMA's K atom);
+    - only a warp-specialized loop overlaps one sub-step's decode with the other's MMA, so the axis is dropped
+      elsewhere;
+    - miscompile gate: sub-steps with a host-TMA activation and a pointer weight return wrong results (block FP8,
+      MXFP8, MXFP4, per-tensor FP8; 0.17-0.63 relative error). Charted on B200 / Triton 3.9 over
+      warp specialization x both memory modes x sub-steps, one fresh process per config: only that pair
+      under warp specialization is wrong; the swapped pair, matched modes and one sub-step run correct."""
+
+    def ok(c, args):
+        sub = c.kwargs.get("N_SUBTILES", 1)
+        if sub == 1:
+            return True
+        mixed = (
+            c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
+            and c.kwargs.get("B_MEMORY_MODE", "pointer") == "pointer"
+        )
+        return bool(c.kwargs.get("WARP_SPEC")) and not mixed and config_dim(c, args, "BLOCK_SIZE_N") // sub >= min_rows
+
+    return config_filter(ok)
 
 
 def descriptor_support_pruner():
