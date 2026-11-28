@@ -546,11 +546,12 @@ def _gluon_matmul_grouped(
     scatter_idx=None,
     activation_format=None,
     bias=None,
+    routed_idx=None,
     **unset,
 ):
     """``matmul_grouped``'s call on the Gluon kernels: MXFP4 weight-only under a ``"bf16"`` activation format, else
     tensor-scale or block-dynamic FP8 by the weight scales. ``_gluon_grouped_offered`` admitted the block, so the
-    remaining arguments are all unset."""
+    remaining arguments are all unset; ``routed_idx`` only feeds a backward, and the Gluon path never trains."""
     assert all(v is None for v in unset.values()), unset
     if activation_format == "bf16":
         assert As is None and not quantize_output
@@ -681,8 +682,9 @@ def moe_fused_grouped(
     offered = ("batched", "grouped") if 2 * rows < num_experts else ("grouped", "batched")
     if simulate_unfused:  # the two chains round in different orders: a test of one keeps its rounding untimed
         offered = offered[:1]
-    if offered[0] == "grouped" and _gluon_grouped_offered(params):
-        # the grouped chain on the persistent Gluon GEMMs (64-token batches): its epilogue rounds as the grouped one
+    if offered[0] == "grouped" and not _trains(hidden_states) and _gluon_grouped_offered(params):
+        # the grouped chain on the persistent Gluon GEMMs (64-token batches): its epilogue rounds as the grouped one.
+        # They have no backward, so a call that differentiates into the hidden states keeps the grouped GEMMs.
         offered += ("gluon",)
     key = (
         num_experts,
