@@ -72,6 +72,7 @@ from .compat import (
     compile_time_only_triton_op,
     compile_time_only_triton_wrap,
     device_context,
+    is_blackwell,
     get_accelerator_autotuning_configs,
     sm_count,
     split_k_autotuning_configs,
@@ -97,7 +98,7 @@ from .pruners import (
 )
 from .formats import INT_WEIGHT_DTYPES, global_scale_stride, normalize_global_scale, ue8m0_as_uint8
 from .swizzle import unswizzle_mx_scales
-from .quant import e2m1_cols_to_bf16, e2m1_cols_to_f32
+from .quant import e2m1_cols_to_bf16, e2m1_cols_to_f32, e2m1_words_to_bf16
 from .loading.scales import decode_group_scale
 from .epilogue import acc_init
 from .mma import int_dequant_tile, k_slices_sum, plain_dot
@@ -166,7 +167,11 @@ def _dgrad_weight_tile(
         SCALE_GROUP_K if SCALE_GROUP_K < BLOCK_SIZE_K else BLOCK_SIZE_K
     )  # a group wider than the tile
     NG: tl.constexpr = BLOCK_SIZE_K // TILE_GROUP
-    if w_scale is None:  # full-precision weight
+    if w.dtype == tl.uint32:  # packed E2M1 words: decoded and scaled a word at a time, each inside one group
+        sc = decode_group_scale(w_scale).to(tl.bfloat16)[:, :, None]
+        sc = tl.broadcast_to(sc, (BLOCK_SIZE_N, NG, TILE_GROUP // 8)).reshape(BLOCK_SIZE_N, BLOCK_SIZE_K // 8)
+        out = e2m1_words_to_bf16(w, sc).to(OUT_DTYPE)
+    elif w_scale is None:  # full-precision weight
         out = w.to(OUT_DTYPE)
     elif OUT_DTYPE == tl.float32:  # scalar-reduce arm: unpack straight to fp32, no narrow hop
         vals = e2m1_cols_to_f32(w) if w.dtype == tl.uint8 else w.to(tl.float32)
@@ -177,7 +182,7 @@ def _dgrad_weight_tile(
     else:  # MMA arm: dequantize in bf16, exact for these scales
         vals = e2m1_cols_to_bf16(w) if w.dtype == tl.uint8 else w.to(tl.bfloat16)
         sc = decode_group_scale(w_scale).to(tl.bfloat16)[:, :, None]
-    if w_scale is not None:
+    if w_scale is not None and w.dtype != tl.uint32:
         out = (vals.reshape(BLOCK_SIZE_N, NG, TILE_GROUP) * sc).reshape(BLOCK_SIZE_N, BLOCK_SIZE_K).to(OUT_DTYPE)
     return out
 
@@ -537,7 +542,7 @@ def dgrad_matmul_2d(
     interleaved uint32 words, with ``w_zero`` its zero points and ``perm`` its act-order K order."""
     assert dY.ndim == 2 and W.ndim == 2, f"expected 2D operands, got {dY.ndim}D and {W.ndim}D"
     M, N = dY.shape
-    values_per_byte = 32 // int_bits if int_bits else 2 if W.dtype == torch.uint8 else 1
+    values_per_byte = 32 // int_bits if int_bits else {torch.uint8: 2, torch.uint32: 8}.get(W.dtype, 1)
     K = W.shape[1] * values_per_byte
     assert W.shape[0] == N, f"weight rows {W.shape[0]} != dY's N {N}"
     assert K % scale_group_k == 0, f"K={K} must be a whole number of scale groups ({scale_group_k})"
@@ -858,7 +863,7 @@ def dgrad_matmul_grouped(
     interleaved uint32 words, with ``w_zero`` its zero points and ``perm`` its per-expert act-order K orders."""
     assert dY.ndim == 2 and W.ndim == 3, f"expected (S,N) and (E,N,K), got {dY.shape}, {W.shape}"
     S, N = dY.shape
-    values_per_byte = 32 // int_bits if int_bits else 2 if W.dtype == torch.uint8 else 1
+    values_per_byte = 32 // int_bits if int_bits else {torch.uint8: 2, torch.uint32: 8}.get(W.dtype, 1)
     K = W.shape[2] * values_per_byte
     assert W.shape[1] == N, f"weight N {W.shape[1]} != dY's N {N}"
     assert K % scale_group_k == 0, f"K={K} must be a whole number of scale groups ({scale_group_k})"
@@ -1267,7 +1272,7 @@ def dgrad_matmul_batched(
     silently produces no gradient."""
     assert dY.ndim == 2 and W.ndim == 3, f"expected (S,N) and (E,N,K), got {dY.shape}, {W.shape}"
     S, N = dY.shape
-    values_per_byte = 32 // int_bits if int_bits else 2 if W.dtype == torch.uint8 else 1
+    values_per_byte = 32 // int_bits if int_bits else {torch.uint8: 2, torch.uint32: 8}.get(W.dtype, 1)
     K = W.shape[2] * values_per_byte
     assert W.shape[1] == N, f"weight N {W.shape[1]} != dY's N {N}"
 
@@ -1338,10 +1343,12 @@ def _dgrad_operands(W, Ws):
         Ws = unswizzle_mx_scales(
             Ws, W.shape[-2], W.shape[-1] * values_per_byte // group, num_experts=W.shape[0] if W.ndim == 3 else None
         )
-    if W.dtype == torch.int8:
+    if values_per_byte == 2 and is_blackwell() and W.shape[-1] % 4 == 0:
+        W = W.view(torch.uint8).view(torch.uint32)  # eight values a word, decoded a word at a time
+    elif W.dtype == torch.int8:
         W = W.view(torch.uint8)
     Ws = ue8m0_as_uint8(Ws)
-    return W, Ws, W.shape[-1] * values_per_byte // Ws.shape[-1], max(W.shape[-2] // Ws.shape[-2], 1)
+    return W, Ws, grid[-1] * 32 // Ws.shape[-1], max(W.shape[-2] // Ws.shape[-2], 1)
 
 
 def _token_sum(routed_rows, ctx):
