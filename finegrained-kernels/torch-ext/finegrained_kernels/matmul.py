@@ -56,7 +56,7 @@ from .loading.tiles import (
     swizzle_offsets,
 )
 from .epilogue import acc_finalize, acc_init, add_bias, bias_strides, gemm_epilogue, store_masked, store_masked_oriented
-from .pruners import PATH_ANCHOR_AXES, block_fp8_scale_mode_pruner, group_size_m_pruner, persistent_tmem_pruner, fp8_dot_warp_pruner, fp4_act_gate_warp_spec_pruner, fp4_activation_unpack_pruner, gate_stacked_tmem_trap_pruner, block_dynamic_2d_warp_spec_pruner, block_dynamic_mma_width_pruner, block_within_dim_pruner, compose_pruners, descriptor_support_pruner, descriptor_needs_prequant_pruner, matched_memory_modes_pruner, mx_2d_swap_scope_pruner, native_mma_m_pruner, mx_config_pruner, scalar_max_m_pruner, smem_pruner, swap_decode_scope_pruner, swap_max_m_pruner, k_slices_pruner, swizzled_out_bm_pruner, swizzled_scale_config_pruner, warp_spec_compile_guard_pruner, warp_spec_memory_mode_pruner, mx_auxiliary_pruner, block_m_cap_pruner, int_2d_warp_spec_pruner, int_split_k_pruner, scalar_block_m_pruner, int_scale_group_tile_pruner, nvfp4_requant_warps_pruner, exact_memory_pruner, block_dynamic_2d_smem, fp8_dot_smem, fp8_dot_tmem, mx_dynamic_2d_smem, weight_only_2d_smem, weight_only_grouped_tmem
+from .pruners import PATH_ANCHOR_AXES, block_fp8_scale_mode_pruner, group_size_m_pruner, persistent_tmem_pruner, fp8_dot_warp_pruner, fp4_act_gate_warp_spec_pruner, fp4_activation_unpack_pruner, gate_stacked_tmem_trap_pruner, block_dynamic_2d_warp_spec_pruner, block_dynamic_mma_width_pruner, block_within_dim_pruner, compose_pruners, descriptor_support_pruner, descriptor_needs_prequant_pruner, matched_memory_modes_pruner, mx_2d_swap_scope_pruner, mx_2d_dot_scope_pruner, native_mma_m_pruner, mx_config_pruner, scalar_max_m_pruner, smem_pruner, swap_decode_scope_pruner, swap_max_m_pruner, k_slices_pruner, swizzled_out_bm_pruner, swizzled_scale_config_pruner, warp_spec_compile_guard_pruner, warp_spec_memory_mode_pruner, mx_auxiliary_pruner, block_m_cap_pruner, int_2d_warp_spec_pruner, int_split_k_pruner, scalar_block_m_pruner, int_scale_group_tile_pruner, nvfp4_requant_warps_pruner, exact_memory_pruner, block_dynamic_2d_smem, fp8_dot_smem, fp8_dot_tmem, mx_dynamic_2d_smem, weight_only_2d_smem, weight_only_grouped_tmem
 
 # The 2D-grid kernels' L2-locality swizzle depth is derived per-tile inside
 # ``swizzle_offsets`` (see SWIZZLE_GROUP_A_BYTES there) — no per-kernel constant here.
@@ -849,7 +849,9 @@ def _mx_matmul_configs():
             mx_config_pruner("K"),
             mx_auxiliary_pruner(),
             mx_2d_swap_scope_pruner(),
-            scalar_max_m_pruner("M"),
+            mx_2d_dot_scope_pruner(),
+            # a BM=1 GEVM reads the weight once per row: 26-74x off the best tile at M=64 (SVDQuant, NVFP4 linear)
+            scalar_max_m_pruner("M", max_m=16),
             exact_memory_pruner(mx_dynamic_2d_smem, fallback=smem_pruner()),
             descriptor_support_pruner(),
             swizzled_scale_config_pruner(),

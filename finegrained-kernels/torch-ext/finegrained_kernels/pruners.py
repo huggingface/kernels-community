@@ -1589,6 +1589,27 @@ def block_dynamic_grouped_matmul_pruner():
     return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
 
 
+def mx_2d_dot_scope_pruner():
+    """``early_config_prune`` scoping the MX 2D kernel's unswapped ``dot_scaled`` tiles on sm_10x to the arms that win,
+    so the trial budget reaches the crown (the dropped arms were over half the grid, and the up batch crowned an
+    18.3 us tile where the exhaustive best is 16.4 us). B200 exhaustive tunes of SVDQuant up N=21504 K=5376 at M=64 /
+    1024 / 8192, down N=5376 K=21504 at M=64 and NVFP4 N=18432 K=6144 at M=64 / 1024, best of each arm against the
+    overall best:
+
+    - 4 or 8 warps: 2 warps run 6.0-93.8x off, 16 warps 2.1-31.1x;
+    - TMA descriptors for A and B where the launch built them: a pointer operand runs 6.5-49% off on every shape. A
+      launch without a descriptor (off-grid inline-quant rows, a transposed weight) keeps the pointer arm."""
+
+    def ok(c, args):
+        if c.kwargs.get("COMPUTE_MODE") != "dot_scaled" or c.kwargs.get("SWAP_AB"):
+            return True
+        pointer_a = c.kwargs.get("A_MEMORY_MODE") == "pointer" and args.get("ADescriptor") is not None
+        pointer_b = c.kwargs.get("B_MEMORY_MODE") == "pointer" and args.get("BDescriptor") is not None
+        return c.num_warps in (4, 8) and not pointer_a and not pointer_b
+
+    return config_filter(ok, when=lambda args: is_sm10x())
+
+
 def scalar_max_m_pruner(m_arg: str, max_m: int = 64):
     """``early_config_prune`` dropping ``scalar`` configs when the launch's row count
     (``m_arg``) exceeds ``max_m``: scalar is a BM=1 GEVM — sensible for decode-sized M,
