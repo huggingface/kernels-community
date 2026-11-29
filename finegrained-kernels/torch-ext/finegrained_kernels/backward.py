@@ -95,7 +95,7 @@ from .pruners import (
     warp_spec_small_act_box_pruner,
     dgrad_subtile_pruner,
 )
-from .formats import global_scale_stride, normalize_global_scale, ue8m0_as_uint8
+from .formats import INT_WEIGHT_DTYPES, global_scale_stride, normalize_global_scale, ue8m0_as_uint8
 from .swizzle import unswizzle_mx_scales
 from .quant import e2m1_cols_to_bf16, e2m1_cols_to_f32
 from .loading.scales import decode_group_scale
@@ -1350,78 +1350,27 @@ def _token_sum(routed_rows, ctx):
     return routed_rows.view(ctx.a_rows, -1, routed_rows.shape[1]).sum(1, dtype=torch.float32).to(ctx.a_dtype)
 
 
-def _int_dgrad_2d(ctx, dY, B, Bs, b_zero=None, b_perm=None, b_scale2=None):
-    """Integer dA on the dgrad kernel: the interleaved words decoded in registers to the value the forward multiplies
-    by (zero points, group or per-channel scales, ModelOpt W4A8's E4M3 rounding against ``b_scale2``), the act-order
-    columns stored back through ``b_perm``."""
-    return dgrad_matmul_2d(
-        dY.contiguous(),
-        B,
-        Bs,
-        ctx.a_cols // Bs.shape[-1],
-        1,
-        output_dtype=ctx.a_dtype,
-        **_int_operands(ctx, B, Bs, b_zero, b_perm, b_scale2, 1),
-    )
-
-
-def _int_operands(ctx, B, Bs, b_zero, b_perm, b_scale2, num_experts):
-    """The dgrad kernels' integer kwargs: zero points, act-order, the W4A8 second level and the bit width (read off
-    the word count against the input's K)."""
-    return dict(
-        w_zero=b_zero,
-        perm=b_perm,
-        w_global_scale=normalize_global_scale(b_scale2, num_experts),
-        int_bits=32 // (ctx.a_cols // B.shape[-1]),
-    )
-
-
-def _int_grouped_dgrad(
-    ctx,
-    dY,
-    B,
-    expert_start,
-    Bs,
-    gather_idx=None,
-    scatter_idx=None,
-    routed_idx=None,
-    b_zero=None,
-    b_perm=None,
-    b_scale2=None,
-):
-    """Integer routed dA on the grouped dgrad kernel (``_int_dgrad_2d``'s decode, per expert)."""
-    return dgrad_matmul_grouped(
-        dY.contiguous(),
-        B,
-        Bs,
-        expert_start,
-        ctx.a_cols // Bs.shape[-1],
-        1,
-        gather_idx=gather_idx,
-        scatter_idx=scatter_idx,
-        output_dtype=ctx.a_dtype,
-        num_input_rows=ctx.a_rows,
-        routed_idx=routed_idx,
-        **_int_operands(ctx, B, Bs, b_zero, b_perm, b_scale2, B.shape[0]),
-    )
-
-
-def _int_batched_dgrad(ctx, dY, B, expert_ids, Bs, scatter_idx=None, b_zero=None, b_perm=None, b_scale2=None):
-    """Integer per-row-expert dA on the batched dgrad kernel, a gate|up launch's top_k rows summed per token."""
-    summed = expert_ids.shape[0] != ctx.a_rows
-    if scatter_idx is not None:
-        dY = dY.index_select(0, scatter_idx)
-    rows = dgrad_matmul_batched(
-        dY.contiguous(),
-        B,
-        Bs,
-        expert_ids,
-        ctx.a_cols // Bs.shape[-1],
-        1,
-        output_dtype=torch.float32 if summed else ctx.a_dtype,
-        **_int_operands(ctx, B, Bs, b_zero, b_perm, b_scale2, B.shape[0]),
-    )
-    return _token_sum(rows, ctx) if summed else rows
+def _operands(ctx, B, Bs, num_experts, b_global_scale=None, b_zero=None, b_perm=None, b_scale2=None):
+    """``(W, Ws, scale_group_k, scale_row_div, kwargs)`` for a dgrad kernel launch:
+    - integer words as stored, decoded in registers to the value the forward multiplies by (zero points, group or
+      per-channel scales, act-order columns stored back through ``b_perm``, ModelOpt W4A8's E4M3 rounding against
+      ``b_scale2``), the bit width read off the word count against the input's K;
+    - every other format through ``_dgrad_operands``, the NVFP4 second-level global folded on the accumulator."""
+    if B.dtype in INT_WEIGHT_DTYPES:
+        return (
+            B,
+            Bs,
+            ctx.a_cols // Bs.shape[-1],
+            1,
+            dict(
+                w_zero=b_zero,
+                perm=b_perm,
+                w_global_scale=normalize_global_scale(b_scale2, num_experts),
+                int_bits=32 // (ctx.a_cols // B.shape[-1]),
+            ),
+        )
+    W, Ws, group, row_div = _dgrad_operands(B, Bs)
+    return W, Ws, group, row_div, dict(w_global_scale=normalize_global_scale(b_global_scale, num_experts))
 
 
 def _ungated_scale_rows(Bs, rows):
@@ -1436,19 +1385,11 @@ def _ungated_scale_rows(Bs, rows):
     return Bs.index_select(-2, 2 * ((r // 2) // block) + r % 2)
 
 
-def _dgrad_2d(ctx, dY, B, Bs, b_global_scale=None):
-    """dA on the dgrad kernel (``dgrad_matmul_2d``): contract N against the forward-oriented tile decoded in registers,
-    the NVFP4 second-level global folded on the accumulator."""
-    W, Ws, group, row_div = _dgrad_operands(B, Bs)
-    return dgrad_matmul_2d(
-        dY.contiguous(),
-        W,
-        Ws,
-        group,
-        row_div,
-        output_dtype=ctx.a_dtype,
-        w_global_scale=normalize_global_scale(b_global_scale, 1),
-    )
+def _dgrad_2d(ctx, dY, B, Bs, **quant):
+    """dA on the dgrad kernel (``dgrad_matmul_2d``): contract N against the forward-oriented tile decoded in
+    registers."""
+    W, Ws, group, row_div, kwargs = _operands(ctx, B, Bs, 1, **quant)
+    return dgrad_matmul_2d(dY.contiguous(), W, Ws, group, row_div, output_dtype=ctx.a_dtype, **kwargs)
 
 
 def _dgrad_full_precision_2d(ctx, dY, B):
@@ -1456,12 +1397,10 @@ def _dgrad_full_precision_2d(ctx, dY, B):
     return (dY.to(B.dtype) @ B).to(ctx.a_dtype)
 
 
-def _grouped_dgrad(
-    ctx, dY, B, expert_start, Bs=None, gather_idx=None, scatter_idx=None, routed_idx=None, b_global_scale=None
-):
+def _grouped_dgrad(ctx, dY, B, expert_start, Bs=None, gather_idx=None, scatter_idx=None, routed_idx=None, **quant):
     """Routed dA for every format: the grouped dgrad kernel contracts N against the forward-oriented weight tile,
     decoded in registers, and turns the forward's maps around itself."""
-    W, Ws, group, row_div = _dgrad_operands(B, Bs)
+    W, Ws, group, row_div, kwargs = _operands(ctx, B, Bs, B.shape[0], **quant)
     return dgrad_matmul_grouped(
         dY.contiguous(),
         W,
@@ -1473,17 +1412,17 @@ def _grouped_dgrad(
         scatter_idx=scatter_idx,
         output_dtype=ctx.a_dtype,
         num_input_rows=ctx.a_rows,
-        w_global_scale=normalize_global_scale(b_global_scale, W.shape[0]),
         routed_idx=routed_idx,
+        **kwargs,
     )
 
 
-def _batched_dgrad(ctx, dY, B, expert_ids, Bs=None, scatter_idx=None, b_global_scale=None):
+def _batched_dgrad(ctx, dY, B, expert_ids, Bs=None, scatter_idx=None, **quant):
     """Per-row-expert dA, one GEVM per routed row (``dgrad_matmul_batched``) on the forward-oriented weight tile:
     routed row ``r`` reads ``dY`` at its forward destination, and a launch reading one row per token (the gate|up on
     the unexpanded hidden) sums each token's top_k rows."""
     summed = expert_ids.shape[0] != ctx.a_rows
-    W, Ws, group, row_div = _dgrad_operands(B, Bs)
+    W, Ws, group, row_div, kwargs = _operands(ctx, B, Bs, B.shape[0], **quant)
     if scatter_idx is not None:
         dY = dY.index_select(0, scatter_idx)
     rows = dgrad_matmul_batched(
@@ -1494,7 +1433,7 @@ def _batched_dgrad(ctx, dY, B, expert_ids, Bs=None, scatter_idx=None, b_global_s
         group,
         row_div,
         output_dtype=torch.float32 if summed else ctx.a_dtype,
-        w_global_scale=normalize_global_scale(b_global_scale, W.shape[0]),
+        **kwargs,
     )
     return _token_sum(rows, ctx) if summed else rows
 
@@ -1592,7 +1531,7 @@ _register(matmul.block_fp8_weight_only_matmul_2d, ("B", "Bs"), _dgrad_2d)
 _register(
     matmul.int_weight_only_matmul_2d,
     ("B", "Bs", "b_zero", "b_perm", "b_scale2", "a_pre_quant_scale"),
-    _with_input_transform(_int_dgrad_2d),
+    _with_input_transform(_dgrad_2d),
 )
 _register(matmul.full_precision_matmul_2d, ("B",), _dgrad_full_precision_2d)
 # grouped: every format on the grouped dgrad kernel
@@ -1611,7 +1550,7 @@ _register(
 _register(grouped.mx_weight_only_matmul_grouped, (*_GROUPED, "b_global_scale"), _grouped_dgrad)
 _register(grouped.block_fp8_weight_only_matmul_grouped, _GROUPED, _grouped_dgrad)
 _INT = ("b_zero", "b_perm", "b_scale2", "a_pre_quant_scale")
-_register(grouped.int_weight_only_matmul_grouped, (*_GROUPED, *_INT), _with_input_transform(_int_grouped_dgrad))
+_register(grouped.int_weight_only_matmul_grouped, (*_GROUPED, *_INT), _with_input_transform(_grouped_dgrad))
 # batched: the batched experts forward is a selectable dispatch in transformers, not a decode-only path
 _BATCHED = ("B", "Bs", "expert_ids", "scatter_idx", "b_global_scale")
 for _op in (
@@ -1627,7 +1566,7 @@ _register(batched.mx_dynamic_matmul_batched, (*_BATCHED, "a_pre_quant_scale"), _
 _register(
     batched.int_weight_only_matmul_batched,
     ("B", "Bs", "expert_ids", "scatter_idx", *_INT),
-    _with_input_transform(_int_batched_dgrad),
+    _with_input_transform(_batched_dgrad),
 )
 
 # routing-weighted top-k reduce: the rows' and the routing weights' gradients
