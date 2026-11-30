@@ -17,6 +17,7 @@ activation-quant arm equivalence, and cross-process determinism; each docstring
 carries its incident."""
 
 import itertools
+import json
 import logging
 import os
 import subprocess
@@ -37,6 +38,7 @@ mx_config_pruner = internals.pruners.mx_config_pruner
 gemm_cold_banks = internals.bench.gemm_cold_banks
 routed_banks = internals.bench.routed_banks
 active_experts = internals.bench.active_experts
+path_autotune = internals.path_autotuner.path_autotune
 
 
 @pytest.fixture
@@ -267,9 +269,8 @@ def test_routed_banks_read_disjoint_experts():
         assert len(routed) == 3 and not routed & seen
         assert bank_ids[0] == bank_ids[2]  # rows sharing an expert still share one
         seen |= routed
-    assert (
-        len(routed_banks({"ExpertIds": ids}, *active_experts(ids, None, experts), 6)) == 5
-    )  # the stack holds 5 blocks of 3
+    # the stack holds 5 blocks of 3
+    assert len(routed_banks({"ExpertIds": ids}, *active_experts(ids, None, experts), 6)) == 5
 
     start = torch.tensor([0, 0, 4, 4, 9, 9, 9, 9, 10] + [10] * 8, device=TEST_DEVICE, dtype=torch.int32)
     counts = (start[1:] - start[:-1]).tolist()
@@ -495,11 +496,12 @@ def test_runoff_winner_uses_remeasured_candidates(monkeypatch):
 
 @pytest.mark.kernels_ci
 def test_coupled_axes_cross_refinement_valley(monkeypatch):
-    """K and pipeline stages must change together when either change alone is slower."""
+    """K and pipeline stages must change together when either change alone is slower: a declared coupling or the
+    pair step (two-axis neighbors of the converged winner) crosses the valley, plain coordinate descent does not."""
     configs = [triton.Config({"BLOCK_SIZE_K": bk}, num_stages=stages) for bk in (128, 256) for stages in (2, 3)]
     scores = {(128, 2): 10.0, (128, 3): 12.0, (256, 2): 12.0, (256, 3): 1.0}
     winners = []
-    for coupled_axes in ((), (("BLOCK_SIZE_K", "num_stages"),)):
+    for coupled_axes, max_pair_trials in (((), 0), ((("BLOCK_SIZE_K", "num_stages"),), 0), ((), 24)):
 
         @bayesian_autotune(configs, [], coupled_axes=coupled_axes, cache_results=False)
         @triton.jit
@@ -511,10 +513,95 @@ def test_coupled_axes_cross_refinement_valley(monkeypatch):
         monkeypatch.setattr(kernel, "runoff", False)
         monkeypatch.setattr(kernel, "basin_probes", True)
         monkeypatch.setattr(kernel, "max_refine_iters", 1)
+        monkeypatch.setattr(kernel, "max_pair_trials", max_pair_trials)
         monkeypatch.setattr(kernel, "_basin_anchor_indices", lambda configs: [0, 1])
         monkeypatch.setattr(
             kernel, "_bench", lambda *args, config, **kwargs: scores[(config.kwargs["BLOCK_SIZE_K"], config.num_stages)]
         )
         winner = kernel._bayesian_search(configs, (), {}, ())
         winners.append((winner.kwargs["BLOCK_SIZE_K"], winner.num_stages))
-    assert winners == [(128, 2), (256, 3)]
+    assert winners == [(128, 2), (256, 3), (256, 3)]
+
+
+@pytest.mark.kernels_ci
+def test_force_restricts_tuning_to_matching_configs(monkeypatch):
+    """``force`` in FINEGRAINED_AUTOTUNE_CONFIG tunes only the pruned configs carrying the forced values (an
+    axis the kernel lacks is ignored), and raises when none survives."""
+
+    def tuned(force):
+        monkeypatch.setenv("FINEGRAINED_AUTOTUNE_CONFIG", json.dumps({"strict": True, "force": force}))
+
+        @bayesian_autotune(
+            [triton.Config({"BLOCK": b}, num_warps=w) for b in (32, 64, 128) for w in (2, 4)],
+            ["N"],
+            n_trials=6,
+            cache_results=False,
+        )
+        @triton.jit
+        def _force_kernel(X, Y, N, BLOCK: tl.constexpr):
+            offs = tl.arange(0, BLOCK)
+            tl.store(Y + offs, tl.load(X + offs, mask=offs < N), mask=offs < N)
+
+        x = torch.randn(256, device=TEST_DEVICE)
+        _force_kernel[(1,)](x, torch.empty_like(x), 16)
+        return _force_kernel.best_config
+
+    best = tuned({"BLOCK": 64, "num_warps": 4, "PIPELINE": "tile_loop"})
+    assert best.kwargs["BLOCK"] == 64 and best.num_warps == 4
+    with pytest.raises(RuntimeError, match="no pruned config matches"):
+        tuned({"BLOCK": 16})
+
+
+def _matmul_chain(x, rounds):
+    for _ in range(rounds):
+        x = x @ x
+    return x
+
+
+@pytest.mark.kernels_ci
+def test_path_tuner_takes_and_keeps_the_faster_path():
+    """A size-threshold branch turned into a measured choice: an untuned key times every offered path and keeps the
+    faster one; later calls take it without timing again, and a single offered path needs no timing."""
+    taken = []
+
+    @path_autotune(("slow", "fast"))
+    def chain(x, offered=None):
+        path = chain.paths.choose((x.shape[0],), offered)
+        taken.append(path)
+        return _matmul_chain(x, 32 if path == "slow" else 1)
+
+    x = torch.randn(1024, 1024, device=TEST_DEVICE) / 32
+    chain(x)
+    assert chain.paths.cache == {(1024, "slow", "fast"): "fast"}
+    taken.clear()
+    chain(x)
+    chain(x, offered=("slow",))
+    assert taken == ["fast", "slow"]
+    assert set(chain.paths.cache) == {(1024, "slow", "fast")}
+
+
+@pytest.mark.kernels_ci
+def test_path_tuner_force_and_graph_capture(monkeypatch):
+    """``{"force": {name: path}}`` pins a path wherever it is offered, and inside CUDA-graph capture, where nothing can
+    be timed, an undecided key takes the first path without caching a decision."""
+    monkeypatch.setenv("FINEGRAINED_AUTOTUNE_CONFIG", json.dumps({"force": {"forced_chain": "slow"}}))
+
+    @path_autotune(("fast", "slow"))
+    def forced_chain(x):
+        return _matmul_chain(x, 2 if forced_chain.paths.choose((x.shape[0],)) == "slow" else 1)
+
+    @path_autotune(("first", "second"))
+    def captured_chain(x):
+        return _matmul_chain(x, 2 if captured_chain.paths.choose((x.shape[0],)) == "second" else 1)
+
+    x = torch.randn(256, 256, device=TEST_DEVICE) / 16
+    torch.testing.assert_close(forced_chain(x), _matmul_chain(x, 2))
+    assert forced_chain.paths.cache == {}
+    y = torch.randn(512, 512, device=TEST_DEVICE) / 16
+    _matmul_chain(y, 1)  # cuBLAS initializes outside the capture
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = captured_chain(y)
+    graph.replay()
+    torch.testing.assert_close(out, _matmul_chain(y, 1))
+    assert (512, "first", "second") not in captured_chain.paths.cache
