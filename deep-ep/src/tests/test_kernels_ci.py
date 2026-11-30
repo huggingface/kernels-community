@@ -11,7 +11,6 @@
 
 import os
 
-import kernels
 import pytest
 import torch
 
@@ -20,8 +19,7 @@ import torch
 if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
     pytest.skip("DeepEP requires a Hopper or newer CUDA device", allow_module_level=True)
 
-# `kernels-community/deep-ep` is `[general.hub] repo-id` and 1 is
-# `[general] version` in `build.toml`.
+import kernels
 deep_ep = kernels.get_kernel("kernels-community/deep-ep", version=1)
 
 pytestmark = pytest.mark.kernels_ci

@@ -278,9 +278,8 @@ from ._runtime import check_nccl as check_nccl_so, ensure_initialized as init_ji
 
 """#
 
-// Tests load the kernel through the Hub loader, which reaches submodules as
-// attributes. Load the test-only utilities (testing.py needs numpy) on first use.
-kernelize_imports in="tests/**/test_*.py" package="deep_ep" kernel="kernels-community/deep-ep" version=1 changes=51
+// Tests reach submodules as attributes of the Hub kernel. Load the test-only
+// utilities (testing.py needs numpy) on first use.
 replace in="torch-ext/deep_ep/utils/__init__.py" \
     find="from .event import EventHandle\n" \
     with=#"""
@@ -300,6 +299,9 @@ def __getattr__(name):
 
 // Handwritten Torch bindings, runtime checks, CI subset and docs.
 overlay from="overlay"
+
+// Tests, including the CI smoke tests, load the kernel through the Hub loader.
+kernelize_imports in="tests/**/test_*.py" package="deep_ep" kernel="kernels-community/deep-ep" version=1 changes=52
 
 // Only the three host translation units compile; GPU kernels retain runtime JIT.
 kernel name="deep_ep" backend="cuda" src="csrc/**/*.hpp,csrc/kernels/comm/context.cpp,csrc/kernels/driver/driver.cpp,torch-ext/deep_ep/include/**,third-party/deep_jit/include/deep_jit/{backend/cuda,cache,runtime,utils}/**,torch-ext/compat/**/*.h" \
