@@ -10,6 +10,7 @@
   "cv-utils": [],
   "deep-gemm": ["U08Q42K8MGW", "U054KJK89C2"],
   "deformable-detr": [],
+  "dynamic-conv1d": [],
   "einops": [],
   "esmfold2-trimul": ["U01TU8GA59R"],
   "finegrained-fp8": ["U08Q42K8MGW", "U054KJK89C2"],
