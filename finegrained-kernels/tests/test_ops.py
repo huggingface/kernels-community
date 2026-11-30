@@ -138,7 +138,6 @@ class Problem:
     zero_points: bool = False  # asymmetric integer weights: a zero point per weight scale group
     int_group: int | None = INT_GROUP  # None spans K (per-channel)
     pre_quant_scale: bool = False  # AWQ input transform, shared for dense or per expert when routed
-    svdquant_rank: int = 0  # dense NVFP4 residual plus BF16 low-rank correction
     dtype: torch.dtype = torch.bfloat16
     ci: bool = field(default=True, compare=False)  # carries the kernels_ci mark
 
@@ -183,8 +182,6 @@ class Problem:
             tag += "_zp"
         if self.pre_quant_scale:
             tag += "_prequantscale"
-        if self.svdquant_rank:
-            tag += f"_svdquant_r{self.svdquant_rank}"
         if self.dtype != torch.bfloat16:
             tag += f"_{str(self.dtype).rsplit('.', 1)[-1]}"  # float16 / float32
         return f"{tag}_S{self.S}_E{self.E}_N{self.N}_K{self.K}"
@@ -264,19 +261,6 @@ def scenarios() -> list[Problem]:
         Problem(weights="mxfp4", activation_format="fp8", static=True, gate=True, pre_quant_scale=True, compile=True),
         Problem(weights="nvfp4", activation_format="fp8", static=True, gate=True, pre_quant_scale=True, compile=True),
         Problem(weights="nvfp4", S=8, gate=True, pre_quant_scale=True, compile=True),
-        Problem(weights="nvfp4", S=1, svdquant_rank=32, pre_quant_scale=True, bias=True),
-        Problem(ci=False, weights="nvfp4", S=64, N=129, K=320, svdquant_rank=128, pre_quant_scale=True, compile=True),
-        Problem(
-            ci=False,
-            weights="nvfp4",
-            S=128,
-            svdquant_rank=32,
-            pre_quant_scale=True,
-            gate=True,
-            activation_format="nvfp4",
-            quantize_output=True,
-            swizzled=True,
-        ),
         Problem(weights="mxfp8", sentinel_fraction=0.25),
         # the prefill expansion (>= 4096 routed rows below 1024 per expert) copies only the local rows:
         # values + 2D scales, and raw bf16 rows
@@ -636,17 +620,6 @@ def _pre_quant_scale(problem: Problem, op):
     return scale if op == "matmul" else scale.view(E, problem.K)
 
 
-def _svdquant_factors(problem: Problem):
-    g = torch.Generator(device=TEST_DEVICE).manual_seed(87)
-    rows = problem.N * (2 if problem.gate else 1)
-    a = (
-        torch.randn(problem.svdquant_rank, problem.K, generator=g, device=TEST_DEVICE, dtype=problem.dtype)
-        / problem.K**0.5
-    )
-    b = torch.randn(rows, problem.svdquant_rank, generator=g, device=TEST_DEVICE, dtype=problem.dtype) * 20
-    return a, b
-
-
 def _fp32_intermediate(problem: Problem, op, A, expert_ids, B, Bs, Bs_global, As=None, As_global=None):
     """The fp32 GLU output on the format-quantized operands — the pre-requant oracle, shared by the
     global calibration (``_out_global``) and the reference (``_reference``), reading the SAME ``A``/
@@ -708,11 +681,6 @@ def _fp32_intermediate(problem: Problem, op, A, expert_ids, B, Bs, Bs_global, As
         if bias is not None:
             ref = ref + bias.float()[local]
         ref[expert_ids.long() >= problem.E] = 0
-    if problem.svdquant_rank:
-        lora_a, lora_b = _svdquant_factors(problem)
-        down = (A_raw.float() @ lora_a.float().T).to(problem.dtype)
-        correction = (down.float() @ lora_b.float().T).to(problem.dtype)
-        ref = ref.to(problem.dtype) + correction
     if problem.gate and problem.act_fn is not None:  # act_fn=None: the raw gate|up columns
         gate_v, up_v = ref[..., 0::2], ref[..., 1::2]
         ref = apply_glu(gate_v, up_v, problem.act_fn, problem.swiglu_alpha, problem.swiglu_limit).float()
@@ -769,9 +737,6 @@ def _op(
         activation_scale_ub=problem.activation_scale_ub,
         quantize_output=problem.quantize_output,
     )
-    if problem.svdquant_rank:
-        lora_a, lora_b = _svdquant_factors(problem)
-        kw.update(svdquant_lora_a=lora_a, svdquant_lora_b=lora_b, simulate_unfused=True)
     if problem.pre_quant_scale:
         kw["a_pre_quant_scale"] = _pre_quant_scale(problem, op)
     if problem.gate:
@@ -932,8 +897,6 @@ def _skip_unsupported(problem: Problem, op: str) -> None:
     check) and non-MX input/output format knobs (its FP8 paths infer the quant from the scale shape and
     return the intermediate dense). Everything else — including full-precision (BF16/FP16) weights and
     a shared static activation scale — runs on all three ops."""
-    if problem.svdquant_rank and op != "matmul":
-        pytest.skip("SVDQuant checkpoint support is dense")
     if op != "matmul":
         return
     if problem.sentinel_fraction or problem.noncontiguous or problem.empty_expert:
@@ -1119,8 +1082,6 @@ _SWEEP_CELLS = [
         "matmul",
         mx_dynamic_matmul_kernel,
     ),
-    # SVDQuant prefill: the persistent tiles and the low-rank epilogue only this recipe admits
-    (Problem(weights="nvfp4", S=256, svdquant_rank=32, pre_quant_scale=True), "matmul", mx_dynamic_matmul_kernel),
     (
         Problem(weights="nvfp4", gate=True, activation_format="nvfp4", quantize_output=True, swizzled=True, S=8),
         "batched",
@@ -1488,62 +1449,6 @@ def test_embedding_invalid_index_fails_in_separate_process(index, packed):
         match="(?i)device-side assert|assertion failure",
     ):
         torch.multiprocessing.spawn(_embedding_invalid_index, args=(index, packed), nprocs=1)
-
-
-@pytest.mark.skipif(not SUPPORTS_SWIZZLED_SCALES, reason="native scaled MMA required")
-@pytest.mark.parametrize("strategy", ["split", "persistent"])
-def test_svdquant_scheduling(monkeypatch, strategy):
-    """Force both schedules: a short correctness tune can miss split-K or multiple tile iterations."""
-    tuner = mx_dynamic_matmul_kernel
-    persistent = strategy == "persistent"
-    config = next(
-        c
-        for c in tuner.configs
-        if c.kwargs.get("SPLIT_K") == (1 if persistent else 4)
-        and c.kwargs["PERSISTENT"] == persistent
-        and c.kwargs["BLOCK_SIZE_N"] == c.kwargs["BLOCK_SIZE_K"] == 128
-        and c.kwargs["WARP_SPEC"]
-        and c.num_warps == 4
-        and c.num_stages == 3
-    )
-    baseline = next(
-        c
-        for c in tuner.configs
-        if c.kwargs == dict(config.kwargs, PERSISTENT=False)
-        and c.num_warps == config.num_warps
-        and c.num_stages == config.num_stages
-    )
-    monkeypatch.setattr(tuner, "configs", [config])
-    monkeypatch.setattr(tuner, "early_config_prune", None)
-    tuner.cache.clear()
-    if persistent:
-        monkeypatch.setattr(internals.matmul, "persistent_program_count", lambda _: 2)
-    problem = Problem(
-        weights="nvfp4",
-        S=384 if persistent else 1,
-        N=256,
-        K=256 if persistent else 1024,
-        svdquant_rank=32,
-        pre_quant_scale=True,
-        bias=True,
-        swizzled=True,
-        compile=True,
-    )
-    A, ids = _routed(problem)
-    B, Bs, global_scale = _make_weights(problem, WEIGHTS[problem.weights], 1)
-    try:
-        if persistent:
-            # Scheduling must preserve every bit, including BF16 midpoint choices from FP32 sum order.
-            act_global = _act_global(problem, A, ids)
-            actual = _op(problem, "matmul", A, ids, B, Bs, global_scale, As_global=act_global)
-            tuner.configs = [baseline]
-            tuner.cache.clear()
-            expected = _op(problem, "matmul", A, ids, B, Bs, global_scale, As_global=act_global)
-            assert torch.equal(actual, expected)
-        else:
-            _run_ref_vs_op(problem, "matmul", A, ids, B, Bs, global_scale)
-    finally:
-        tuner.cache.clear()
 
 
 @pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")

@@ -27,7 +27,7 @@ Baselines (the arms in `IMPL_COLORS`; each runs only on the formats it supports)
 | transformers | `transformers@main` (quantized experts through the `finegrained-fp8` hub kernel), `grouped_mm` / `batched_mm` (BF16) |
 | DeepGEMM | FP8, FP4, BF16 |
 | vLLM | `fused_moe`, CUTLASS FP8/FP4 GEMMs, Marlin (FP8 W8A16, MXFP4, INT4/INT8), ExLlama, humming |
-| FlashInfer | TRT-LLM routed MoE (block / per-tensor FP8, FP4, MXINT4), CUTLASS fused MoE, `mm_fp4` / `mm_mxfp8`, SVDQuant linear |
+| FlashInfer | TRT-LLM routed MoE (block / per-tensor FP8, FP4, MXINT4), CUTLASS fused MoE, `mm_fp4` / `mm_mxfp8` |
 | torch / cuBLAS | `scaled_grouped_mm`, `scaled_mm` (linear rows, and per expert for row-wise MoE), runtime dequant + BF16 GEMM |
 | other | FBGEMM / MSLK, SonicMoE, OpenAI `triton_kernels` (MXFP4), megablocks (BF16 dMoE), nvfp4-gemm (transformers' `NVFP4Linear`) |
 
