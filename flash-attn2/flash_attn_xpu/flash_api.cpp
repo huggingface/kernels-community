@@ -535,6 +535,8 @@ mha_fwd(
 
     // check inputs
     TORCH_CHECK(p_dropout < 1.0f, "FlashAttention dropout probability must be less than 1.0");
+    TORCH_CHECK(!alibi_slopes_.has_value(), "FlashAttention on XPU does not support alibi_slopes");
+    TORCH_CHECK(softcap == 0.0f, "FlashAttention on XPU does not support softcap");
 
     q = ensure_contiguous(q);
     const auto sizes = q.sizes();
@@ -569,7 +571,6 @@ mha_fwd(
                                     window_size_right, skv_causal) &&
           (!skv_causal || seqlen_k >= seqlen_q))) &&
         p_dropout == 0.0f && !return_softmax &&
-        !alibi_slopes_.has_value() && softcap == 0.0f &&
         seqlen_k > 0 && seqlen_k < (1 << 24) &&
         splitkv::supported(q, k, v, /*paged=*/false)) {
         auto queue = c10::xpu::getCurrentXPUStream(device_idx).queue();
@@ -754,6 +755,8 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads x head_siz
 
     auto q_dtype = q.dtype();
     TORCH_CHECK(p_dropout < 1.0f, "FlashAttention dropout probability must be less than 1.0");
+    TORCH_CHECK(!alibi_slopes_.has_value(), "FlashAttention on XPU does not support alibi_slopes");
+    TORCH_CHECK(softcap == 0.0f, "FlashAttention on XPU does not support softcap");
 
     TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
                 "FlashAttention backward only supports fp16 and bf16 data type");
@@ -944,6 +947,10 @@ mha_varlen_fwd(
 
     // check inputs
     TORCH_CHECK(p_dropout < 1.0f, "FlashAttention dropout probability must be less than 1.0");
+    TORCH_CHECK(!alibi_slopes_.has_value(), "FlashAttention on XPU does not support alibi_slopes");
+    TORCH_CHECK(softcap == 0.0f, "FlashAttention on XPU does not support softcap");
+    TORCH_CHECK(!seqused_k.has_value(), "FlashAttention varlen on XPU does not support seqused_k");
+    TORCH_CHECK(!leftpad_k_.has_value(), "FlashAttention varlen on XPU does not support leftpad_k");
 
     q = ensure_contiguous(q);
     const auto sizes = q.sizes();
@@ -982,9 +989,6 @@ mha_varlen_fwd(
             return t.is_xpu() && t.scalar_type() == at::kInt && t.dim() == 1;
         };
         if (max_seqlen_q >= 1 && p_dropout == 0.0f && !return_softmax &&
-            !alibi_slopes_.has_value() && softcap == 0.0f &&
-            !(seqused_k.has_value() && seqused_k->defined()) &&
-            !(leftpad_k_.has_value() && leftpad_k_->defined()) &&
             max_seqlen_k > 0 && (skv_paged || max_seqlen_k < (1 << 24)) &&
             int_dev(cu_seqlens_q) && int_dev(cu_seqlens_k) &&
             cu_seqlens_k.numel() == batch_size + 1 &&
@@ -1176,10 +1180,7 @@ mha_varlen_fwd(
          (small_page && (head_size_og == 96 || head_size_og == 192 ||
                          head_size_og == 512))) &&
         !needs_padding && !is_local &&
-        p_dropout == 0.0f && !return_softmax && softcap == 0.0f &&
-        !(alibi_slopes_.has_value() && alibi_slopes_->defined()) &&
-        !(seqused_k.has_value() && seqused_k->defined()) &&
-        !(leftpad_k_.has_value() && leftpad_k_->defined()) &&
+        p_dropout == 0.0f && !return_softmax &&
         cu_seqlens_q.scalar_type() == at::kInt &&
         cu_seqlens_k.scalar_type() == at::kInt &&
         q_padded.numel() <= kInt32Max && out_padded.numel() <= kInt32Max &&
@@ -1347,6 +1348,8 @@ mha_varlen_bwd(
     compat::select_device(device_idx);
 
     TORCH_CHECK(p_dropout < 1.0f, "FlashAttention dropout probability must be less than 1.0");
+    TORCH_CHECK(!alibi_slopes_.has_value(), "FlashAttention on XPU does not support alibi_slopes");
+    TORCH_CHECK(softcap == 0.0f, "FlashAttention on XPU does not support softcap");
 
     auto q_dtype = q.dtype();
     TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
@@ -1549,6 +1552,7 @@ mha_fwd_kvcache(
 
     TORCH_CHECK(!alibi_slopes_.has_value(),
                 "FlashAttention KVCache on XPU does not support alibi_slopes.");
+    TORCH_CHECK(softcap == 0.0f, "FlashAttention KVCache on XPU does not support softcap.");
 
     auto q_dtype = q.dtype();
     TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
@@ -1605,7 +1609,6 @@ mha_fwd_kvcache(
              window_size_left < 0 && !is_causal ? -1 : window_size_right,
              skv_causal)) &&
         (num_splits != 1 || (paged_KV && splitkv::small_page(kcache))) &&
-        softcap == 0.0f &&
         !rotary_cos_.has_value() && !cache_batch_idx_.has_value() &&
         !leftpad_k_.has_value() && seqlen_k > 0 &&
         (paged_KV || seqlen_k < (1 << 24)) &&

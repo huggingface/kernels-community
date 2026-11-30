@@ -1973,6 +1973,35 @@ def test_flash_attn_splitkv(
 #       flash_attn2.layers.rotary (upstream baggage not shipped with this kernel).
 
 
+def test_flash_attn_xpu_rejects_unsupported(device):
+    """The XPU kernels do not implement these options, so they must raise
+    instead of silently returning attention computed without them."""
+    if device != "xpu":
+        pytest.skip("XPU-only check")
+    q = torch.randn(1, 4, 2, 64, device=device, dtype=torch.float16)
+    k = torch.randn(1, 8, 2, 64, device=device, dtype=torch.float16)
+    v = torch.randn_like(k)
+    slopes = torch.rand(2, device=device, dtype=torch.float32)
+    cu_q = torch.tensor([0, 4], device=device, dtype=torch.int32)
+    cu_k = torch.tensor([0, 8], device=device, dtype=torch.int32)
+    lens = torch.tensor([6], device=device, dtype=torch.int32)
+    varlen = (q[0], k[0], v[0], cu_q, cu_k, 4, 8)
+
+    for kwargs, match in ((dict(alibi_slopes=slopes), "alibi_slopes"),
+                          (dict(softcap=30.0), "softcap")):
+        with pytest.raises(RuntimeError, match=match):
+            flash_attn_func(q, k, v, **kwargs)
+        with pytest.raises(RuntimeError, match=match):
+            flash_attn_varlen_func(*varlen, **kwargs)
+        with pytest.raises(RuntimeError, match=match):
+            flash_attn_with_kvcache(q, k, v, **kwargs)
+    varlen_fwd = flash_attn2.flash_attn_interface._flash_attn_varlen_forward
+    for kwargs, match in ((dict(seqused_k=lens), "seqused_k"),
+                          (dict(leftpad_k=lens), "leftpad_k")):
+        with pytest.raises(RuntimeError, match=match):
+            varlen_fwd(*varlen, 0.0, 0.125, False, **kwargs)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_flash_attn_kvcache_empty_rows(device, dtype):
     """Rows with no KV at all must be skipped before knew/vnew are appended.
