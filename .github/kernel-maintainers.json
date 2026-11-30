@@ -8,7 +8,6 @@
   "bitsandbytes-mps": [],
   "causal-conv1d": [],
   "cv-utils": [],
-  "deep-ep": ["U054KJK89C2"],
   "deep-gemm": ["U08Q42K8MGW", "U054KJK89C2"],
   "deformable-detr": [],
   "einops": [],
