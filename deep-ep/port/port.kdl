@@ -1,0 +1,321 @@
+recipe version=1
+
+// DeepEP 2.5.0 and the DeepJIT commit its submodule pins.
+source repo="https://github.com/deepseek-ai/DeepEP.git" commit="def865146e95aa9ea223e277c0a8a4c6b81e5ac7"
+vendor name="deepjit" repo="https://github.com/deepseek-ai/DeepJIT.git" commit="cba802df081985141eeee36803685775c183a047" path="." to="third-party/deep_jit"
+
+// Only the host extension is built; DeepJIT compiles the GPU kernels at runtime,
+// so of DeepJIT only the headers are needed.
+prune keep=".gitignore,LICENSE,README.md,csrc/**,deep_ep/**,tests/**,third-party/tilelang_ops/**,third-party/deep_jit/include/**,third-party/deep_jit/README.md"
+
+// The Python package, including `include/`, which the runtime JIT compiles against.
+move from="deep_ep" to="torch-ext/deep_ep"
+
+// The Hub loader imports under a generated module name.
+convert_import in="torch-ext/deep_ep/**/*.py" prefix="deep_ep" changes=10
+relativize_imports in="torch-ext/deep_ep/**/*.py" package_root="torch-ext/deep_ep" changes=13
+
+// pybind11 registrations are replaced by torch-ext/torch_binding.cpp.
+rewrite in="csrc/**/*.hpp" \
+    pattern="static void :[[fn]](pybind11::module_& m) {:[body]}" \
+    with="#ifndef DEEP_EP_KERNELS\nstatic void :[fn](pybind11::module_& m) {:[body]}\n#endif" \
+    changes=7
+rewrite in="csrc/runtime/jit.hpp" \
+    pattern="inline void register_apis(pybind11::module_& module) {:[body]}" \
+    with="#ifndef DEEP_EP_KERNELS\ninline void register_apis(pybind11::module_& module) {:[body]}\n#endif" \
+    changes=1
+
+// csrc/kernels/comm/symmetric.hpp
+replace in="csrc/kernels/comm/symmetric.hpp" count=1 \
+    find=#"""
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <deep_ep/common/compiled.cuh>
+#include <deep_ep/common/exception.cuh>
+
+"""# \
+    with=#"""
+#include <unistd.h>
+#include <sys/syscall.h>
+#ifdef DEEP_EP_KERNELS
+// kernels-community: the manylinux_2_28 kernel headers predate pidfd (Linux 5.3/5.6), whose
+// syscall numbers are the same on all architectures
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_pidfd_getfd
+#define SYS_pidfd_getfd 438
+#endif
+#endif
+#include <deep_ep/common/compiled.cuh>
+#include <deep_ep/common/exception.cuh>
+
+"""#
+
+// csrc/runtime/jit.hpp
+replace in="csrc/runtime/jit.hpp" count=1 \
+    find=#"""
+#include <deep_ep/common/compiled.cuh>
+#include <deep_jit/backend/cuda/backend.hpp>
+#include <deep_jit/python_api.hpp>
+
+#include "../utils/system.hpp"
+
+"""# \
+    with=#"""
+#include <deep_ep/common/compiled.cuh>
+#include <deep_jit/backend/cuda/backend.hpp>
+#ifndef DEEP_EP_KERNELS
+#include <deep_jit/python_api.hpp>
+#endif
+
+#include "../utils/system.hpp"
+
+"""#
+
+// third-party/deep_jit/include/deep_jit/utils/exception.hpp
+replace in="third-party/deep_jit/include/deep_jit/utils/exception.hpp" count=1 \
+    find=#"""
+#pragma once
+
+#include <elfutils/libdwfl.h>
+
+#include <array>
+
+"""# \
+    with=#"""
+#pragma once
+
+#if __has_include(<elfutils/libdwfl.h>)
+#include <elfutils/libdwfl.h>
+#define DJ_HAS_LIBDWFL 1
+#else
+// kernels-community: without the elfutils headers, backtraces omit source lines
+#define DJ_HAS_LIBDWFL 0
+#endif
+
+#include <array>
+
+"""#
+replace in="third-party/deep_jit/include/deep_jit/utils/exception.hpp" count=1 \
+    find=#"""
+namespace detail {
+
+struct DwflApi {
+    struct FrameInfo {
+
+"""# \
+    with=#"""
+namespace detail {
+
+#if DJ_HAS_LIBDWFL
+struct DwflApi {
+    struct FrameInfo {
+
+"""#
+replace in="third-party/deep_jit/include/deep_jit/utils/exception.hpp" count=1 \
+    find=#"""
+    }
+};
+
+inline bool is_python_frame(const Dl_info& info) {
+
+"""# \
+    with=#"""
+    }
+};
+#else
+struct DwflApi {
+    struct FrameInfo {
+        const char* function = nullptr;
+        std::string file_line = "??:0";
+    };
+
+    void refresh() const {}
+    FrameInfo find(const std::uintptr_t) const { return {}; }
+};
+#endif
+
+inline bool is_python_frame(const Dl_info& info) {
+
+"""#
+
+// third-party/deep_jit/include/deep_jit/utils/gil.hpp
+replace in="third-party/deep_jit/include/deep_jit/utils/gil.hpp" count=1 \
+    find=#"""
+#include <optional>
+
+#include <pybind11/pybind11.h>
+
+namespace deep_jit {
+
+"""# \
+    with=#"""
+#include <optional>
+
+#ifndef DEEP_EP_KERNELS
+#include <pybind11/pybind11.h>
+#endif
+
+namespace deep_jit {
+
+"""#
+replace in="third-party/deep_jit/include/deep_jit/utils/gil.hpp" count=1 \
+    find=#"""
+class GilScopedRelease {
+public:
+    std::optional<pybind11::gil_scoped_release> release;
+
+
+"""# \
+    with=#"""
+class GilScopedRelease {
+public:
+#ifndef DEEP_EP_KERNELS
+    std::optional<pybind11::gil_scoped_release> release;
+
+
+"""#
+replace in="third-party/deep_jit/include/deep_jit/utils/gil.hpp" count=1 \
+    find=#"""
+            release.emplace();
+    }
+
+    GilScopedRelease(const GilScopedRelease&) = delete;
+
+"""# \
+    with=#"""
+            release.emplace();
+    }
+#else
+    // kernels-community: Torch already releases the GIL before running custom ops and custom class methods
+    GilScopedRelease() = default;
+#endif
+
+    GilScopedRelease(const GilScopedRelease&) = delete;
+
+"""#
+
+// torch-ext/deep_ep/__init__.py
+replace in="torch-ext/deep_ep/__init__.py" count=1 \
+    find=#"""
+import filecmp
+import glob
+import os
+import torch
+
+from .utils.find_pkgs import find_nccl_root
+
+# Set some default environment provided at setup
+
+"""# \
+    with=#"""
+import os
+import torch
+
+# kernels-community: must run before the extension is loaded, see `_nccl_symbols.py`
+from . import _nccl_symbols  # noqa: F401
+from ._runtime import find_nccl_root
+
+# Set some default environment provided at setup
+
+"""#
+replace in="torch-ext/deep_ep/__init__.py" count=1 \
+    find=#"""
+
+
+def check_nccl_so():
+    """
+    Verify that the NCCL library loaded at runtime matches the linked version.
+    Aborts if duplicate NCCL libraries are found or if versions mismatch.
+    """
+    if int(os.environ.get('EP_SUPPRESS_NCCL_CHECK', 0)):
+        return
+
+    # PyTorch may load another NCCL library, which is different to the linked one
+    with open('/proc/self/maps', 'r') as f:
+        loaded_nccl_so = None
+        for so in [line.strip().split(' ')[-1] for line in f if 'libnccl' in line]:
+            loaded_nccl_so = so if loaded_nccl_so is None else loaded_nccl_so
+            assert so == loaded_nccl_so, f'Duplicate NCCL runtime found in the current system: {so} and {loaded_nccl_so}'
+    linked_nccl_so_candidates = sorted(glob.glob(f'{find_nccl_root()}/lib/libnccl.so*'))
+    assert linked_nccl_so_candidates, f'No libnccl.so found in {find_nccl_root()}/lib/'
+    linked_nccl_so = linked_nccl_so_candidates[0]
+
+    # So checking binary-level equalness is necessary
+    # noinspection PyTypeChecker
+    assert filecmp.cmp(loaded_nccl_so, linked_nccl_so, shallow=False), \
+        (f'Invalid NCCL versions: {loaded_nccl_so} (loaded) v.s. {linked_nccl_so} (expected), '
+         f'please contact Chenggang or Shangyan to upgrade PyTorch NCCL version')
+
+
+def init_jit():
+    """
+    Initialize the JIT compilation runtime.
+    """
+    # noinspection PyUnresolvedReferences
+    from . import _C as _C
+    library_root_path = os.path.dirname(os.path.abspath(__file__))
+    _C.init_jit(library_root_path, find_nccl_root())
+
+
+# Run initialization
+check_nccl_so()
+init_jit()
+
+
+
+"""# \
+    with=#"""
+
+
+# kernels-community: upstream checks NCCL and initializes the JIT here, at import time. The Hub kernel
+# defers both to the first buffer construction (see `_runtime.py`), so that importing never needs a GPU,
+# a CUDA toolkit or a particular NCCL version.
+from ._runtime import check_nccl as check_nccl_so, ensure_initialized as init_jit
+
+
+
+"""#
+
+// Tests load the kernel through the Hub loader, which reaches submodules as
+// attributes. Load the test-only utilities (testing.py needs numpy) on first use.
+kernelize_imports in="tests/**/test_*.py" package="deep_ep" kernel="kernels-community/deep-ep" version=1 changes=51
+replace in="torch-ext/deep_ep/utils/__init__.py" \
+    find="from .event import EventHandle\n" \
+    with=#"""
+from .event import EventHandle
+
+# kernels-community: tests reach these through `kernels.get_kernel` as attributes
+_LAZY_SUBMODULES = {"gate", "refs", "testing"}
+
+
+def __getattr__(name):
+    if name in _LAZY_SUBMODULES:
+        import importlib
+        return importlib.import_module(f"{__name__}.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+"""#
+
+// Handwritten Torch bindings, runtime checks, CI subset and docs.
+overlay from="overlay"
+
+// Only the three host translation units compile; GPU kernels retain runtime JIT.
+kernel name="deep_ep" backend="cuda" src="csrc/**/*.hpp,csrc/kernels/comm/context.cpp,csrc/kernels/driver/driver.cpp,torch-ext/deep_ep/include/**,third-party/deep_jit/include/deep_jit/{backend/cuda,cache,runtime,utils}/**,torch-ext/compat/**/*.h" \
+    capabilities="9.0a,10.0a" depends="torch" \
+    include="torch-ext/compat,csrc,torch-ext/deep_ep/include,third-party/deep_jit/include" \
+    cxx_flags="-std=c++20,-O3,-DDEEP_EP_KERNELS,-Wno-deprecated-declarations,-Wno-unused-variable,-Wno-sign-compare,-Wno-reorder,-Wno-attributes"
+
+manifest name="deep-ep" version=1 edition=6 license="MIT" \
+    upstream="https://github.com/deepseek-ai/DeepEP" backends="cuda" \
+    repo_id="kernels-community/deep-ep" cuda_minver="13.0" \
+    torch_src="torch-ext/*.{cpp,hpp}" torch_pyext="py,cuh" \
+    torch_include="torch-ext,torch-ext/compat,csrc,torch-ext/deep_ep/include,third-party/deep_jit/include"
+
+// manifest cannot emit [torch] cxx-flags yet.
+replace in="build.toml" count=1 find="[torch]\n" with=#"""
+[torch]
+cxx-flags = ["-std=c++20", "-DDEEP_EP_KERNELS", "-Wno-deprecated-declarations", "-Wno-unused-variable", "-Wno-sign-compare", "-Wno-reorder", "-Wno-attributes"]
+
+"""#
