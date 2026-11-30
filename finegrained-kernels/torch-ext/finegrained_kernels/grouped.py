@@ -80,6 +80,7 @@ from .quant import (
     static_expert_act_operands,
     swizzle_grouped_mx_scales,
     tensor_wide_act_operands,
+    prepare_fp8_mx_inputs,
     permute_routed_rows,
 )
 from .swizzle import swizzled_scale_descriptor
@@ -3201,7 +3202,7 @@ def mx_dynamic_matmul_grouped(
     """
     assert A.ndim == 2 and B.ndim == 3 and Bs.ndim in (3, 5)  # 5D = pre-swizzled
     num_rows = routed_rows(A, gather_idx, scatter_idx, expert_start, B.shape[0])
-    if a_pre_quant_scale is not None:
+    if a_pre_quant_scale is not None and activation_format != "fp8":
         assert As is None, "pre_quant_scale applies before activation quantization; pass raw inputs"
         A = permute_routed_rows(
             A,
@@ -3213,6 +3214,43 @@ def mx_dynamic_matmul_grouped(
             num_experts=B.shape[0],
         )
         gather_idx = None
+    if activation_format == "fp8":
+        assert not quantize_output and a_global_scale is None, (
+            "ordinary FP8 inputs use As=input_scale and no fused requant"
+        )
+        output_dtype = resolve_output_dtype(output_dtype, A, None)
+        group = mx_scale_family(Bs, A.shape[-1])
+        weight_upcast = Bs.ndim == 3 and Bs.dtype == torch.float8_e4m3fn and group == MX_SCALE_GROUP_K
+        A, As, a_global_scale = prepare_fp8_mx_inputs(
+            A,
+            As,
+            ue8m0_as_uint8(Bs).dtype,
+            group,
+            B.shape[0],
+            num_rows,
+            gather_idx,
+            expert_start=expert_start,
+            pre_quant_scale=a_pre_quant_scale,
+            storage_dtype=torch.bfloat16 if weight_upcast else FP8_DTYPE,
+        )
+        gather_idx = None
+        if weight_upcast:
+            return mx_weight_only_matmul_grouped(
+                A,
+                B,
+                Bs,
+                expert_start,
+                output_dtype=output_dtype,
+                gate=gate,
+                act_fn=act_fn,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_limit=swiglu_limit,
+                simulate_unfused=simulate_unfused,
+                scatter_idx=scatter_idx,
+                b_global_scale=b_global_scale,
+                a_global_scale=a_global_scale,
+                bias=bias,
+            )
     assert B.dtype in (torch.int8, torch.float8_e4m3fn), (
         f"B must be int8 (packed E2M1) or float8_e4m3fn (E4M3), got {B.dtype}"
     )
@@ -3291,7 +3329,7 @@ def mx_dynamic_matmul_grouped(
         or (swizzled_scales and As is None and expand_regime(gather_idx.numel(), num_experts))
     )
     if a_global_scale is not None:
-        assert activation_format == "nvfp4", "an activation global requires NVFP4"
+        assert activation_format in ("nvfp4", "fp8"), "an activation global requires NVFP4 or calibrated tensor-FP8"
         assert not quantize_per_routed_row or As is None, "a per-expert a_global_scale under a gather needs a raw A"
     if quantize_per_routed_row:
         a_vals, act_scales, n_m_tiles = mx_act_quant_routed_rows(
