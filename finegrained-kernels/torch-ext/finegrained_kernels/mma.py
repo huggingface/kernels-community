@@ -41,24 +41,14 @@ def mx_dot_scaled(
     accumulator the caller takes column 0 of (never a fresh per-step init, which trips the sm_100
     accumulator-init pass). A packed ``a`` stays packed (the E4M3-scaled mxf4nvf4 kind is fp4 x fp4
     only) and the token's group scale broadcasts to the rhs columns."""
-    a_fmt: tl.constexpr = (
-        "e2m1" if a.dtype == tl.uint8
-        else ("e4m3" if a.dtype == tl.float8e4nv else "bf16")
-    )
+    a_fmt: tl.constexpr = "e2m1" if a.dtype == tl.uint8 else ("e4m3" if a.dtype == tl.float8e4nv else "bf16")
     w_fmt: tl.constexpr = "e2m1" if w.dtype == tl.uint8 else "e4m3"
     if SWAP_AB:
         rhs = swap_pad_rhs(a, BLOCK_SIZE_K // 2 if a.dtype == tl.uint8 else BLOCK_SIZE_K)
         if a_scale.dtype == tl.uint8:  # UE8M0 broadcast via the zero-add idiom
-            asc = tl.trans(
-                a_scale[:, None]
-                + tl.zeros((BLOCK_SIZE_K // SCALE_GROUP_K, MMA_N_ATOM), tl.uint8)
-            )
+            asc = tl.trans(a_scale[:, None] + tl.zeros((BLOCK_SIZE_K // SCALE_GROUP_K, MMA_N_ATOM), tl.uint8))
         else:  # E4M3 (NVFP4) — no fp8 arithmetic; materialize the broadcast directly
-            asc = tl.trans(
-                tl.broadcast_to(
-                    a_scale[:, None], (BLOCK_SIZE_K // SCALE_GROUP_K, MMA_N_ATOM)
-                )
-            )
+            asc = tl.trans(tl.broadcast_to(a_scale[:, None], (BLOCK_SIZE_K // SCALE_GROUP_K, MMA_N_ATOM)))
         acc = tl.dot_scaled(w, w_scale, w_fmt, rhs, asc, a_fmt, acc)
     else:
         acc = tl.dot_scaled(a, a_scale, a_fmt, w, w_scale, w_fmt, acc)
@@ -98,7 +88,11 @@ def mx_dot_rescale(
             acc = tl.dot(wd, swap_pad_rhs(ad, BLOCK_SIZE_K), acc)
         else:
             wf = e2m1_to_f32(w) if w.dtype == tl.uint8 else w.to(tl.float32)
-            wd = (wf.reshape(NG, GK, w.shape[1]) * tl.trans(w_s)[:, None, :]).reshape(BLOCK_SIZE_K, w.shape[1]).to(tl.bfloat16)
+            wd = (
+                (wf.reshape(NG, GK, w.shape[1]) * tl.trans(w_s)[:, None, :])
+                .reshape(BLOCK_SIZE_K, w.shape[1])
+                .to(tl.bfloat16)
+            )
             ad = (af.reshape(af.shape[0], NG, GK) * a_s[:, :, None]).reshape(af.shape[0], BLOCK_SIZE_K).to(tl.bfloat16)
             acc = tl.dot(ad, wd, acc)
     else:
@@ -113,8 +107,14 @@ def mx_dot_rescale(
 
 
 @triton.jit
-def mx_weight_upcast(w, w_scale, BLOCK_SIZE_K: tl.constexpr, N: tl.constexpr, SCALE_GROUP_K: tl.constexpr,
-                     OUT_DTYPE: tl.constexpr = tl.bfloat16):
+def mx_weight_upcast(
+    w,
+    w_scale,
+    BLOCK_SIZE_K: tl.constexpr,
+    N: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
+    OUT_DTYPE: tl.constexpr = tl.bfloat16,
+):
     """Upcast one MXFP4/MXFP8 weight K-tile ``[BK, N]`` to ``OUT_DTYPE`` for the weight-only path: unpack
     E2M1 -> bf16 directly (fp8 passes through a cast) and apply each ``SCALE_GROUP_K``-row K-group's
     UE8M0 group scale. ``w_scale`` is ``[N, BK // SCALE_GROUP_K]`` (per-N-row, per-group); transposed
@@ -162,15 +162,18 @@ def mx_weight_only_compute(
     (both dot arms keep the token in M). Single return — only the taken branch compiles."""
     if SWAP_AB:
         acc = mx_weight_only_scalar_swapped(
-            acc, tl.reshape(a, (BLOCK_SIZE_K,)), w, w_scale,
-            N_WIDTH, BLOCK_SIZE_K, SCALE_GROUP_K,
+            acc,
+            tl.reshape(a, (BLOCK_SIZE_K,)),
+            w,
+            w_scale,
+            N_WIDTH,
+            BLOCK_SIZE_K,
+            SCALE_GROUP_K,
         )
     elif COMPUTE_MODE == "dot_scaled":
         acc = mx_dot_scaled(acc, a, None, w, w_scale)
     else:
-        acc = acc + tl.dot(
-            a, mx_weight_upcast(w, w_scale, BLOCK_SIZE_K, N_WIDTH, SCALE_GROUP_K, a.dtype)
-        )
+        acc = acc + tl.dot(a, mx_weight_upcast(w, w_scale, BLOCK_SIZE_K, N_WIDTH, SCALE_GROUP_K, a.dtype))
     return acc
 
 
@@ -197,9 +200,7 @@ def mx_weight_only_scalar_swapped(
     wq = e2m1_cols_to_f32(w) if w.dtype == tl.uint8 else w.to(tl.float32)  # [ROWS_W, BK]
     prod = wq * a.to(tl.float32)[None, :]
     grp = tl.sum(tl.reshape(prod, (ROWS_W, NG, SCALE_GROUP_K)), axis=2)  # [ROWS_W, NG]
-    return acc + tl.reshape(
-        tl.sum(grp * decode_group_scale(w_scale), axis=1), (1, ROWS_W)
-    )
+    return acc + tl.reshape(tl.sum(grp * decode_group_scale(w_scale), axis=1), (1, ROWS_W))
 
 
 @triton.jit
@@ -259,7 +260,8 @@ def mx_compute(
     column-unpack it losslessly). The acc shapes diverge across modes and orientations, but only
     the taken constexpr branch compiles, so the single return never has to unify them.
     ``BLOCK_SIZE_N`` is the weight tile's row count — the gate_up kernels pass ``2*BN`` with the
-    INTERLEAVED gate|up tile (gate on even rows, up on odd; split back via ``split_gate_up``): one load and one MMA for both
+    INTERLEAVED gate|up tile (gate on even rows, up on odd; split back via ``split_gate_up``): one load and one MMA
+    for both
     projections keeps the native microscaled-MMA M=128 operand at BN=64, doubling the CTAs on the
     parallelism-starved decode grid (dsv4 gate_up 1.34x, bit-exact)."""
     if SWAP_AB:
@@ -328,8 +330,14 @@ def fp8_dot(a, b, SWAP_AB: tl.constexpr, BLOCK_SIZE_K: tl.constexpr):
 
 @triton.jit
 def block_dynamic_dot(
-    acc, a, a_s, b, b_s,
-    block_k: tl.constexpr, SWAP_AB: tl.constexpr, USE_DOT_SCALED: tl.constexpr,
+    acc,
+    a,
+    a_s,
+    b,
+    b_s,
+    block_k: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+    USE_DOT_SCALED: tl.constexpr,
     FAKE_BATCH: tl.constexpr = False,
 ):
     """Accumulate one block-dynamic (1x128/128x128) fp8 K-tile into ``acc``, oriented by
@@ -380,5 +388,3 @@ def static_dot(acc, a, b, b_s, SWAP_AB: tl.constexpr, BLOCK_SIZE_K: tl.constexpr
     else:
         acc = tl.fma(d, b_sd[None, :], acc)
     return acc
-
-

@@ -80,9 +80,7 @@ def quantize_stack(experts, N, K):
     """Per-expert two-level NVFP4: packed weights, E4M3 scales and fp32 globals."""
     weights, scales, globals_ = [], [], []
     for _ in range(experts):
-        packed, scale, global_scale = nvfp4_quantize_two_level(
-            torch.randn(N, K, device="cuda", dtype=torch.bfloat16)
-        )
+        packed, scale, global_scale = nvfp4_quantize_two_level(torch.randn(N, K, device="cuda", dtype=torch.bfloat16))
         weights.append(packed)
         scales.append(scale)
         globals_.append(global_scale.reshape(()))
@@ -95,9 +93,7 @@ def measure(args):
     for projection, N, K in PROJECTIONS:
         weights, dense, global_scale = quantize_stack(args.experts, N, K)
         fixed, exceptions = encode_csf_scales(dense)
-        streams = finegrained_kernels.prepare_nvfp4_csf_scales(
-            fixed.cuda(), [stream.cuda() for stream in exceptions]
-        )
+        streams = finegrained_kernels.prepare_nvfp4_csf_scales(fixed.cuda(), [stream.cuda() for stream in exceptions])
         workspace = torch.empty_like(dense)
         decoded = finegrained_kernels.decompress_nvfp4_csf_scales(*streams)
         assert torch.equal(decoded.view(torch.uint8), dense.view(torch.uint8))
@@ -106,20 +102,14 @@ def measure(args):
             dense_bytes=dense.numel(),
         )
         for regime, tokens in (("decode", 1), ("prefill", args.prefill)):
-            A = torch.randn(
-                tokens * args.experts, K, device="cuda", dtype=torch.bfloat16
-            )
+            A = torch.randn(tokens * args.experts, K, device="cuda", dtype=torch.bfloat16)
             kwargs = dict(activation_format="nvfp4", b_global_scale=global_scale)
             if regime == "decode":
                 op = finegrained_kernels.matmul_batched
-                kwargs["expert_ids"] = torch.arange(
-                    args.experts, device="cuda", dtype=torch.int32
-                )
+                kwargs["expert_ids"] = torch.arange(args.experts, device="cuda", dtype=torch.int32)
             else:
                 op = finegrained_kernels.matmul_grouped
-                kwargs["expert_start"] = tokens * torch.arange(
-                    args.experts + 1, device="cuda", dtype=torch.int32
-                )
+                kwargs["expert_start"] = tokens * torch.arange(args.experts + 1, device="cuda", dtype=torch.int32)
 
             def run_dense():
                 return op(A, weights, Bs=dense, **kwargs)
@@ -149,9 +139,7 @@ def measure(args):
 
 
 def plot(records):
-    plt.rcParams.update(
-        {"font.size": 11, "axes.spines.top": False, "axes.spines.right": False}
-    )
+    plt.rcParams.update({"font.size": 11, "axes.spines.top": False, "axes.spines.right": False})
     device, experts = records[0]["device"], records[0]["experts"]
     sizes = {r["projection"]: r for r in records}
     dense_mb = [sizes[p]["dense_bytes"] / 1e6 for p, _, _ in PROJECTIONS]
@@ -179,8 +167,14 @@ def plot(records):
     ax.bar_label(ax.bar(x - 0.19, dense, 0.38, label="Dense scales", color=BLUE), fmt="%.0f", padding=3, fontsize=9)
     ax.bar(x + 0.19, csf, 0.38, label="CSF streams", color=ORANGE)
     bars = ax.bar(
-        x + 0.19, np.full(len(x), workspace_mb), 0.38, bottom=csf,
-        label="One shared dense workspace", color=GRAY, hatch="///", edgecolor="white",
+        x + 0.19,
+        np.full(len(x), workspace_mb),
+        0.38,
+        bottom=csf,
+        label="One shared dense workspace",
+        color=GRAY,
+        hatch="///",
+        edgecolor="white",
     )
     ax.bar_label(bars, labels=[f"{v:.0f}" for v in csf + workspace_mb], padding=3, fontsize=9)
     ax.set(
@@ -194,36 +188,49 @@ def plot(records):
     ax.legend(frameon=False, fontsize=9)
     fig.suptitle(f"NVFP4 CSF scale memory — {experts} experts, scale tensors only", fontsize=15, y=1.01)
     fig.text(
-        0.5, -0.06,
+        0.5,
+        -0.06,
         "Synthetic scales from random weights; the right panel scales the measured per-stack sizes.\n"
         "FP4 weights, activations and other model memory are excluded. Compression is lossless.",
-        ha="center", fontsize=10,
+        ha="center",
+        fontsize=10,
     )
     fig.tight_layout()
     fig.savefig(os.path.join(OUT_DIR, "bench_moe_csf_memory.png"), dpi=160, bbox_inches="tight")
     plt.close(fig)
 
     fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.0), sharey=True)
-    for ax, key, title in zip(
-        axes, ("warm_us", "cold_us"), ("Warm CUDA-graph replay", "L2-flushed CUDA-graph replay")
-    ):
+    for ax, key, title in zip(axes, ("warm_us", "cold_us"), ("Warm CUDA-graph replay", "L2-flushed CUDA-graph replay")):
         x = np.arange(len(records))
         dense = [r["dense"][key] for r in records]
         csf = [r["csf"][key] for r in records]
-        ax.bar_label(ax.bar(x - 0.19, dense, 0.38, color=BLUE, label="Dense scales + NVFP4 GEMM"), fmt="%.1f", padding=3, fontsize=10)
-        ax.bar_label(ax.bar(x + 0.19, csf, 0.38, color=ORANGE, label="CSF decode + same NVFP4 GEMM"), fmt="%.1f", padding=3, fontsize=10)
+        ax.bar_label(
+            ax.bar(x - 0.19, dense, 0.38, color=BLUE, label="Dense scales + NVFP4 GEMM"),
+            fmt="%.1f",
+            padding=3,
+            fontsize=10,
+        )
+        ax.bar_label(
+            ax.bar(x + 0.19, csf, 0.38, color=ORANGE, label="CSF decode + same NVFP4 GEMM"),
+            fmt="%.1f",
+            padding=3,
+            fontsize=10,
+        )
         labels = [
-            f"{r['projection'].title()} {r['regime']}\n{r['tokens_per_expert']} token{'s' if r['tokens_per_expert'] != 1 else ''}/expert"
+            f"{r['projection'].title()} {r['regime']}\n"
+            f"{r['tokens_per_expert']} token{'s' if r['tokens_per_expert'] != 1 else ''}/expert"
             for r in records
         ]
         ax.set(xticks=x, xticklabels=labels, ylabel="Latency (µs)", title=title, ylim=(0, max(dense + csf) * 1.28))
         ax.legend(frameon=False, fontsize=9, loc="upper left")
     fig.suptitle(f"{device}: CSF decode cost on top of the NVFP4 GEMM", fontsize=15, y=1.01)
     fig.text(
-        0.5, -0.06,
+        0.5,
+        -0.06,
         f"{experts} experts; decode + GEMM measured together. Lower is faster.\n"
         "Synthetic NVFP4 weights and scales. Kernel timings, not model throughput.",
-        ha="center", fontsize=10,
+        ha="center",
+        fontsize=10,
     )
     fig.tight_layout()
     fig.savefig(os.path.join(OUT_DIR, "bench_moe_csf_latency.png"), dpi=160, bbox_inches="tight")

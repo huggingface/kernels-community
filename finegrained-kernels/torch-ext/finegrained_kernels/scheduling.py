@@ -23,9 +23,7 @@ from .compat import compile_time_only_triton_op, compile_time_only_triton_wrap, 
 
 
 @triton.jit
-def build_tile_layout(
-    ExpertStart, NUM_EXPERTS: tl.constexpr, BLOCK_SIZE_M: tl.constexpr
-):
+def build_tile_layout(ExpertStart, NUM_EXPERTS: tl.constexpr, BLOCK_SIZE_M: tl.constexpr):
     """Load ``expert_start`` once and derive the per-BM tile layout vectors (kept in
     registers for the whole persistent loop): per-expert first sorted row, token count,
     exclusive tile-start cumsum, and the total M-tile count. ``ExpertStart`` is
@@ -35,25 +33,19 @@ def build_tile_layout(
     exp_end = tl.load(ExpertStart + e_offs + 1)
     freqs = exp_end - exp_start
     tiles_per_e = (freqs + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
-    tile_start_excl = (
-        tl.cumsum(tiles_per_e, 0) - tiles_per_e
-    )  # first tile index of expert e
+    tile_start_excl = tl.cumsum(tiles_per_e, 0) - tiles_per_e  # first tile index of expert e
     total_m_tiles = tl.sum(tiles_per_e, 0)
     return exp_start, freqs, tile_start_excl, total_m_tiles, e_offs
 
 
 @triton.jit
-def resolve_tile_inline(
-    pid_m, exp_start, freqs, tile_start_excl, e_offs, BLOCK_SIZE_M: tl.constexpr
-):
+def resolve_tile_inline(pid_m, exp_start, freqs, tile_start_excl, e_offs, BLOCK_SIZE_M: tl.constexpr):
     """Map an M-tile id to its owning expert + the tile's sorted row range, from the
     register-resident layout (no global loads). Returns ``(expert_id, sorted_indices,
     row_mask)``."""
     # Bucketize via the exclusive tile cumsum: #experts whose tile-start <= pid_m, minus 1.
     expert_id = tl.sum((tile_start_excl <= pid_m).to(tl.int32), 0) - 1
-    sel = (
-        e_offs == expert_id
-    )  # scalar-index the E-vectors via mask-sum (no dynamic index)
+    sel = e_offs == expert_id  # scalar-index the E-vectors via mask-sum (no dynamic index)
     e_start = tl.sum(tl.where(sel, exp_start, 0), 0)
     e_tile_start = tl.sum(tl.where(sel, tile_start_excl, 0), 0)
     freq = tl.sum(tl.where(sel, freqs, 0), 0)
@@ -63,6 +55,7 @@ def resolve_tile_inline(
     row_mask = offs < freq - within * BLOCK_SIZE_M
     sorted_indices = tl.max_contiguous(m_start + offs, BLOCK_SIZE_M)
     return expert_id, sorted_indices, row_mask
+
 
 # Flat-slot tile per program for the O(S) routing kernels (count + scatter). These are small
 # latency-bound atomic kernels that want many programs: a sweep over {256..4096} x prefill shapes
@@ -83,9 +76,7 @@ def off_rank(expert_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
 
 
 @triton.jit
-def _exclusive_offsets_kernel(
-    ExpertFreq, ExpertStart, Counters, NUM_EXPERTS: tl.constexpr
-):
+def _exclusive_offsets_kernel(ExpertFreq, ExpertStart, Counters, NUM_EXPERTS: tl.constexpr):
     """Exclusive cumsum of per-expert token counts → ``expert_start`` (leading 0, trailing the
     local count), and zero the scatter counters, the EP-sentinel bucket's included — one launch.
     ``Counters`` None (no scatter follows) skips them."""
@@ -136,17 +127,13 @@ def _scatter_kernel(
 
 
 @triton.jit
-def _count_kernel(
-    ExpertIds, ExpertFreq, S, NUM_EXPERTS: tl.constexpr, BLOCK_SIZE: tl.constexpr
-):
+def _count_kernel(ExpertIds, ExpertFreq, S, NUM_EXPERTS: tl.constexpr, BLOCK_SIZE: tl.constexpr):
     """Per-expert token count via atomics — replaces ``torch.histc`` (no float cast), fixed
     ``(NUM_EXPERTS,)`` output stays CUDA-graph friendly. ``ExpertFreq`` is pre-zeroed."""
     offs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < S
     expert_id = tl.load(ExpertIds + offs, mask=mask, other=NUM_EXPERTS)
-    tl.atomic_add(
-        ExpertFreq + expert_id, 1, mask=mask & ~is_off_rank(expert_id, NUM_EXPERTS), sem="relaxed"
-    )
+    tl.atomic_add(ExpertFreq + expert_id, 1, mask=mask & ~is_off_rank(expert_id, NUM_EXPERTS), sem="relaxed")
 
 
 def compute_grouped_scheduling(
@@ -173,12 +160,8 @@ def compute_grouped_scheduling(
     # the scheduling kernels hold the (E,) frequency/offset vectors in one tl.arange
     # block, which requires a power of 2 — fail here with a clear message instead of a
     # Triton compile error from an internal kernel
-    assert num_experts & (num_experts - 1) == 0, (
-        f"num_experts ({num_experts}) must be a power of 2"
-    )
-    gather_idx, scatter_idx, expert_start = _compute_grouped_scheduling(
-        expert_ids, num_experts, num_top_k
-    )
+    assert num_experts & (num_experts - 1) == 0, f"num_experts ({num_experts}) must be a power of 2"
+    gather_idx, scatter_idx, expert_start = _compute_grouped_scheduling(expert_ids, num_experts, num_top_k)
     return expert_start, gather_idx, scatter_idx
 
 
@@ -202,9 +185,7 @@ def _launch_expert_start(
     expert_freq = torch.zeros(num_experts, dtype=torch.int32, device=device)
     expert_start = torch.empty(num_experts + 1, dtype=torch.int32, device=device)
     with device_context(device):
-        compile_time_only_triton_wrap(_count_kernel)[
-            (triton.cdiv(num_routed_tokens, _ROUTING_BLOCK_SIZE),)
-        ](
+        compile_time_only_triton_wrap(_count_kernel)[(triton.cdiv(num_routed_tokens, _ROUTING_BLOCK_SIZE),)](
             expert_ids,
             expert_freq,
             num_routed_tokens,
@@ -220,16 +201,12 @@ def _launch_expert_start(
     return expert_start
 
 
-@compile_time_only_triton_op(
-    add_op_namespace_prefix("compute_expert_start"), mutates_args=(), opaque=True
-)
+@compile_time_only_triton_op(add_op_namespace_prefix("compute_expert_start"), mutates_args=(), opaque=True)
 def _compute_expert_start(expert_ids: torch.Tensor, num_experts: int) -> torch.Tensor:
     return _launch_expert_start(expert_ids.int().contiguous(), num_experts)
 
 
-@compile_time_only_triton_op(
-    add_op_namespace_prefix("compute_grouped_scheduling"), mutates_args=(), opaque=True
-)
+@compile_time_only_triton_op(add_op_namespace_prefix("compute_grouped_scheduling"), mutates_args=(), opaque=True)
 def _compute_grouped_scheduling(
     expert_ids: torch.Tensor, num_experts: int, num_top_k: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -241,9 +218,7 @@ def _compute_grouped_scheduling(
     perm = torch.empty(num_routed_tokens, dtype=torch.int32, device=device)
     perm_token = torch.empty(num_routed_tokens, dtype=torch.int32, device=device)
     with device_context(device):
-        compile_time_only_triton_wrap(_scatter_kernel)[
-            (triton.cdiv(num_routed_tokens, _ROUTING_BLOCK_SIZE),)
-        ](
+        compile_time_only_triton_wrap(_scatter_kernel)[(triton.cdiv(num_routed_tokens, _ROUTING_BLOCK_SIZE),)](
             expert_ids,
             perm,
             perm_token,
@@ -269,19 +244,16 @@ def packed_schedule_capacity(num_routed_tokens: int, num_experts: int) -> int:
     return (num_routed_tokens + PACKED_SCHEDULE_BM - 1) // PACKED_SCHEDULE_BM + num_experts
 
 
-def build_packed_schedule(
-    expert_start: torch.Tensor, num_routed_tokens: int, num_experts: int
-) -> torch.Tensor:
+def build_packed_schedule(expert_start: torch.Tensor, num_routed_tokens: int, num_experts: int) -> torch.Tensor:
     """Allocate + fill the packed tile schedule (one launch, fixed shape — graph-safe)."""
     schedule = torch.empty(
         1 + 3 * packed_schedule_capacity(num_routed_tokens, num_experts),
-        dtype=torch.int32, device=expert_start.device,
+        dtype=torch.int32,
+        device=expert_start.device,
     )
     pow2 = triton.next_power_of_2(num_experts)
     with device_context(expert_start.device):
-        compile_time_only_triton_wrap(_packed_schedule_kernel)[(pow2,)](
-            expert_start, schedule, NUM_EXPERTS=pow2
-        )
+        compile_time_only_triton_wrap(_packed_schedule_kernel)[(pow2,)](expert_start, schedule, NUM_EXPERTS=pow2)
     return schedule
 
 
@@ -328,9 +300,7 @@ def prefetch_packed_entry(Schedule, pid_m, total_m_tiles):
     instead of serializing into every tile (~300ns/tile, the packed arm's whole overhead)."""
     m = pid_m < total_m_tiles
     entry = Schedule + 1 + pid_m * 3
-    return (tl.load(entry, mask=m, other=0),
-            tl.load(entry + 1, mask=m, other=0),
-            tl.load(entry + 2, mask=m, other=0))
+    return (tl.load(entry, mask=m, other=0), tl.load(entry + 1, mask=m, other=0), tl.load(entry + 2, mask=m, other=0))
 
 
 @triton.jit
@@ -421,8 +391,9 @@ def resolve_grouped_tile(
 
 
 @triton.jit
-def _gather_local_rows_kernel(Src, Dst, GatherIdx, ExpertStart, row_words, NUM_EXPERTS: tl.constexpr,
-                              BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
+def _gather_local_rows_kernel(
+    Src, Dst, GatherIdx, ExpertStart, row_words, NUM_EXPERTS: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr
+):
     """``Dst[r] = Src[GatherIdx[r]]`` for ``BLOCK_R`` routed rows per program, in machine words; the
     EP-sentinel tail past ``expert_start[E]`` is never read, so a program wholly inside it returns."""
     local = tl.load(ExpertStart + NUM_EXPERTS)
@@ -449,8 +420,15 @@ def _gather_local_rows(x, gather_idx, expert_start, num_experts):
     out = torch.empty(S, rows.shape[1], device=x.device, dtype=word)
     with device_context(x.device):
         compile_time_only_triton_wrap(_gather_local_rows_kernel)[(triton.cdiv(S, 4),)](
-            rows, out, gather_idx, expert_start, rows.shape[1], NUM_EXPERTS=num_experts,
-            BLOCK_R=4, BLOCK_C=256, num_warps=4,
+            rows,
+            out,
+            gather_idx,
+            expert_start,
+            rows.shape[1],
+            NUM_EXPERTS=num_experts,
+            BLOCK_R=4,
+            BLOCK_C=256,
+            num_warps=4,
         )
     return out.view(x.dtype).view(S, *x.shape[1:])
 

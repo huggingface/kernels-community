@@ -284,9 +284,7 @@ def _mx_inline_harness(X, Q, S, M: tl.constexpr, N: tl.constexpr, FORMAT: tl.con
     q, s = mx_act_quant_inline(x.to(tl.float32), M, N, 32, FORMAT)
     width: tl.constexpr = N // 2 if FORMAT == "mxfp4" else N
     tl.store(Q + tl.arange(0, M)[:, None] * width + tl.arange(0, width)[None, :], q)
-    tl.store(
-        S + tl.arange(0, M)[:, None] * (N // 32) + tl.arange(0, N // 32)[None, :], s
-    )
+    tl.store(S + tl.arange(0, M)[:, None] * (N // 32) + tl.arange(0, N // 32)[None, :], s)
 
 
 def _run_mx_inline(x, fmt):
@@ -361,9 +359,7 @@ def _nv_inline_harness(X, Q, S, M: tl.constexpr, N: tl.constexpr):
     x = tl.load(X + tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :])
     q, s = mx_act_quant_inline(x.to(tl.float32), M, N, 16, "nvfp4")
     tl.store(Q + tl.arange(0, M)[:, None] * (N // 2) + tl.arange(0, N // 2)[None, :], q)
-    tl.store(
-        S + tl.arange(0, M)[:, None] * (N // 16) + tl.arange(0, N // 16)[None, :], s
-    )
+    tl.store(S + tl.arange(0, M)[:, None] * (N // 16) + tl.arange(0, N // 16)[None, :], s)
 
 
 @pytest.mark.kernels_ci
@@ -415,6 +411,7 @@ def test_fp8_act_quant_block_dynamic_matches_reference(shape):
     torch.testing.assert_close(s, s_ref, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(y.float(), y_ref.float(), atol=1e-2, rtol=1e-2)
 
+
 def test_the_grouped_quant_grid_admits_only_its_tile_height():
     """The expert-sorted grid launches one program per 128-row tile (``build_tile_layout``'s pad
     granularity), and its row count is computed host-side from that, so a config with any other
@@ -423,17 +420,9 @@ def test_the_grouped_quant_grid_admits_only_its_tile_height():
     grid, so the pin cannot hang off the swizzle."""
     _quant_block_k_pruner = internals.quant._quant_block_k_pruner
 
-    configs = [
-        triton.Config({"BLOCK_K": bk, "BLOCK_T": bt}, num_warps=4)
-        for bk in (32, 64)
-        for bt in (32, 128)
-    ]
+    configs = [triton.Config({"BLOCK_K": bk, "BLOCK_T": bt}, num_warps=4) for bk in (32, 64) for bt in (32, 128)]
     for swizzled in (False, True):
-        grouped = _quant_block_k_pruner(
-            configs, {"K": 256, "SCALE_GROUP_K": 16, "SWIZZLED": swizzled, "GROUPED": True}
-        )
+        grouped = _quant_block_k_pruner(configs, {"K": 256, "SCALE_GROUP_K": 16, "SWIZZLED": swizzled, "GROUPED": True})
         assert grouped and all(c.kwargs["BLOCK_T"] == 128 for c in grouped)
-        dense = _quant_block_k_pruner(
-            configs, {"K": 256, "SCALE_GROUP_K": 16, "SWIZZLED": swizzled, "GROUPED": False}
-        )
+        dense = _quant_block_k_pruner(configs, {"K": 256, "SCALE_GROUP_K": 16, "SWIZZLED": swizzled, "GROUPED": False})
         assert {c.kwargs["BLOCK_T"] for c in dense} == {32, 128}

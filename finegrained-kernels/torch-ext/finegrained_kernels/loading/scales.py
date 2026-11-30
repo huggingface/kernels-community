@@ -20,8 +20,10 @@ import triton.language as tl
 
 from .._ops import add_op_namespace_prefix
 from ..compat import (
-    compile_time_only_triton_op, compile_time_only_triton_wrap,
-    device_context, sm_count,
+    compile_time_only_triton_op,
+    compile_time_only_triton_wrap,
+    device_context,
+    sm_count,
 )
 from ..quant import fp8_act_quant_inline, mx_act_quant_inline
 
@@ -77,8 +79,13 @@ def load_block_fp8_act_tile(
 
 @triton.jit
 def load_swizzled_scale(
-    desc, blk_idx, k_idx,
-    REP: tl.constexpr, REP_K: tl.constexpr, BLOCK: tl.constexpr, SCALE_COLS: tl.constexpr,
+    desc,
+    blk_idx,
+    k_idx,
+    REP: tl.constexpr,
+    REP_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    SCALE_COLS: tl.constexpr,
 ):
     """Bulk-load one scale tile from a ``SWIZZLE_32_4_4`` descriptor and un-swizzle it to the
     ``(BLOCK, SCALE_COLS)`` layout ``tl.dot_scaled`` consumes. ``REP = BLOCK // 128``,
@@ -180,9 +187,16 @@ def load_weight_scale_tile(
         # gate and up rows are the contiguous n_width span at the same pid_n, i.e. the plain read
         # over the doubled extent.
         b_s = load_swizzled_scale_tile(
-            bs_descriptor, bs_ptr, expert_id, pid_n, k_idx,
-            2 * N if GATE else N, K,
-            n_width, SCALE_COLS, SCALE_GROUP_K,
+            bs_descriptor,
+            bs_ptr,
+            expert_id,
+            pid_n,
+            k_idx,
+            2 * N if GATE else N,
+            K,
+            n_width,
+            SCALE_COLS,
+            SCALE_GROUP_K,
         )
     else:
         # affine per-group load off (expert, N-tile row, K-group) from the un-advanced base.
@@ -273,9 +287,7 @@ def load_mx_act_tile(
             a_raw = tl.load(a_ptrs, mask=row_mask[:, None], other=0.0).to(tl.float32)
         if as_global is not None:  # NVFP4 two-level: normalize by the calibrated act global
             a_raw = a_raw / tl.load(as_global + as_global_row).to(tl.float32)
-        a, a_scale = mx_act_quant_inline(
-            a_raw, BLOCK_SIZE_M, BLOCK_SIZE_K, SCALE_GROUP_K, FORMAT
-        )
+        a, a_scale = mx_act_quant_inline(a_raw, BLOCK_SIZE_M, BLOCK_SIZE_K, SCALE_GROUP_K, FORMAT)
     return a, a_scale
 
 
@@ -302,7 +314,7 @@ def decode_group_scale(scale):
         exponent = scale
         scale = (exponent.to(tl.int32) << 23).to(tl.float32, bitcast=True)
         # UE8M0 reserves byte 255 for NaN; byte 0 is the FP32 subnormal 2^-127.
-        scale = tl.where(exponent == 0, 2.0 ** -127, scale)
+        scale = tl.where(exponent == 0, 2.0**-127, scale)
         scale = tl.where(exponent == 255, float("nan"), scale)
     elif scale.dtype == tl.float8e4nv:
         scale = scale.to(tl.float32)
@@ -380,9 +392,7 @@ def prepare_nvfp4_csf_scales(
         raise ValueError("Invalid CSF slab shape")
     rows, cols = slabs * 16, (slab_bytes // 16 - 1) * 2
     if rows * cols > 1 << 24:
-        raise ValueError(
-            "CSF exception positions support at most 2**24 scales per matrix"
-        )
+        raise ValueError("CSF exception positions support at most 2**24 scales per matrix")
     if bool((fixed[:, :, :16] > 240).any()):
         raise ValueError("CSF row bases must be in 0..240")
     streams = [exceptions] if isinstance(exceptions, torch.Tensor) else list(exceptions)
@@ -390,23 +400,12 @@ def prepare_nvfp4_csf_scales(
         raise ValueError("CSF needs one exception stream per expert")
     offsets, words = [0], []
     for stream in streams:
-        if (
-            stream.dtype != torch.uint32
-            or stream.ndim != 1
-            or stream.device != fixed.device
-        ):
-            raise ValueError(
-                "CSF exception streams must be 1D uint32 tensors on the fixed stream's device"
-            )
+        if stream.dtype != torch.uint32 or stream.ndim != 1 or stream.device != fixed.device:
+            raise ValueError("CSF exception streams must be 1D uint32 tensors on the fixed stream's device")
         values = stream.to(torch.int64)
         positions = values & 0xFFFFFF
-        if positions.numel() and (
-            int(positions[-1]) >= rows * cols
-            or bool((positions[1:] <= positions[:-1]).any())
-        ):
-            raise ValueError(
-                "CSF exception positions must be sorted, unique and in range"
-            )
+        if positions.numel() and (int(positions[-1]) >= rows * cols or bool((positions[1:] <= positions[:-1]).any())):
+            raise ValueError("CSF exception positions must be sorted, unique and in range")
         offsets.append(offsets[-1] + stream.numel())
         words.append(stream)
     if offsets[-1] >= 1 << 32:
@@ -444,9 +443,7 @@ def _decode_fixed_kernel(
             row = pair // (COLS // 2)
             slab = expert.to(tl.int64) * (ROWS // 16) + row // 16
             slab_bytes: tl.constexpr = 16 * (1 + COLS // 2)
-            base = tl.load(Fixed + slab * slab_bytes + row % 16, pair < pairs, other=0).to(
-                tl.uint16
-            )
+            base = tl.load(Fixed + slab * slab_bytes + row % 16, pair < pairs, other=0).to(tl.uint16)
             packed = tl.load(
                 Fixed + slab * slab_bytes + 16 + (row % 16) * (COLS // 2) + pair % (COLS // 2),
                 pair < pairs,
@@ -560,11 +557,7 @@ def decompress_nvfp4_csf_scales(
     shape = (experts, rows, cols)
     if out is None:
         out = torch.empty(shape, dtype=torch.float8_e4m3fn, device=fixed.device)
-    if (
-        out.shape != shape
-        or out.dtype != torch.float8_e4m3fn
-        or not out.is_contiguous()
-    ):
+    if out.shape != shape or out.dtype != torch.float8_e4m3fn or not out.is_contiguous():
         raise ValueError(f"CSF workspace must be contiguous E4M3 with shape {shape}")
     if any(t.device != out.device for t in (fixed, exceptions, expert_offsets)):
         raise ValueError("CSF buffers and workspace must share a device")
@@ -591,7 +584,4 @@ def csf_weight_scales(
     so callers keep only the compressed streams resident. Dense scales pass through."""
     if exceptions is None:
         return scales
-    return decompress_nvfp4_csf_scales(
-        scales, exceptions, exception_offsets, expert_start=expert_start
-    )
-
+    return decompress_nvfp4_csf_scales(scales, exceptions, exception_offsets, expert_start=expert_start)
