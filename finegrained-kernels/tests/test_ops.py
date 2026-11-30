@@ -72,17 +72,14 @@ ue8m0_as_uint8 = internals.formats.ue8m0_as_uint8
 decode_group_scale = internals.scales.decode_group_scale
 nvfp4_act_quant = internals.quant.nvfp4_act_quant
 apply_glu = internals.epilogue.apply_glu
-block_fp8_weight_only_matmul_batched_kernel = internals.batched.block_fp8_weight_only_matmul_batched_kernel
 mx_dynamic_matmul_batched_kernel = internals.batched.mx_dynamic_matmul_batched_kernel
 w8a8_tensor_dynamic_fp8_matmul_batched_kernel = internals.batched.w8a8_tensor_dynamic_fp8_matmul_batched_kernel
-block_fp8_weight_only_matmul_grouped_kernel = internals.grouped.block_fp8_weight_only_matmul_grouped_kernel
 full_precision_matmul_grouped_kernel = internals.grouped.full_precision_matmul_grouped_kernel
 mx_dynamic_matmul_grouped_kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
 mx_weight_only_matmul_grouped_kernel = internals.grouped.mx_weight_only_matmul_grouped_kernel
 w8a8_block_dynamic_fp8_matmul_grouped_kernel = internals.grouped.w8a8_block_dynamic_fp8_matmul_grouped_kernel
 w8a8_block_static_fp8_matmul_grouped_kernel = internals.grouped.w8a8_block_static_fp8_matmul_grouped_kernel
 w8a8_tensor_dynamic_fp8_matmul_grouped_kernel = internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped_kernel
-block_fp8_weight_only_matmul_2d_kernel = internals.matmul.block_fp8_weight_only_matmul_2d_kernel
 full_precision_matmul_2d_kernel = internals.matmul.full_precision_matmul_2d_kernel
 mx_dynamic_matmul_kernel = internals.matmul.mx_dynamic_matmul_kernel
 w8a8_block_dynamic_fp8_matmul_kernel = internals.matmul.w8a8_block_dynamic_fp8_matmul_kernel
@@ -108,7 +105,6 @@ class Problem:
     swiglu_alpha: float | None = None
     swiglu_limit: float | None = None
     activation_format: str | None = None
-    activation_scale_ub: float | None = None
     quantize_output: bool = False
     per_expert_globals: bool = False  # activation (and requant output) globals calibrated per expert
     prequant: bool = False  # pass As explicitly (must be bit-identical to raw A)
@@ -127,8 +123,6 @@ class Problem:
     @property
     def id(self):
         tag = self.weights
-        if self.activation_scale_ub is not None:
-            tag += "_capped"
         if self.gate:
             tag += f"_gate_{self.act_fn}"
             if self.swiglu_alpha is not None:
@@ -189,38 +183,11 @@ def scenarios() -> list[Problem]:
             # differs only in column count). Reference un-swizzles the 5D Cs to the affine cell.
             if w in ("mxfp8", "mxfp8_u8", "mxfp4", "nvfp4"):
                 out.append(Problem(weights=w, gate=True, activation_format=fmt, quantize_output=True, swizzled=True))
-        default_in = {"fp8_128x128": "fp8", "fp8_tensor": "fp8", "fp8_rowwise": "fp8"}.get(w)
+        default_in = {"fp8_128x128": "fp8", "fp8_tensor": "fp8"}.get(w)
         for fmt in row["activation_formats"]:
             if fmt != default_in:
                 out.append(Problem(weights=w, activation_format=fmt))
     out += [
-        # Coarse and per-tensor FP8 with raw BF16/FP16 activations.
-        Problem(
-            ci=False, weights="fp8_128x128", activation_format="bf16", S=1, N=192, K=384, bias=True, dtype=torch.float16
-        ),
-        Problem(
-            ci=False,
-            weights="fp8_128x128_ue8m0",
-            activation_format="bf16",
-            S=8,
-            empty_expert=True,
-            sentinel_fraction=0.25,
-        ),
-        Problem(weights="fp8_tensor", activation_format="bf16", S=1, gate=True, bias=True, compile=True),
-        Problem(
-            weights="fp8_128x128", activation_format="bf16", S=257, N=256, K=512, gate=True, bias=True, compile=True
-        ),
-        Problem(
-            ci=False,
-            weights="fp8_128x128",
-            activation_format="bf16",
-            S=1025,
-            E=1,
-            N=192,
-            K=384,
-            compile=True,
-            bias=True,
-        ),
         Problem(weights="fp16", dtype=torch.float16),
         # gate WITHOUT requant (raw GLU intermediate) — one quantized + one full format
         Problem(weights="mxfp8", gate=True),
@@ -317,7 +284,6 @@ def scenarios() -> list[Problem]:
         Problem(weights="fp8_128x128", compile=True),
         Problem(weights="mxfp4", compile=True),
         Problem(weights="bf16", compile=True),  # the fp kernel's pre_hook under compile
-        Problem(ci=False, weights="fp8_rowwise", S=256, activation_scale_ub=0.5, compile=True),
         Problem(weights="fp8_tensor", static=True, compile=True),  # the static arm's operand marshalling
         # calibrated (static) activation quant, reached when As is a calibrated scale rather than
         # per-block. One value per quantized module, so the OP fixes the shape: a dense linear
@@ -327,19 +293,6 @@ def scenarios() -> list[Problem]:
         # per-TENSOR weights: the shipped static form (Ministral-3 dense, Mistral-4 MoE — both
         # write qscheme_act="TENSOR" with weight_block_size=None)
         Problem(weights="fp8_tensor", static=True),
-        # row-wise weights (Llama 4 FP8): the stacked gate|up rows carry their own scales, the swapped decode
-        # tile folds them on its other axis, a caller's per-token As rides as-is, and the launch-scale shape
-        # reaches the grouped kernel's descriptor / warp-specialized arms
-        Problem(weights="fp8_rowwise", gate=True),
-        Problem(ci=False, weights="fp8_rowwise", S=8),
-        Problem(ci=False, weights="fp8_rowwise", gate=True, S=8),
-        Problem(ci=False, weights="fp8_rowwise", prequant=True, compile=True),
-        Problem(ci=False, weights="fp8_rowwise", S=4096, E=8, prequant=True, noncontiguous=True),
-        Problem(weights="fp8_rowwise", static=True, S=17),
-        Problem(ci=False, weights="fp8_rowwise", S=257, bias=True, empty_expert=True, compile=True),
-        Problem(ci=False, weights="fp8_rowwise", S=2048, E=16, N=512, K=1024),
-        # the prefill expansion lays the routed rows out, and their per-token scales with them
-        Problem(ci=False, weights="fp8_rowwise", S=4096, E=8, sentinel_fraction=0.5),
         Problem(ci=False, weights="fp8_tensor", S=4096, E=8),
         # non-aligned N (64-grid, off the 128-grid — gpt-oss H=I=2880 shape). matmul_2d masks the
         # N-tail; routed MX runs the affine arm (per-row scales, any BN|N); routed FP8 rejects it
@@ -484,8 +437,6 @@ def _dequant_a(problem: Problem, op, A, expert_ids=None):
     calibrated static scale of each row's expert), plus the pre-quantized ``(Aq, As)`` form for the prequant round-trip
     check (``None`` where ``A`` stays raw)."""
     row = WEIGHTS[problem.weights]
-    if problem.activation_scale_ub is not None:
-        return quant_dequant_a(A, problem.K, activation_scale_ub=problem.activation_scale_ub), None
     static_scale = _static_scale(problem, op, A)
     act_global = _act_global(problem, A, expert_ids)
     if static_scale is not None:  # static (calibrated) activation quant
@@ -631,7 +582,6 @@ def _op(
     assert not problem.quantize_output or problem.activation_format not in (None, "bf16")
     kw = dict(
         activation_format=problem.activation_format,
-        activation_scale_ub=problem.activation_scale_ub,
         quantize_output=problem.quantize_output,
     )
     if problem.pre_quant_scale:
@@ -742,10 +692,6 @@ def _check(problem: Problem, dq_out, ref_cmp, expert_ids, op):
         atol, rtol = DTYPE_TO_TOL[problem.dtype]
         if IS_SM89:
             atol = max(atol, 1e-2 * ref_cmp[keep].abs().max().item())
-        if problem.weights.startswith("fp8_") and problem.activation_format == "bf16":
-            # SCALE_MODE places the weight scale on a bf16-rounded operand or on the fp32 partial, one bf16 rounding
-            # from the reference at the output's scale (B200: 2.6e-3..3.4e-3 of max|ref|, under 2^-8 = 3.9e-3)
-            atol = max(atol, 2.0**-8 * ref_cmp[keep].abs().max().item())
         torch.testing.assert_close(dq_out[keep], ref_cmp[keep].to(problem.dtype).float(), atol=atol, rtol=rtol)
         return
     rel = ((dq_out[keep] - ref_cmp[keep]).abs().mean() / ref_cmp[keep].abs().mean().clamp(min=1e-6)).item()
@@ -785,7 +731,7 @@ def _skip_unsupported(problem: Problem, op: str) -> None:
         return
     if problem.sentinel_fraction or problem.noncontiguous or problem.empty_expert:
         pytest.skip("expert-routing scenario (MoE only)")
-    if problem.prequant and problem.weights != "fp8_rowwise":
+    if problem.prequant:
         pytest.skip("prequantized block-scale inputs need routing")
     if problem.per_expert_globals:
         pytest.skip("per-expert globals need routing (MoE only)")
@@ -972,19 +918,8 @@ _SWEEP_CELLS = [
     ),
     # the MX weight-only scalar decode arm: one-row tiles, admitted below half a routed row per expert
     (Problem(weights="mxfp4", activation_format="bf16", S=4, E=16), "grouped", mx_weight_only_matmul_grouped_kernel),
-    (Problem(weights="fp8_128x128", activation_format="bf16"), "grouped", block_fp8_weight_only_matmul_grouped_kernel),
-    # FP8 weight-only scale placements: the decode tiles' acc / act modes on the batched and 2D kernels, and the
-    # one-block-spans-K "post" placement (SCALE_POST) on per-tensor weights
-    (
-        Problem(weights="fp8_128x128", activation_format="bf16", S=8),
-        "batched",
-        block_fp8_weight_only_matmul_batched_kernel,
-    ),
-    (Problem(weights="fp8_128x128", activation_format="bf16", S=16), "matmul", block_fp8_weight_only_matmul_2d_kernel),
     # batch-sized M: the swapped tiles (weight rows on the MMA M axis) through BM=128, with a ragged row tail
-    (Problem(weights="fp8_128x128", activation_format="bf16", S=100), "matmul", block_fp8_weight_only_matmul_2d_kernel),
     (Problem(weights="bf16", S=100), "matmul", full_precision_matmul_2d_kernel),
-    (Problem(weights="fp8_tensor", activation_format="bf16"), "grouped", block_fp8_weight_only_matmul_grouped_kernel),
     # gathered gate|up rows on the raw-activation dot arms: a TMA-gathered descriptor A under WS
     # is the lowering failure warp_spec_memory_mode_pruner(gather_only=True) fences
     (Problem(weights="bf16", gate=True), "grouped", full_precision_matmul_grouped_kernel),
@@ -1002,18 +937,9 @@ _SWEEP_CELLS = [
     # per tile, the one activation form that cannot ride the TMA gather, so its admitted set is
     # the one a memory-mode fence gets wrong (silently — the tuner forgives what will not lower)
     (Problem(weights="fp8_tensor", static=True), "grouped", w8a8_tensor_dynamic_fp8_matmul_grouped_kernel),
-    # row-wise weights: the per-row scale vector each arm folds on its own weight-row axis — the
-    # stacked gate|up span, the swapped decode tile, and the 2D kernel's tile
-    (
-        Problem(weights="fp8_rowwise", gate=True, S=257, bias=True, empty_expert=True),
-        "grouped",
-        w8a8_tensor_dynamic_fp8_matmul_grouped_kernel,
-    ),
-    (Problem(weights="fp8_rowwise", gate=True, S=8), "batched", w8a8_tensor_dynamic_fp8_matmul_batched_kernel),
-    (Problem(weights="fp8_rowwise", gate=True, S=256), "matmul", w8a8_tensor_dynamic_fp8_matmul_kernel),
     # more output tiles than SMs: the persistent output-tile pipelines loop over several tiles per program (bias keeps
     # the launch off the scaled_mm route)
-    (Problem(weights="fp8_rowwise", S=2048, N=1024, bias=True), "matmul", w8a8_tensor_dynamic_fp8_matmul_kernel),
+    (Problem(weights="fp8_tensor", S=2048, N=1024, bias=True), "matmul", w8a8_tensor_dynamic_fp8_matmul_kernel),
 ]
 
 
@@ -1323,11 +1249,10 @@ def test_dequant_mx_weight_matches_reference(weights):
 @pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
 def test_path_choice_with_dynamic_shapes():
     """A path-tuned op traced with dynamic shapes keys its decision on a symbolic M, which has no tuned decision (nor a
-    hash): the trace takes the default path instead of failing (a row-wise FP8 linear compiled across decode and
-    batch)."""
+    hash): the trace takes the default path instead of failing (an MXFP8 linear compiled across decode and batch)."""
     torch.manual_seed(0)
     N, K = 256, 512
-    B, Bs, _ = WEIGHTS["fp8_rowwise"]["make"](N, K, 1)
+    B, Bs, _ = WEIGHTS["mxfp8"]["make"](N, K, 1)
     B, Bs = B[0], Bs[0]
     run = torch.compile(finegrained_kernels.matmul_2d, fullgraph=True, dynamic=True)
     for M in (1, 64):
@@ -1341,7 +1266,6 @@ def test_path_choice_with_dynamic_shapes():
     [
         ("bf16", full_precision_matmul_grouped_kernel, None),
         ("mxfp8", mx_dynamic_matmul_grouped_kernel, None),
-        ("fp8_tensor", block_fp8_weight_only_matmul_grouped_kernel, "bf16"),
     ],
 )
 def test_grouped_packed_schedule_built_by_its_configs(weights, tuner, activation_format):

@@ -39,7 +39,6 @@ from .compat import (
     NVFP4_SCALE_GROUP_K,
     pipeline_autotuning_configs,
     is_sm10x,
-    block_fp8_scale_mode_configs,
     narrow_scalar_autotuning_configs,
     is_triton_greater_or_equal,
 )
@@ -47,7 +46,6 @@ from .bench import gemm_cold_banks
 from .descriptors import build_grouped_operand_descriptors, rebind_grouped_descriptors, rebind_grouped_mx_descriptors
 from .formats import (
     WEIGHT_ONLY_STAGE_MIN_ROWS,
-    block_fp8_weight_scale_grid,
     validate_quantization_args,
     global_scale_stride,
     gate_out_cols,
@@ -81,15 +79,12 @@ from .quant import (
 from .swizzle import swizzled_scale_descriptor
 from .loading.scales import (
     apply_row_scale,
-    weight_scale_rows,
-    dequant_block_fp8_weight,
     dequant_mx_weight,
     csf_weight_scales,
     load_swizzled_rows_scale,
 )
 from .mma import (
     block_dynamic_dot,
-    block_fp8_weight_only_dot,
     fp8_dot,
     mx_compute,
     mx_dot_scaled_tokens,
@@ -122,7 +117,6 @@ from .epilogue import acc_init, bias_strides, gemm_epilogue
 from .pruners import (
     PATH_ANCHOR_AXES,
     grouped_scalar_decode_pruner,
-    block_fp8_scale_mode_pruner,
     fp8_dot_warp_pruner,
     raw_activation_pointer_pruner,
     warp_spec_memory_mode_pruner,
@@ -154,8 +148,6 @@ from .pruners import (
     mx_grouped_smem,
     mx_weight_only_grouped_smem,
     mx_weight_only_grouped_tmem,
-    weight_only_grouped_smem,
-    weight_only_grouped_tmem,
 )
 
 
@@ -2032,281 +2024,6 @@ def full_precision_matmul_grouped_kernel(
         )
 
 
-def _block_fp8_weight_only_grouped_configs():
-    configs = _grouped_dot_configs()
-    for config in configs:
-        config.kwargs.update(SWAP_AB=False, PIPELINE="k_loop")
-    # Decode tiles with the weight rows on the MMA's M side: an expert holding a row or two leaves most of a
-    # 16-row token tile empty (B200, E128 H=I=6144 top-4 gate|up T=64: 1477 -> 1360 us; Qwen3-30B-A3B T=8
-    # 37.1 -> 34.9 us). The INT grouped kernel measured slower swapped (its rows-major decode costs more).
-    configs.extend(
-        clone_config(c, SWAP_AB=True)
-        for c in list(configs)
-        if c.kwargs["BLOCK_SIZE_M"] <= 32
-        and c.kwargs["BLOCK_SIZE_N"] in (64, 128)
-        and c.kwargs["BLOCK_SIZE_K"] in (128, 256)
-    )
-    # Stage decoded weights on the MMA lhs and overlap consecutive output tiles.
-    if is_sm10x():
-        for packed in (False, True):
-            seed = triton.Config(
-                dict(
-                    BLOCK_SIZE_M=128,
-                    BLOCK_SIZE_N=64,
-                    BLOCK_SIZE_K=256,
-                    WARP_SPEC=True,
-                    PACKED_SCHEDULE=packed,
-                    SWAP_AB=True,
-                    A_MEMORY_MODE="host_descriptor",
-                    B_MEMORY_MODE="host_descriptor",
-                ),
-                num_warps=8,
-                num_stages=2,
-                pre_hook=grouped_pre_hook,
-            )
-            configs.extend(pipeline_autotuning_configs([seed], ("tile_loop", "flattened")))
-    return block_fp8_scale_mode_configs(configs)
-
-
-@bayesian_autotune(
-    _block_fp8_weight_only_grouped_configs(),
-    # GATE keys the gate|up arm separately (its dot is 2*BN wide, a different tile optimum).
-    ["N", "K", "tokens_per_expert_bit_length", "GATE", "BLOCK_N", "BLOCK_K", "GATE_SCALES"],
-    n_trials=100,
-    cold_banks=gemm_cold_banks,
-    path_anchor_axes=PATH_ANCHOR_AXES,
-    # BLOCK_SIZE_K is a tuned axis and the K-loop is maskless — veto non-dividing BKs.
-    prune_configs_by={
-        "early_config_prune": compose_pruners(
-            tile_order_pruner(),
-            block_within_dim_pruner("K"),
-            block_within_dim_pruner("N", "BLOCK_SIZE_N"),
-            warp_spec_compile_guard_pruner(),
-            warp_spec_scatter_epilogue_pruner(),
-            warp_spec_memory_mode_pruner(gather_only=True),
-            packed_schedule_scope_pruner(),
-            descriptor_support_pruner(),
-            gate_stacked_tmem_trap_pruner(),
-            exact_memory_pruner(
-                weight_only_grouped_smem, weight_only_grouped_tmem, fallback=smem_pruner(raw_a_staged=True)
-            ),
-            block_fp8_scale_mode_pruner(),
-        )
-    },
-)
-@triton.jit
-def block_fp8_weight_only_matmul_grouped_kernel(
-    A,  # (num_tokens, K) BF16/FP16 activations, any row order
-    ADescriptor,  # host TMA descriptor over A (rows, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"
-    B,  # (num_experts, N, K) FP8 weights; under GATE the (num_experts, 2N, K) gate|up stack
-    # host TMA descriptor over B viewed (E, 2N|N, K), box (1, (2|1)*BN, BK); read iff B_MEMORY_MODE != "pointer"
-    BDescriptor,
-    Bs,  # coarse FP8 weight scales
-    C,  # (S, N) output; under GATE the GLU intermediate
-    Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
-    GatherIdx,  # (S,) int32 — sorted position -> source row of A; read only when not None
-    ScatterIdx,  # (S,) int32 — sorted position -> destination row of C; read only when not None
-    ExpertStart,  # (NUM_EXPERTS_POW2 + 1,) int32 — cumulative row starts, S sentinel
-    Schedule,  # packed tile schedule (fill_packed_schedule); read iff PACKED_SCHEDULE
-    # Shape
-    S,
-    N,
-    K,
-    # Strides
-    stride_a_m,
-    stride_a_k,
-    stride_b_e,
-    stride_b_k,
-    stride_b_n,
-    stride_bs_e,
-    stride_bs_n,
-    stride_bs_k,
-    stride_c_m,
-    stride_c_n,
-    stride_bias_e,
-    stride_bias_n,
-    num_experts,
-    tokens_per_expert_bit_length,  # autotune key only
-    # Meta-parameters
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,
-    NUM_EXPERTS_POW2: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    A_MEMORY_MODE: tl.constexpr = "pointer",
-    B_MEMORY_MODE: tl.constexpr = "pointer",
-    # Where the coarse block scale lands (block_fp8_weight_only_dot): the tuned "tile" / "acc" / "act", or
-    # "post" — the epilogue's output scale — whenever one scale block spans K (SCALE_POST, set at launch).
-    SCALE_MODE: tl.constexpr = "tile",
-    SCALE_POST: tl.constexpr = False,
-    SWAP_AB: tl.constexpr = False,
-    WARP_SPEC: tl.constexpr = False,
-    PIPELINE: tl.constexpr = "k_loop",
-    PACKED_SCHEDULE: tl.constexpr = False,
-    GROUP_SIZE_M: tl.constexpr = 8,
-    GATE: tl.constexpr = False,
-    GATE_SCALES: tl.constexpr = False,
-    ACT_FN: tl.constexpr = "silu",
-    SWIGLU_ALPHA: tl.constexpr = None,
-    SWIGLU_LIMIT: tl.constexpr = None,
-    SIMULATE_UNFUSED: tl.constexpr = False,
-    INTERMEDIATE_DTYPE: tl.constexpr = tl.bfloat16,
-):
-    """Persistent FP8 W8A16 GEMM with optional fused gate/up activation."""
-    MODE: tl.constexpr = "post" if SCALE_POST else SCALE_MODE  # one scale block spans K: the output scale
-    NUM_PROGRAMS = tl.num_programs(axis=0)
-    start_pid = tl.program_id(axis=0)
-    num_n_tiles, total_m_tiles, layout, prefetched = grouped_tile_schedule(
-        Schedule,
-        ExpertStart,
-        start_pid,
-        N,
-        NUM_EXPERTS_POW2,
-        BLOCK_SIZE_M,
-        BLOCK_SIZE_N,
-        PACKED_SCHEDULE,
-        PIPELINE,
-        GROUP_SIZE_M,
-    )
-    offs_k = tl.arange(0, BLOCK_SIZE_K)
-    for logical_tile_id in tl.range(
-        start_pid,
-        total_m_tiles * num_n_tiles,
-        NUM_PROGRAMS,
-        flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
-    ):
-        (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
-            grouped_schedule_tile(
-                logical_tile_id,
-                prefetched,
-                Schedule,
-                layout,
-                num_n_tiles,
-                total_m_tiles,
-                NUM_PROGRAMS,
-                GatherIdx,
-                ScatterIdx,
-                BLOCK_SIZE_N,
-                BLOCK_SIZE_M,
-                GATE,
-                PACKED_SCHEDULE,
-                PIPELINE,
-                GROUP_SIZE_M,
-            )
-        )
-        a_ptrs = operand_tile_ptrs(A, in_row, offs_k, stride_a_m, stride_a_k, A_MEMORY_MODE, True)
-        b_ptrs = weight_tile_ptrs(
-            B + expert_id64 * stride_b_e,
-            offs_bn,
-            offs_k,
-            stride_b_n,
-            stride_b_k,
-            SWAP_AB,
-        )
-
-        acc = acc_init("dot", BLOCK_SIZE_M, (2 if GATE else 1) * BLOCK_SIZE_N, False)
-        # Device-built weight descriptors address a 2D slab for this expert.
-        a_desc = operand_tile_descriptor(
-            ADescriptor,
-            A,
-            S,
-            K,
-            stride_a_m,
-            1,  # K is the contiguous dim of (S, K)
-            BLOCK_SIZE_M,
-            BLOCK_SIZE_K,
-            A_MEMORY_MODE,
-        )
-        b_desc = operand_tile_descriptor(
-            BDescriptor,
-            B + expert_id64 * stride_b_e,
-            N,
-            K,
-            stride_b_n,
-            1,  # and of the slab
-            BLOCK_SIZE_N,
-            BLOCK_SIZE_K,
-            B_MEMORY_MODE,
-            GATE,
-        )
-        B_DESCRIPTOR_IS_2D: tl.constexpr = B_MEMORY_MODE == "device_descriptor"
-        for k in tl.range(0, tl.cdiv(K, BLOCK_SIZE_K), warp_specialize=WARP_SPEC and PIPELINE == "k_loop"):
-            a, _as = load_act_plain(
-                a_ptrs,
-                a_desc,
-                m_start,
-                k * BLOCK_SIZE_K,
-                row_mask,
-                in_row,
-                A_MEMORY_MODE,
-                GatherIdx is not None,
-            )
-            acc = block_fp8_weight_only_dot(
-                acc,
-                a,
-                b_ptrs,
-                b_desc,
-                Bs,
-                row0,
-                n_off,
-                k * BLOCK_SIZE_K,
-                expert_id64,
-                offs_bn,
-                k * BLOCK_SIZE_K + offs_k,
-                stride_bs_e,
-                stride_bs_n,
-                stride_bs_k,
-                GATE,
-                True,
-                B_MEMORY_MODE,
-                SWAP_AB,
-                BLOCK_SIZE_N,
-                BLOCK_SIZE_K,
-                BLOCK_N,
-                BLOCK_K,
-                GATE_SCALES,
-                MODE,
-                B_DESCRIPTOR_IS_2D=B_DESCRIPTOR_IS_2D,
-            )
-            if A_MEMORY_MODE == "pointer":
-                a_ptrs += BLOCK_SIZE_K * stride_a_k
-            if B_MEMORY_MODE == "pointer":
-                b_ptrs += BLOCK_SIZE_K * stride_b_k
-
-        gemm_epilogue(
-            C,
-            None,  # no requant arm here
-            acc,
-            out_row,
-            pid_n,
-            pid_m,
-            row_mask,
-            stride_c_m,
-            stride_c_n,
-            1,  # Cs strides: unread, Cs is None
-            1,
-            BLOCK_SIZE_M,
-            BLOCK_SIZE_N,
-            GATE,
-            None,
-            1,
-            ACT_FN,
-            SWIGLU_ALPHA,
-            SWIGLU_LIMIT,
-            SIMULATE_UNFUSED,
-            INTERMEDIATE_DTYPE,
-            Bias=Bias,
-            stride_bias_e=stride_bias_e,
-            stride_bias_n=stride_bias_n,
-            global_row=expert_id64,
-            # "post": one scale block spans K, so the weight scale is a per-column output scale
-            GlobalScale=Bs + weight_scale_rows(offs_bn, BLOCK_N, GATE_SCALES) * stride_bs_n if MODE == "post" else None,
-            stride_global_e=stride_bs_e,
-        )
-
-
 @compile_time_only_triton_op(
     add_op_namespace_prefix("w8a8_block_dynamic_fp8_matmul_grouped"),
     mutates_args=(),
@@ -2589,7 +2306,6 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped(
     gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
-    activation_scale_ub: float | None = None,
 ) -> List[torch.Tensor]:
     """Tensor-scale / row-wise grouped FP8 matmul over expert-sorted positions (per-tile
     gather/scatter, the sort is virtual — see ``compute_grouped_scheduling`` for the maps).
@@ -2624,9 +2340,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped(
     Bs = normalize_per_expert_scale(Bs, num_experts)
 
     output_dtype = resolve_output_dtype(output_dtype, A, As)
-    A, As, as_stride_m, as_stride_e = tensor_wide_act_operands(
-        A, As, num_experts, activation_scale_ub=activation_scale_ub
-    )
+    A, As, as_stride_m, as_stride_e = tensor_wide_act_operands(A, As, num_experts)
     if as_stride_e and expand_regime(S, num_experts):
         # a per-expert calibrated scale: lay the routed rows out quantized rather than read
         # them raw through every N-tile — the same copy-amortizes-at-prefill law below
@@ -3121,115 +2835,6 @@ def _dequantizes_offline(op, S: int, num_experts: int, *key) -> bool:
 
 
 @compile_time_only_triton_op(
-    add_op_namespace_prefix("block_fp8_weight_only_matmul_grouped"),
-    mutates_args=(),
-    opaque=True,
-)
-@path_autotune(("inline_dequant", "offline_dequant"))
-def block_fp8_weight_only_matmul_grouped(
-    A: torch.Tensor,
-    B: torch.Tensor,
-    Bs: torch.Tensor,
-    expert_start: torch.Tensor,
-    gate: bool = False,
-    act_fn: str | None = "silu",
-    swiglu_alpha: float | None = None,
-    swiglu_limit: float | None = None,
-    simulate_unfused: bool = False,
-    output_dtype: torch.dtype | None = None,
-    gather_idx: torch.Tensor | None = None,
-    scatter_idx: torch.Tensor | None = None,
-    bias: torch.Tensor | None = None,
-) -> List[torch.Tensor]:
-    """FP8 W8A16 grouped GEMM; stage weights only when routed reuse amortizes conversion."""
-    validate_dense_operands(A, B)
-    assert A.dtype in (torch.bfloat16, torch.float16), "FP8 weight-only takes raw BF16/FP16 activations"
-
-    _, K = A.shape
-
-    num_experts, _, N = expert_weight_shape(B, gate)
-    S = routed_rows(A, gather_idx, scatter_idx, expert_start, num_experts)
-    # DeepSeek-V3 experts, B200, graph: in-loop wins at 256-1024 rows per expert, staging at 2048
-    if _dequantizes_offline(block_fp8_weight_only_matmul_grouped, S, num_experts, N, K, gate, str(A.dtype)):
-        weights = dequant_block_fp8_weight(
-            B,
-            Bs,
-            A.dtype,
-            gate=gate,
-            expert_start=expert_start,
-        )
-        return full_precision_matmul_grouped(
-            A,
-            weights,
-            expert_start,
-            gate,
-            act_fn,
-            swiglu_alpha,
-            swiglu_limit,
-            simulate_unfused,
-            None,
-            False,
-            output_dtype,
-            gather_idx,
-            scatter_idx,
-            bias=bias,
-        )
-    Bs, scale_block_n, scale_block_k = block_fp8_weight_scale_grid(B, Bs, gate)
-    Bs = ue8m0_as_uint8(Bs)
-
-    output_dtype = resolve_output_dtype(output_dtype, A, None)
-    C = A.new_empty(S, gate_out_cols(N, gate, act_fn), dtype=output_dtype)
-    a_descriptor, b_descriptor = build_grouped_operand_descriptors(A, B.view(num_experts, 2 * N if gate else N, K))
-    schedule = packed_schedule_buffer(S, num_experts, A.device)
-
-    with device_context(A.device):
-        bias_stride_e, bias_stride_n = bias_strides(bias)
-        compile_time_only_triton_wrap(block_fp8_weight_only_matmul_grouped_kernel)[persistent_grid(A.device.index)](
-            A,
-            a_descriptor,
-            B,
-            b_descriptor,
-            Bs,
-            C,
-            bias,
-            gather_idx,  # None = A is expert-sorted; read only when not None (folds at trace time)
-            scatter_idx,  # None = C is expert-sorted; read only when not None (folds at trace time)
-            expert_start,
-            schedule,
-            S,
-            N,
-            K,
-            A.stride(0),
-            A.stride(1),
-            B.stride(0),
-            B.stride(2),
-            B.stride(1),
-            Bs.stride(0),
-            Bs.stride(1),
-            Bs.stride(2),
-            C.stride(0),
-            C.stride(1),
-            bias_stride_e,
-            bias_stride_n,
-            num_experts,
-            tokens_per_expert_bucket(S, num_experts),
-            NUM_EXPERTS_POW2=triton.next_power_of_2(num_experts),
-            BLOCK_N=scale_block_n,
-            BLOCK_K=scale_block_k,
-            GATE=gate,
-            GATE_SCALES=gate and Bs.shape[1] > 1,
-            SCALE_POST=scale_block_k >= K,
-            ACT_FN=act_fn,
-            SWIGLU_ALPHA=swiglu_alpha,
-            SWIGLU_LIMIT=swiglu_limit,
-            SIMULATE_UNFUSED=simulate_unfused,
-            INTERMEDIATE_DTYPE=tl_dtype(output_dtype),
-        )
-
-    return [C]
-
-
-@compile_time_only_triton_op(
     add_op_namespace_prefix("mx_weight_only_matmul_grouped"),
     mutates_args=(),
     opaque=True,
@@ -3370,7 +2975,6 @@ def matmul_grouped(
     expert_start: torch.Tensor,
     bias: torch.Tensor | None = None,  # (E, N_out) per-expert output bias; (N_out,) for 2D
     activation_format: str | None = None,
-    activation_scale_ub: float | None = None,
     gate: bool = False,
     act_fn: str | None = "silu",
     swiglu_alpha: float | None = None,
@@ -3429,9 +3033,6 @@ def matmul_grouped(
     - CSF-compressed NVFP4 weight scales (``prepare_nvfp4_csf_scales``): ``Bs`` is the fixed
       stream, ``b_scale_exceptions``/``b_scale_exception_offsets`` its exceptions and expert
       offsets; the op decodes them before the GEMM (only the routed experts when routing allows).
-
-    ``activation_scale_ub`` caps the dynamic per-token amax for row-wise FP8;
-    it requires raw activations and applies before conversion to E4M3.
     """
     Bs = csf_weight_scales(Bs, b_scale_exceptions, b_scale_exception_offsets, expert_start)
     validate_quantization_args(
@@ -3445,7 +3046,6 @@ def matmul_grouped(
         a_pre_quant_scale,
         activation_format,
         quantize_output,
-        activation_scale_ub,
     )
     assert act_fn is not None or not quantize_output, "the raw gate|up output (act_fn=None) is not requantized"
     if gather_idx is not None and activation_format == "bf16" and As is None and a_pre_quant_scale is None:
@@ -3454,24 +3054,6 @@ def matmul_grouped(
         # (expanding packed rows + scales — see ``expand_gather_below_parity``). An AWQ input
         # transform combines the sorted copy and column scaling in its preparation pass below.
         A, _, gather_idx = expand_gather_below_parity(A, None, gather_idx, B.shape[0], expert_start)
-    if B.dtype == FP8_DTYPE and Bs is not None and not is_mx(B, Bs) and activation_format == "bf16":
-        assert As is None and not quantize_output, "weight-only takes raw activations without requantization"
-        out = block_fp8_weight_only_matmul_grouped(
-            A,
-            B,
-            Bs,
-            expert_start,
-            gate,
-            act_fn,
-            swiglu_alpha,
-            swiglu_limit,
-            simulate_unfused,
-            output_dtype,
-            gather_idx,
-            scatter_idx,
-            bias=bias,
-        )
-        return out[0]
     # a calibrated (static) scale on a raw A (see `tensor_wide_act_operands`): block-scale weights
     # have a dedicated static kernel, per-tensor ones read the same As on the tensor-wide arm
     static_act = (
@@ -3581,7 +3163,6 @@ def matmul_grouped(
             gather_idx,
             scatter_idx,
             bias=bias,
-            activation_scale_ub=activation_scale_ub,
         )
     else:
         out = w8a8_block_dynamic_fp8_matmul_grouped(

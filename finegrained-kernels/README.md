@@ -6,7 +6,7 @@ tags:
 
 # finegrained-kernels
 
-Triton GEMM + MoE kernels for fine-grained quantization — block/tensor/row-wise FP8, MXFP8, MXFP4 and
+Triton GEMM + MoE kernels for fine-grained quantization — block/tensor FP8, MXFP8, MXFP4 and
 two-level NVFP4 weights, with fused gate|up GLU epilogues, fused intermediate requantization, and
 expert routing — developed as part of the HuggingFace Transformers FP8 + MoE optimization effort.
 
@@ -19,7 +19,7 @@ unvalidated.
 ![MoE bench: finegrained-kernels vs references on B200](https://huggingface.co/datasets/IlyasMoutawwakil/benchmarks/resolve/main/finegrained-kernels/cold-weight-timing/bench_moe.png)
 
 Real model shapes on an NVIDIA B200, against `transformers@main` (its `finegrained-fp8` hub kernel
-integration), DeepGEMM, vLLM (`fused_moe`, CUTLASS, Marlin, ExLlama, humming), FlashInfer (TRT-LLM
+integration), DeepGEMM, vLLM (`fused_moe`, CUTLASS, Marlin, humming), FlashInfer (TRT-LLM
 routed MoE, CUTLASS MoE, dense FP4/MXFP8 GEMMs), FBGEMM, transformers
 `grouped_mm`/`batched_mm`, SonicMoE, OpenAI `triton_kernels`, megablocks, nvfp4-gemm and
 `torch.nn.functional.scaled_(grouped_)mm`.
@@ -79,8 +79,6 @@ matmul_grouped(A, B, As, Bs, *, expert_start, gather_idx=None, scatter_idx=None,
   gate|up stack whose halves a checkpoint calibrated separately carries one global per half; the
   loader merges those into one per expert (the up half's folds into the down projection's global,
   SwiGLU being linear in it) rather than the ops taking a second layout.
-- Weight-only FP8 (`activation_format="bf16"`) also accepts coarse block scales and one scale
-  per tensor/expert, with unquantized activations. Coarse FP8 entrypoints are inference-only.
 - Routing: `matmul_batched` reads one expert id per row (`expert_ids`, EP sentinels
   `>= num_experts` skipped). Its `A` holds either one row per routed row or one row per token, as
   the gate|up reads the unexpanded hidden: routed row `s` reads row `s // top_k`, with
@@ -94,7 +92,6 @@ matmul_grouped(A, B, As, Bs, *, expert_start, gather_idx=None, scatter_idx=None,
 | full precision | bf16 / fp16 | `None` | — |
 | block FP8 (128×128) | `float8_e4m3fn` | fp32 or UE8M0 `(⌈N/128⌉, K/128)` (the block is derived from the K dim, so K must divide) | — |
 | tensor FP8 | `float8_e4m3fn` | one scalar | — |
-| row-wise FP8 | `float8_e4m3fn` | fp32 `(N, 1)`, one per output row | — |
 | MXFP8 | `float8_e4m3fn` | UE8M0 `(N, K/32)` (raw `uint8` accepted) | — |
 | MXFP4 | packed E2M1 (`int8`, 2/byte) | UE8M0 `(N, K/32)` | — |
 | NVFP4 | packed E2M1 (`int8`, 2/byte) | E4M3 `(N, K/16)` | fp32 global(s) |
@@ -188,8 +185,8 @@ the rows. `rms_norm_rows` exposes the standalone kernel.
 canonical two-level NVFP4 weight quant (`global = amax / (6·448)`). The `*_act_quant` helpers are
 the offline activation quants the ops use internally, exposed for pre-quantized (`As`) pipelines;
 `fp8_act_quant_block_dynamic` / `fp8_act_quant_tensor_wide` are their block-FP8 siblings;
-`fp8_act_quant_tensor_wide(x, K, amax_upper_bound=...)` is the per-token quant of the tensor-wide and
-row-wise formats, the optional bound capping each row's amax.
+`fp8_act_quant_tensor_wide(x, K, amax_upper_bound=...)` is the per-token quant of the tensor-wide format, the
+optional bound capping each row's amax.
 
 ## Optimization coverage
 
@@ -207,24 +204,21 @@ How work is spread over the GPU and how launches overlap.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2D | block FP8 (dynamic act) | 🟠 | ⚪† | ⚪ | 🟢 | ⚪ | 🟢* |
 | 2D | block FP8 (static act) | 🟠 | ⚪† | ⚪ | 🟢 | ⚪ | 🟢* |
-| 2D | tensor / row-wise FP8 | 🟠 | 🟢 | ⚪ | 🟢 | ⚪ | 🟢* |
+| 2D | tensor FP8 | 🟠 | 🟢 | ⚪ | 🟢 | ⚪ | 🟢* |
 | 2D | MXFP8 / MXFP4 / NVFP4 | 🟢 | 🔴 | ⚪ | 🟢 | ⚪ | 🟢* |
 | 2D | MX weight-only (W4A16 / W8A16) | 🟢 | ⚪† | ⚪ | 🟢 | ⚪ | 🟢* |
-| 2D | FP8 weight-only | 🟢 | ⚪† | ⚪ | 🟢 | ⚪ | 🟢* |
 | 2D | BF16 / FP16 | 🟢 | ⚪† | ⚪ | 🟢 | ⚪ | 🟢* |
 | batched | block FP8 (dynamic act) | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
 | batched | block FP8 (static act) | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
-| batched | tensor / row-wise FP8 | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
+| batched | tensor FP8 | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
 | batched | MXFP8 / MXFP4 / NVFP4 | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
 | batched | MX weight-only (W4A16 / W8A16) | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
-| batched | FP8 weight-only | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
 | batched | BF16 / FP16 | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
 | grouped | block FP8 (dynamic act) | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
 | grouped | block FP8 (static act) | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
-| grouped | tensor / row-wise FP8 | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
+| grouped | tensor FP8 | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
 | grouped | MXFP8 / MXFP4 / NVFP4 | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
 | grouped | MX weight-only (W4A16 / W8A16) | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
-| grouped | FP8 weight-only | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
 | grouped | BF16 / FP16 | 🟢 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
 
 #### Memory and data movement
@@ -235,24 +229,21 @@ How operands and scales are read.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2D | block FP8 (dynamic act) | 🟠 | 🟠 | ⚪ | 🟢* | ⚪ | ⚪ |
 | 2D | block FP8 (static act) | 🟠 | 🟠 | ⚪ | 🔴 | ⚪ | ⚪ |
-| 2D | tensor / row-wise FP8 | 🟠 | 🟠 | ⚪ | 🟢* | ⚪ | ⚪ |
+| 2D | tensor FP8 | 🟠 | 🟠 | ⚪ | 🟢* | ⚪ | ⚪ |
 | 2D | MXFP8 / MXFP4 / NVFP4 | 🟢 | 🟢 | ⚪ | 🟢* | 🟠 | ⚪ |
 | 2D | MX weight-only (W4A16 / W8A16) | 🟢 | 🟢 | ⚪ | ⚪ | ⚪ | 🔴 |
-| 2D | FP8 weight-only | 🟢 | 🟢 | ⚪ | ⚪ | ⚪ | 🟢 |
 | 2D | BF16 / FP16 | 🟠 | 🟠 | ⚪ | ⚪ | ⚪ | ⚪ |
 | batched | block FP8 (dynamic act) | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
 | batched | block FP8 (static act) | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
-| batched | tensor / row-wise FP8 | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
+| batched | tensor FP8 | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
 | batched | MXFP8 / MXFP4 / NVFP4 | ⚪ | 🟢 | ⚪ | ⚪ | 🟠 | ⚪ |
 | batched | MX weight-only (W4A16 / W8A16) | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
-| batched | FP8 weight-only | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
 | batched | BF16 / FP16 | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
 | grouped | block FP8 (dynamic act) | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | ⚪ |
 | grouped | block FP8 (static act) | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | ⚪ |
-| grouped | tensor / row-wise FP8 | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | ⚪ |
+| grouped | tensor FP8 | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | ⚪ |
 | grouped | MXFP8 / MXFP4 / NVFP4 | 🟢 | 🟢 | 🟠 | ⚪ | 🟠 | ⚪ |
 | grouped | MX weight-only (W4A16 / W8A16) | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | 🟠 |
-| grouped | FP8 weight-only | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | 🟢 |
 | grouped | BF16 / FP16 | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | ⚪ |
 
 #### Compute
@@ -263,24 +254,21 @@ How much of the MMA each tile uses. *Scale off weight tile*: a coarse weight sca
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2D | block FP8 (dynamic act) | 🟠 | ⚪† | 🔴 | 🟢 | 🟠 | ⚪ | 🟠 | 🟢* |
 | 2D | block FP8 (static act) | ⚪ | 🔴 | 🔴 | ⚪† | ⚪ | ⚪ | 🔴 | 🟢* |
-| 2D | tensor / row-wise FP8 | ⚪ | 🟠 | 🔴 | ⚪† | 🟢 | ⚪ | 🟠 | 🟢* |
+| 2D | tensor FP8 | ⚪ | 🟠 | 🔴 | ⚪† | 🟢 | ⚪ | 🟠 | 🟢* |
 | 2D | MXFP8 / MXFP4 / NVFP4 | 🟠 | 🟠 | 🟠 | 🟢 | 🟢 | ⚪ | 🟠 | ⚪ |
 | 2D | MX weight-only (W4A16 / W8A16) | 🟠 | 🔴 | 🔴 | 🔴 | ⚪ | 🟢 | 🔴 | ⚪ |
-| 2D | FP8 weight-only | ⚪ | 🟠 | 🔴 | ⚪† | ⚪ | 🔴 | 🟠 | 🟠 |
 | 2D | BF16 / FP16 | ⚪ | 🟠 | ⚪ | ⚪ | ⚪ | ⚪ | 🟠 | ⚪ |
 | batched | block FP8 (dynamic act) | 🔴 | 🟠 | 🔴 | ⚪† | ⚪ | ⚪ | ⚪ | 🟢* |
 | batched | block FP8 (static act) | ⚪ | 🟠 | 🔴 | ⚪† | ⚪ | ⚪ | ⚪ | 🟢* |
-| batched | tensor / row-wise FP8 | ⚪ | 🟠 | 🔴 | ⚪† | ⚪ | ⚪ | ⚪ | 🟢* |
+| batched | tensor FP8 | ⚪ | 🟠 | 🔴 | ⚪† | ⚪ | ⚪ | ⚪ | 🟢* |
 | batched | MXFP8 / MXFP4 / NVFP4 | 🟠 | 🟠 | 🟢 | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ |
 | batched | MX weight-only (W4A16 / W8A16) | 🟠 | 🟠 | 🟢 | 🔴 | ⚪ | ⚪ | ⚪ | ⚪ |
-| batched | FP8 weight-only | ⚪ | 🟢 | 🔴 | ⚪ | ⚪ | ⚪ | ⚪ | 🟠 |
 | batched | BF16 / FP16 | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ | ⚪ | ⚪ |
 | grouped | block FP8 (dynamic act) | 🟠 | 🟢 | ⚪ | ⚪ | 🟢 | ⚪ | ⚪ | 🟢* |
 | grouped | block FP8 (static act) | ⚪ | ⚪ | ⚪ | ⚪ | 🟢 | ⚪ | ⚪ | 🟢* |
-| grouped | tensor / row-wise FP8 | ⚪ | ⚪ | ⚪ | ⚪ | 🟢 | 🟢 | ⚪ | 🟢* |
+| grouped | tensor FP8 | ⚪ | ⚪ | ⚪ | ⚪ | 🟢 | 🟢 | ⚪ | 🟢* |
 | grouped | MXFP8 / MXFP4 / NVFP4 | 🟠 | ⚪ | ⚪ | ⚪ | 🟢 | 🟢 | ⚪† | ⚪ |
 | grouped | MX weight-only (W4A16 / W8A16) | 🟠 | ⚪ | 🟠 | ⚪ | 🟢 | 🟢 | ⚪ | ⚪ |
-| grouped | FP8 weight-only | ⚪ | 🟢 | ⚪ | ⚪ | 🟢 | 🟢 | ⚪ | 🟠 |
 | grouped | BF16 / FP16 | ⚪ | ⚪ | ⚪ | ⚪ | 🟢 | 🟢 | ⚪ | ⚪ |
 
 #### Fusion
@@ -291,24 +279,21 @@ Work done without an extra pass or launch.
 | --- | --- | --- | --- | --- | --- | --- |
 | 2D | block FP8 (dynamic act) | 🟢* | 🟢 | ⚪ | 🟢 | 🔴 |
 | 2D | block FP8 (static act) | 🟢 | 🟢 | ⚪ | 🟢 | 🔴 |
-| 2D | tensor / row-wise FP8 | 🟢* | 🟢 | ⚪ | 🟢 | ⚪ |
+| 2D | tensor FP8 | 🟢* | 🟢 | ⚪ | 🟢 | ⚪ |
 | 2D | MXFP8 / MXFP4 / NVFP4 | 🟢 | 🟢 | ⚪ | 🟢 | 🟠 |
 | 2D | MX weight-only (W4A16 / W8A16) | ⚪ | 🟢 | ⚪ | 🟢 | ⚪ |
-| 2D | FP8 weight-only | ⚪ | 🟢 | ⚪ | 🟢 | ⚪ |
 | 2D | BF16 / FP16 | ⚪ | 🟢 | ⚪ | 🟢 | ⚪ |
 | batched | block FP8 (dynamic act) | 🟢* | 🟢 | 🟢 | 🟢 | 🟢 |
 | batched | block FP8 (static act) | 🟢 | 🟢 | 🔴 | 🟢 | 🟢 |
-| batched | tensor / row-wise FP8 | 🟢 | 🟢 | 🔴 | 🟢 | ⚪ |
+| batched | tensor FP8 | 🟢 | 🟢 | 🔴 | 🟢 | ⚪ |
 | batched | MXFP8 / MXFP4 / NVFP4 | 🟢 | 🟢 | ⚪ | 🟢 | 🟢 |
 | batched | MX weight-only (W4A16 / W8A16) | ⚪ | 🟢 | 🟢* | 🟢 | ⚪ |
-| batched | FP8 weight-only | ⚪ | 🟢 | 🔴 | 🟢 | ⚪ |
 | batched | BF16 / FP16 | ⚪ | 🟢 | 🔴 | 🟢 | ⚪ |
 | grouped | block FP8 (dynamic act) | 🟢* | 🟢 | ⚪ | 🟢 | 🟢 |
 | grouped | block FP8 (static act) | 🟢 | 🟢 | ⚪ | 🟢 | 🟢 |
-| grouped | tensor / row-wise FP8 | 🟢 | 🟢 | ⚪ | 🟢 | ⚪ |
+| grouped | tensor FP8 | 🟢 | 🟢 | ⚪ | 🟢 | ⚪ |
 | grouped | MXFP8 / MXFP4 / NVFP4 | 🟢* | 🟢 | ⚪ | 🟢 | 🟢 |
 | grouped | MX weight-only (W4A16 / W8A16) | ⚪ | 🟢 | ⚪ | 🟢 | ⚪ |
-| grouped | FP8 weight-only | ⚪ | 🟢 | ⚪ | 🟢 | ⚪ |
 | grouped | BF16 / FP16 | ⚪ | 🟢 | ⚪ | 🟢 | ⚪ |
 
 CSF-compressed NVFP4 weight scales (a checkpoint's losslessly compressed E4M3 scale bytes) are

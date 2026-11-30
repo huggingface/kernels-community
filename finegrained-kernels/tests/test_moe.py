@@ -20,7 +20,6 @@ skipping at the reduce, and ``format`` forwarding. Op-level coverage (formats,
 epilogues, requant, routing variants against an independent torch oracle) lives in
 ``test_ops.py``; the weight formats come from the shared ``WEIGHTS`` registry."""
 
-import math
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Union
 
@@ -39,7 +38,6 @@ from utils import (  # type: ignore
     TEST_DEVICE,
     WEIGHTS,
     maybe_compile,
-    quant_dequant_a,
 )
 
 moe = internals.moe
@@ -69,7 +67,6 @@ class MoEProblem:
     # skipped on devices with less memory, e.g. the int32 offset-overflow guard's 3.2e9-element stack
     min_device_memory_gib: float = field(default=0.0, compare=False)
     activation_format: Optional[str] = None
-    activation_scale_ub: Optional[float] = None
     compile: bool = False
     swiglu_alpha: Optional[float] = None
     swiglu_limit: Optional[float] = None
@@ -99,7 +96,7 @@ class MoEProblem:
         return (
             f"{self.weights}_T{self.num_tokens}_E{self.num_experts}_H{self.hidden_dim}"
             f"_I{self.intermediate_dim}_top{self.num_top_k}_{DTYPE_TAG[self.dtype]}"
-            f"{'_capped' if self.activation_scale_ub is not None else ''}{'_compile' if self.compile else ''}"
+            f"{'_compile' if self.compile else ''}"
             f"{act}{fmt}{'_swizzled' if self.swizzled else ''}"
             f"{'_csf' if self.csf_encoding else ''}"
             f"{'_inputglobals' if self.input_globals else ''}"
@@ -149,11 +146,6 @@ MOE_PROBLEMS = [
     MoEProblem(ci=False, weights="fp8_tensor", num_top_k=4),
     # row-wise weights (Llama 4 FP8 experts, top-1): decode, small batch, and a prefill batch
     # deep enough per expert for the grouped kernel's big tiles
-    MoEProblem(ci=False, weights="fp8_rowwise", num_tokens=1, num_top_k=1),
-    MoEProblem(weights="fp8_rowwise", num_top_k=1),
-    MoEProblem(ci=False, weights="fp8_rowwise", num_top_k=1, activation_scale_ub=0.5, compile=True),
-    MoEProblem(ci=False, weights="fp8_rowwise", num_tokens=1024, num_top_k=1),
-    MoEProblem(weights="fp8_rowwise", num_top_k=4, static=True),
     # block-FP8 with UE8M0 (power-of-two) scales — the whole-model UE8M0 contract: acts,
     # weights, and the fused intermediate requant all power-of-two (DeepSeek-V4 attn / B200).
     MoEProblem(weights="fp8_128x128_ue8m0", num_tokens=1),
@@ -212,9 +204,6 @@ MOE_PROBLEMS = [
     # ── weight-only: bf16 activations and intermediate (no requantization) ──
     MoEProblem(weights="mxfp4", activation_format="bf16", num_tokens=1),
     MoEProblem(weights="mxfp4", activation_format="bf16"),
-    MoEProblem(ci=False, weights="fp8_128x128", activation_format="bf16", num_tokens=1, bias=True),
-    MoEProblem(weights="fp8_128x128", activation_format="bf16", num_tokens=5, bias=True),
-    MoEProblem(weights="fp8_tensor", activation_format="bf16", num_tokens=5, num_top_k=2),
     # ── clamped/scaled SwiGLU (GPT-OSS / MiniMax-M3); glu is format-independent ──
     MoEProblem(weights="mxfp8", swiglu_alpha=1.702, swiglu_limit=7.0),
     # alpha / limit are independent glu branches — cover each alone
@@ -230,7 +219,6 @@ MOE_PROBLEMS = [
     MoEProblem(weights="fp8_128x128", bias=True),
     MoEProblem(weights="fp8_128x128", num_tokens=1, bias=True),
     MoEProblem(weights="fp8_tensor", num_top_k=4, static=True, bias=True),
-    MoEProblem(ci=False, weights="fp8_rowwise", num_top_k=4, bias=True),
     MoEProblem(weights="mxfp8", bias=True),
     MoEProblem(weights="nvfp4", input_globals=True, bias=True),
     MoEProblem(
@@ -239,7 +227,6 @@ MOE_PROBLEMS = [
     # ── expert parallelism: non-local experts sentinel-masked ──
     MoEProblem(weights="mxfp8", num_tokens=8, sentinel_fraction=0.875),
     MoEProblem(weights="fp8_128x128", num_tokens=8, sentinel_fraction=0.875),
-    MoEProblem(ci=False, weights="fp8_rowwise", num_tokens=8, sentinel_fraction=0.875),
     MoEProblem(weights="mxfp8", num_tokens=8, sentinel_fraction=0.875, negative_sentinels=True),
     # swizzled MX scales quantize the activations once per token into every routed row's tile, which a token
     # routed only to other ranks' experts must not write
@@ -397,21 +384,12 @@ def _common_kwargs(problem: MoEProblem, hidden, top_k_index, gate_up, gate_up_s,
     )
     if problem.pre_quant_scale:
         kwargs.update(gate_up_proj_pre_quant_scale=gate_up_pre_scale, down_proj_pre_quant_scale=down_pre_scale)
-    if problem.activation_scale_ub is not None:
-        kwargs["activation_scale_ub"] = problem.activation_scale_ub
     return kwargs
 
 
 def _fused_tolerance(problem: MoEProblem, ref):
-    """``assert_close`` tolerances between two of our launches (or one against the unfused reference). FP8
-    weight-only launches tune independently and can place the group scale differently (SCALE_MODE "tile" rounds each
-    dequantized weight, "acc" scales the exact dot): one weight rounding plus the output's own, two output ulps at the
-    largest output (a FP8 bias row reached 61184, where one bf16 ulp is 256 but 2^-8 of the max only 239)."""
+    """``assert_close`` tolerances between two of our launches (or one against the unfused reference)."""
     atol, rtol = DTYPE_TO_TOL[problem.dtype]
-    weight_only = problem.weights.startswith("fp8") and problem.activation_format == "bf16"
-    top = ref.float().abs().max().item()
-    if weight_only and top > 0:
-        atol = max(atol, 2 * torch.finfo(problem.dtype).eps * 2.0 ** math.floor(math.log2(top)))
     return dict(atol=atol, rtol=rtol)
 
 
@@ -470,18 +448,6 @@ def _run_pair(problem: MoEProblem, fused_fn, unfused_fn):
             **csf,
         )
     _assert_fused_correctness(out, ref, problem)
-    if problem.activation_scale_ub is not None:
-        # Check both clipping sites independently: fused and unfused share their quantizer.
-        row = WEIGHTS[problem.weights]
-        ids = top_k_index.flatten().long()
-        aq = quant_dequant_a(hidden, problem.hidden_dim, activation_scale_ub=problem.activation_scale_ub)
-        aq = aq.repeat_interleave(problem.num_top_k, dim=0)
-        gu = torch.einsum("sk,snk->sn", aq, row["dequant"](gate_up, gate_up_s)[ids]).to(problem.dtype)
-        inter = apply_glu(gu[:, 0::2], gu[:, 1::2])
-        iq = quant_dequant_a(inter, problem.intermediate_dim, activation_scale_ub=problem.activation_scale_ub)
-        rows = torch.einsum("sk,snk->sn", iq, row["dequant"](down, down_s)[ids]).to(problem.dtype)
-        torch_ref = (rows.view(problem.num_tokens, problem.num_top_k, -1) * top_k_weights[..., None]).sum(1)
-        _assert_fused_correctness(out, torch_ref, problem)
 
 
 @pytest.mark.kernels_ci
@@ -646,7 +612,7 @@ def _run_compiled_across_shapes(fused_fn, weights):
 
 @pytest.mark.kernels_ci
 @pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
-@pytest.mark.parametrize("weights", ["mxfp4", "fp8_128x128", "fp8_rowwise"])
+@pytest.mark.parametrize("weights", ["mxfp4", "fp8_128x128", "fp8_tensor"])
 def test_fused_batched_compiles_across_shapes(weights):
     """``moe_fused_batched`` through the shared two-shape compile check (see
     ``_run_compiled_across_shapes`` for the dynamo failure class it guards)."""
@@ -655,7 +621,7 @@ def test_fused_batched_compiles_across_shapes(weights):
 
 @pytest.mark.kernels_ci
 @pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
-@pytest.mark.parametrize("weights", ["mxfp4", "fp8_128x128", "fp8_rowwise"])
+@pytest.mark.parametrize("weights", ["mxfp4", "fp8_128x128", "fp8_tensor"])
 def test_fused_grouped_compiles_across_shapes(weights):
     """``moe_fused_grouped`` through the same two-shape compile check — the grouped chain
     additionally puts ``compute_grouped_scheduling`` (an opaque custom op) inside the
