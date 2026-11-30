@@ -98,56 +98,82 @@ def _delete_kernel_cache(org: str, directory: str) -> None:
             logging.debug(f"Deleted cache entry {match}")
 
 
-def _download_kernel_build(repo_id: str) -> Path:
-    """Download the build variants of a Hub kernel and return the snapshot path.
+def _list_build_variants(repo_id: str) -> list[str]:
+    # Imported lazily so that `--dry-run` does not require the `kernels` package.
+    from huggingface_hub import RepoFolder
+    from kernels._internals.hf_hub import _get_hf_api
+
+    entries = _get_hf_api().list_repo_tree(repo_id, path_in_repo="build", repo_type="kernel")
+    return sorted(entry.path.split("/")[-1] for entry in entries if isinstance(entry, RepoFolder))
+
+
+def _download_kernel_build(repo_id: str, variant: str) -> Path:
+    """Download one build variant of a Hub kernel and return the snapshot path.
 
     `kernel-builder check-abi` operates on a local kernel directory containing a
     `build/` folder with the compiled variants, so we fetch a snapshot from the
-    Hub before handing the path to the checker.
+    Hub before handing the path to the checker. Variants are fetched one at a
+    time since all of them together (e.g. 70 GB for `layer-norm`) do not fit on
+    the runner disk.
     """
-    # Imported lazily so that `--dry-run` does not require the `kernels` package.
-    from kernels.hf_hub import _get_cache_dir, _get_hf_api
+    from kernels._internals.hf_hub import _get_cache_dir, _get_hf_api
 
     snapshot = _get_hf_api().snapshot_download(
         repo_id,
         repo_type="kernel",
-        allow_patterns=["build/*"],
+        allow_patterns=[f"build/{variant}/*"],
         cache_dir=_get_cache_dir(),
     )
     return Path(snapshot)
 
 
-def run_kernels_checks(directories: list[str], dry_run: bool, clear_cache: bool = False) -> list[str]:
-    failures = []
+def _check_variant(directory: str, variant: str) -> str | None:
+    """Return `fail` or `error` for a variant that did not pass, else `None`."""
+    target = f"{ORG}/{directory}"
+    logging.info("⬇️  Downloading %s for %s", variant, target)
+    try:
+        kernel_dir = _download_kernel_build(target, variant)
+    except Exception as err:
+        logging.error(f"❌ Failed to download {variant} for {target}: {err}")
+        return "error"
+
+    command = ["kernel-builder", "check-abi", str(kernel_dir)]
+    logging.info("🧪 Running %s", " ".join(command))
+    try:
+        completed = subprocess.run(command, check=False)
+    except Exception as err:
+        logging.error(f"❌ Execution failed for {directory}: {err}")
+        return "error"
+    return "fail" if completed.returncode != 0 else None
+
+
+def run_kernels_checks(directories: list[str], dry_run: bool, clear_cache: bool = False) -> dict[str, str]:
+    """Return each directory that did not pass, mapped to `fail` when `check-abi`
+    rejected a variant or `error` when the check could not run (download or exec error)."""
+    failures = {}
     for directory in directories:
         target = f"{ORG}/{directory}"
         if dry_run:
             logging.info("🧪 Would run `kernel-builder check-abi` for %s", target)
             continue
 
-        logging.info("⬇️  Downloading build variants for %s", target)
         try:
-            kernel_dir = _download_kernel_build(target)
+            variants = _list_build_variants(target)
         except Exception as err:
-            logging.error(f"❌ Failed to download {target}: {err}")
-            failures.append(directory)
-            if clear_cache:
-                _delete_kernel_cache(ORG, directory)
+            logging.error(f"❌ Failed to list build variants for {target}: {err}")
+            failures[directory] = "error"
             continue
 
-        command = ["kernel-builder", "check-abi", str(kernel_dir)]
-        logging.info("🧪 Running %s", " ".join(command))
-        try:
-            completed = subprocess.run(command, check=False)
-        except Exception as err:
-            logging.error(f"❌ Execution failed for {directory}: {err}")
-            failures.append(directory)
-        else:
-            if completed.returncode != 0:
-                failures.append(directory)
+        results = set()
+        for variant in variants:
+            results.add(_check_variant(directory, variant))
+            if clear_cache:
+                _delete_kernel_cache(ORG, directory)
 
-        if clear_cache:
-            _delete_kernel_cache(ORG, directory)
+        if "fail" in results:
+            failures[directory] = "fail"
+        elif "error" in results:
+            failures[directory] = "error"
 
     return failures
 
