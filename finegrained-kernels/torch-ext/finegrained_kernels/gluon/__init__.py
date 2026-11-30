@@ -7,7 +7,7 @@ if is_triton_greater_or_equal("3.9"):
     from .grouped_block_fp8 import w8a8_block_dynamic_fp8_matmul_grouped_gluon
     from .grouped_mx_w4a16 import mx_weight_only_matmul_grouped_gluon
     from .grouped_tensor_fp8 import w8a8_tensor_dynamic_fp8_matmul_grouped_gluon
-    from .svdquant_nvfp4 import nvfp4_svdquant_matmul_gluon
+    from .svdquant_nvfp4 import nvfp4_svdquant_matmul_gluon, svdquant_rank_fits
 else:
     w8a8_block_dynamic_fp8_matmul_grouped_gluon = mx_weight_only_matmul_grouped_gluon = None
-    w8a8_tensor_dynamic_fp8_matmul_grouped_gluon = nvfp4_svdquant_matmul_gluon = None
+    w8a8_tensor_dynamic_fp8_matmul_grouped_gluon = nvfp4_svdquant_matmul_gluon = svdquant_rank_fits = None

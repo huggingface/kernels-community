@@ -21,18 +21,18 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.blackwell import (TensorMemoryLayout, allocate_tensor_memory,
                                                                  tcgen05_commit, tcgen05_mma)
-from triton.experimental.gluon.language.nvidia.hopper import mbarrier, tma
-from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
+from triton.experimental.gluon.language.nvidia.hopper import mbarrier
 
 from .._ops import add_op_namespace_prefix
 from ..compat import (compile_time_only_triton_op, compile_time_only_triton_wrap, device_context, launches_skipped,
                       sm_count)
 from ..epilogue import glu
 from ..bayesian_autotuner import bayesian_autotune
-from ..formats import (e2m1_as_uint8, gate_out_cols, resolve_output_dtype, routed_rows, tokens_per_expert_bucket,
+from ..formats import (e2m1_as_uint8, expert_weight_shape, gate_out_cols, resolve_output_dtype, routed_rows, tokens_per_expert_bucket,
                        ue8m0_as_uint8)
-from .common import (TOKEN_TILES, gather_rows, grouped_pre_hook, load_token_tile, schedule_item, smem_fit_pruner,
-                     token_tile_descriptor, token_tile_schedule, token_tile_schedules)
+from .common import (TOKEN_TILES, barriers, destination_rows, grouped_loader, grouped_pre_hook, schedule_item,
+                     smem_fit_pruner, token_tile_descriptor, token_tile_schedule, token_tile_schedules,
+                     weight_descriptor)
 
 BLOCK_N = 128  # weight rows per item
 BLOCK_K = 128  # K values per step: both projections' decoded bf16 tiles fit the tensor-memory ring
@@ -53,33 +53,6 @@ def _mul_bf16x2(a, s):
     return gl.inline_asm_elementwise(
         "{ .reg .b32 s2; mov.b32 s2, {$2, $2}; mul.rn.bf16x2 $0, $1, s2; }",
         "=r,r,h", [a, s], dtype=gl.uint32, is_pure=True, pack=1)
-
-
-@gluon.jit
-def _loader(w_desc, x_desc, w_bufs, u_bufs, x_bufs, ready, slot_free, GatherIdx, Schedule, n_items, k_tiles,
-            NB: gl.constexpr, BN: gl.constexpr, BT: gl.constexpr, BK: gl.constexpr, NS: gl.constexpr,
-            GATE: gl.constexpr):
-    GATHER: gl.constexpr = GatherIdx is not None
-    nbytes: gl.constexpr = ((2 if GATE else 1) * w_desc.block_type.nbytes
-                            + (BT if GATHER else 1) * x_desc.block_type.nbytes)
-    c = 0
-    for it in range(gl.program_id(0), n_items, gl.num_programs(0)):
-        expert, m_start, row_end, nb = schedule_item(it, Schedule, NB)
-        if GATHER:
-            src_rows = gather_rows(GatherIdx, m_start, row_end, x_desc.shape[0], BT)
-        else:
-            src_rows = m_start
-        for k in range(k_tiles):
-            s = c % NS
-            mbarrier.wait(slot_free.index(s), ((c // NS) & 1) ^ 1)
-            mbarrier.expect(ready.index(s), nbytes)
-            if GATE:  # the stack interleaves gate (even) and up (odd) rows: one strided box each
-                tma.async_load(w_desc, [expert, nb * BN, 0, k * (BK // 8)], ready.index(s), w_bufs.index(s))
-                tma.async_load(w_desc, [expert, nb * BN, 1, k * (BK // 8)], ready.index(s), u_bufs.index(s))
-            else:
-                tma.async_load(w_desc, [expert, nb * BN, k * (BK // 8)], ready.index(s), w_bufs.index(s))
-            load_token_tile(x_desc, src_rows, m_start, k * BK, ready.index(s), x_bufs.index(s), GATHER)
-            c += 1
 
 
 @gluon.jit
@@ -122,8 +95,8 @@ def _decode_half(words_buf, scale_ptrs, scale_mask, dst, BN: gl.constexpr, BK: g
 
 @gluon.jit
 def _decoder(w_bufs, u_bufs, dt_g, dt_u, ready, dec_ready, dec_free, S, Schedule, n_items, k_tiles, N, K,
-             stride_s_e, stride_s_n, START: gl.constexpr, NB: gl.constexpr, BN: gl.constexpr, BK: gl.constexpr,
-             NS: gl.constexpr, NBUF: gl.constexpr, GATE: gl.constexpr):
+             stride_s_e, stride_s_n, NB: gl.constexpr, BN: gl.constexpr, BK: gl.constexpr, NS: gl.constexpr,
+             NBUF: gl.constexpr, GATE: gl.constexpr, START: gl.constexpr):
     """Decoder ``START`` (0 or 1) takes every other K step."""
     C: gl.constexpr = BK // 8  # words per row per K step
     wl: gl.constexpr = TensorMemoryLayout([BN, BK // 2], col_stride=1)
@@ -184,10 +157,7 @@ def _epilogue(acc_g, acc_u, acc_ready, acc_free, Y, Bias, ScatterIdx, Schedule, 
                 out += gl.load(bias_row + n, mask=n_ok, other=0.0).to(gl.float32)[:, None]
         if GATE:
             out = glu(out, up, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, Y.dtype.element_ty)
-        if ScatterIdx is not None:
-            dst = gl.load(ScatterIdx + rows, mask=valid, other=0)
-        else:
-            dst = rows
+        dst = destination_rows(ScatterIdx, rows, valid)
         gl.store(Y + dst.to(gl.int64)[None, :] * stride_y_t + n[:, None], out.to(Y.dtype.element_ty),
                  mask=valid[None, :] & n_ok[:, None])
         i += 1
@@ -233,30 +203,22 @@ def mx_w4a16_grouped_kernel(w_desc, x_desc, S, Y, Bias, GatherIdx, ScatterIdx, S
     accl: gl.constexpr = TensorMemoryLayout([BN, BT], col_stride=1)
     acc_g = allocate_tensor_memory(gl.float32, [2, BN, BT], accl)
     acc_u = allocate_tensor_memory(gl.float32, [2 if GATE else 1, BN, BT], accl)
-    ready = mbarrier.allocate_mbarrier(batch=NS)
-    slot_free = mbarrier.allocate_mbarrier(batch=NS)
-    dec_ready = mbarrier.allocate_mbarrier(batch=NBUF)
-    dec_free = mbarrier.allocate_mbarrier(batch=NBUF)
-    acc_ready = mbarrier.allocate_mbarrier(batch=2)
-    acc_free = mbarrier.allocate_mbarrier(batch=2)
-    for i in gl.static_range(NS):
-        mbarrier.init(ready.index(i), count=1)
-        mbarrier.init(slot_free.index(i), count=1)
-    for i in gl.static_range(NBUF):
-        mbarrier.init(dec_ready.index(i), count=1)
-        mbarrier.init(dec_free.index(i), count=1)
-    for i in gl.static_range(2):
-        mbarrier.init(acc_ready.index(i), count=1)
-        mbarrier.init(acc_free.index(i), count=1)
+    ready = barriers(NS)
+    slot_free = barriers(NS)
+    dec_ready = barriers(NBUF)
+    dec_free = barriers(NBUF)
+    acc_ready = barriers(2)
+    acc_free = barriers(2)
     gl.warp_specialize([
         (_epilogue, (acc_g, acc_u, acc_ready, acc_free, Y, Bias, ScatterIdx, Schedule, n_items, N, stride_y_t,
                      stride_bias_e, NB, BN, BT, GATE, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED)),
         (_decoder, (w_bufs, u_bufs, dt_g, dt_u, ready, dec_ready, dec_free, S, Schedule, n_items, k_tiles, N, K,
-                    stride_s_e, stride_s_n, 0, NB, BN, BK, NS, NBUF, GATE)),
+                    stride_s_e, stride_s_n, NB, BN, BK, NS, NBUF, GATE, 0)),
         (_decoder, (w_bufs, u_bufs, dt_g, dt_u, ready, dec_ready, dec_free, S, Schedule, n_items, k_tiles, N, K,
-                    stride_s_e, stride_s_n, 1, NB, BN, BK, NS, NBUF, GATE)),
-        (_loader, (w_desc, x_desc, w_bufs, u_bufs, x_bufs, ready, slot_free, GatherIdx, Schedule, n_items, k_tiles, NB,
-                   BN, BT, BK, NS, GATE)),
+                    stride_s_e, stride_s_n, NB, BN, BK, NS, NBUF, GATE, 1)),
+        # the weight box steps over packed words (8 values each), the token tile over values
+        (grouped_loader, (w_desc, x_desc, w_bufs, u_bufs, x_bufs, ready, slot_free, GatherIdx, Schedule, n_items,
+                          k_tiles, NB, BN, BT, BK // 8, BK, NS, GATE)),
         (_mma, (x_bufs, dt_g, dt_u, acc_g, acc_u, dec_ready, dec_free, slot_free, acc_ready, acc_free, n_items,
                 k_tiles, NS, NBUF, GATE)),
     ], [4, 4, 1, 1], [DEC_REGS, DEC_REGS, 24, 24])
@@ -269,14 +231,10 @@ def mx_w4a16_grouped_gluon(x, B, Bs, expert_start, Y, N, gate, act_fn, swiglu_al
     when given."""
     if launches_skipped():  # an opaque op's fake impl: the outputs are allocated, and descriptors need real pointers
         return
-    E, rows, Kh = B.shape
+    E, _, Kh = B.shape
     K = 2 * Kh
     S = Y.shape[0]
-    words = B.view(torch.int32)  # (E, rows, K // 8)
-    # gate|up: the (E, 2N, K // 8) stack viewed (E, N, 2, K // 8), so the gate (even) and up (odd) rows are one box each
-    w_view, w_box = ((words.view(E, rows // 2, 2, Kh // 4), [1, BLOCK_N, 1, BLOCK_K // 8]) if gate
-                     else (words, [1, BLOCK_N, BLOCK_K // 8]))
-    w_desc = TensorDescriptor.from_tensor(w_view, w_box, gl.NVMMASharedLayout.get_default_for(w_box, gl.int32))
+    w_desc = weight_descriptor(B.view(torch.int32), gate, BLOCK_N, BLOCK_K // 8)  # words of 8 E2M1 values
     x_desc = token_tile_descriptor(x, min(TOKEN_TILES), BLOCK_K, gather_idx is not None)  # rebound per config
     schedules, schedule_stride = token_tile_schedules(expert_start, S)
     with device_context(x.device):
@@ -306,8 +264,7 @@ def mx_weight_only_matmul_grouped_gluon(
 ) -> List[torch.Tensor]:
     """``mx_weight_only_matmul_grouped`` for MXFP4 weights (UE8M0 group-32 scales, no global scales) on the persistent
     Gluon kernel, which gathers each token tile's rows with TMA."""
-    num_experts, rows, _ = B.shape
-    N = rows // 2 if gate else rows
+    num_experts, _, N = expert_weight_shape(B, gate)
     S = routed_rows(A, gather_idx, scatter_idx, expert_start, num_experts)
     output_dtype = resolve_output_dtype(output_dtype, A, None)
     Y = A.new_empty(S, gate_out_cols(N, gate, act_fn), dtype=output_dtype)

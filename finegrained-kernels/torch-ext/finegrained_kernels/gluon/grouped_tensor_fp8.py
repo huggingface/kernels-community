@@ -20,8 +20,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.blackwell import (TensorMemoryLayout, allocate_tensor_memory,
                                                                  tcgen05_commit, tcgen05_mma)
-from triton.experimental.gluon.language.nvidia.hopper import mbarrier, tma
-from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
+from triton.experimental.gluon.language.nvidia.hopper import mbarrier
 
 from .._ops import add_op_namespace_prefix
 from ..compat import (FP8_DTYPE, compile_time_only_triton_op, compile_time_only_triton_wrap, device_context,
@@ -31,38 +30,12 @@ from ..formats import (expert_weight_shape, gate_out_cols, normalize_per_expert_
                        routed_rows, row_scale_stride, tokens_per_expert_bucket)
 from ..quant import quantize_routed_rows_per_expert, tensor_wide_act_operands
 from ..bayesian_autotuner import bayesian_autotune
-from .common import (TOKEN_TILES, gather_rows, grouped_pre_hook, load_token_tile, schedule_item, smem_fit_pruner,
-                     token_tile_descriptor, token_tile_schedule, token_tile_schedules)
+from .common import (TOKEN_TILES, barriers, destination_rows, grouped_loader, grouped_pre_hook, schedule_item,
+                     smem_fit_pruner, token_tile_descriptor, token_tile_schedule, token_tile_schedules,
+                     weight_descriptor)
 
 BLOCK_N = 128  # weight rows per item
 BLOCK_K = 128  # the launch's K step; the tuned configs set their own (BK)
-
-
-@gluon.jit
-def _loader(w_desc, a_desc, w_bufs, u_bufs, a_bufs, ready, slot_free, GatherIdx, Schedule, n_items, k_tiles,
-            NB: gl.constexpr, BN: gl.constexpr, BT: gl.constexpr, BK: gl.constexpr, NS: gl.constexpr,
-            GATE: gl.constexpr):
-    GATHER: gl.constexpr = GatherIdx is not None
-    nbytes: gl.constexpr = ((2 if GATE else 1) * w_desc.block_type.nbytes
-                            + (BT if GATHER else 1) * a_desc.block_type.nbytes)
-    c = 0
-    for it in range(gl.program_id(0), n_items, gl.num_programs(0)):
-        expert, m_start, row_end, nb = schedule_item(it, Schedule, NB)
-        if GATHER:
-            src_rows = gather_rows(GatherIdx, m_start, row_end, a_desc.shape[0], BT)
-        else:
-            src_rows = m_start
-        for k in range(k_tiles):
-            s = c % NS
-            mbarrier.wait(slot_free.index(s), ((c // NS) & 1) ^ 1)
-            mbarrier.expect(ready.index(s), nbytes)
-            if GATE:  # the stack interleaves gate (even) and up (odd) rows: one strided box each
-                tma.async_load(w_desc, [expert, nb * BN, 0, k * BK], ready.index(s), w_bufs.index(s))
-                tma.async_load(w_desc, [expert, nb * BN, 1, k * BK], ready.index(s), u_bufs.index(s))
-            else:
-                tma.async_load(w_desc, [expert, nb * BN, k * BK], ready.index(s), w_bufs.index(s))
-            load_token_tile(a_desc, src_rows, m_start, k * BK, ready.index(s), a_bufs.index(s), GATHER)
-            c += 1
 
 
 @gluon.jit
@@ -90,8 +63,9 @@ def _mma(w_bufs, u_bufs, a_bufs, acc_g, acc_u, ready, slot_free, acc_ready, acc_
 
 
 @gluon.jit
-def _epilogue(acc_g, acc_u, acc_ready, acc_free, As, Bs, Y, Bias, GatherIdx, ScatterIdx, Schedule, n_items, N, stride_as_m,
-              stride_as_e, stride_bs_e, stride_bs_n, stride_y_t, stride_bias_e, NB: gl.constexpr, BN: gl.constexpr,
+def _epilogue(acc_g, acc_u, acc_ready, acc_free, As, Bs, Y, Bias, GatherIdx, ScatterIdx, Schedule, n_items, N,
+              stride_as_m, stride_as_e, stride_bs_e, stride_bs_n, stride_y_t, stride_bias_e, NB: gl.constexpr,
+              BN: gl.constexpr,
               BT: gl.constexpr, GATE: gl.constexpr, ACT_FN: gl.constexpr, SWIGLU_ALPHA: gl.constexpr,
               SWIGLU_LIMIT: gl.constexpr, SIMULATE_UNFUSED: gl.constexpr, INTERMEDIATE_DTYPE: gl.constexpr):
     reg: gl.constexpr = acc_g.index(0).get_reg_layout()
@@ -131,10 +105,7 @@ def _epilogue(acc_g, acc_u, acc_ready, acc_free, As, Bs, Y, Bias, GatherIdx, Sca
                 out += gl.load(bias_row + n).to(gl.float32)[:, None]
         if GATE:
             out = glu(out, up, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE)
-        if ScatterIdx is not None:
-            dst = gl.load(ScatterIdx + rows, mask=valid, other=0)
-        else:
-            dst = rows
+        dst = destination_rows(ScatterIdx, rows, valid)
         gl.store(Y + dst.to(gl.int64)[None, :] * stride_y_t + n[:, None], out.to(Y.dtype.element_ty),
                  mask=valid[None, :] & (n < N)[:, None])
         i += 1
@@ -176,22 +147,16 @@ def tensor_fp8_grouped_kernel(w_desc, a_desc, As, Bs, Y, Bias, GatherIdx, Scatte
     accl: gl.constexpr = TensorMemoryLayout([BN, BT], col_stride=1)
     acc_g = allocate_tensor_memory(gl.float32, [2, BN, BT], accl)
     acc_u = allocate_tensor_memory(gl.float32, [2 if GATE else 1, BN, BT], accl)
-    ready = mbarrier.allocate_mbarrier(batch=NS)
-    slot_free = mbarrier.allocate_mbarrier(batch=NS)
-    acc_ready = mbarrier.allocate_mbarrier(batch=2)
-    acc_free = mbarrier.allocate_mbarrier(batch=2)
-    for i in gl.static_range(NS):
-        mbarrier.init(ready.index(i), count=1)
-        mbarrier.init(slot_free.index(i), count=1)
-    for i in gl.static_range(2):
-        mbarrier.init(acc_ready.index(i), count=1)
-        mbarrier.init(acc_free.index(i), count=1)
+    ready = barriers(NS)
+    slot_free = barriers(NS)
+    acc_ready = barriers(2)
+    acc_free = barriers(2)
     gl.warp_specialize([
-        (_epilogue, (acc_g, acc_u, acc_ready, acc_free, As, Bs, Y, Bias, GatherIdx, ScatterIdx, Schedule, n_items, N, stride_as_m,
-                     stride_as_e, stride_bs_e, stride_bs_n, stride_y_t, stride_bias_e, NB, BN, BT, GATE, ACT_FN,
+        (_epilogue, (acc_g, acc_u, acc_ready, acc_free, As, Bs, Y, Bias, GatherIdx, ScatterIdx, Schedule, n_items, N,
+                     stride_as_m, stride_as_e, stride_bs_e, stride_bs_n, stride_y_t, stride_bias_e, NB, BN, BT, GATE, ACT_FN,
                      SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE)),
-        (_loader, (w_desc, a_desc, w_bufs, u_bufs, a_bufs, ready, slot_free, GatherIdx, Schedule, n_items, k_tiles, NB,
-                   BN, BT, BK, NS, GATE)),
+        (grouped_loader, (w_desc, a_desc, w_bufs, u_bufs, a_bufs, ready, slot_free, GatherIdx, Schedule, n_items,
+                          k_tiles, NB, BN, BT, BK, BK, NS, GATE)),
         (_mma, (w_bufs, u_bufs, a_bufs, acc_g, acc_u, ready, slot_free, acc_ready, acc_free, n_items, k_tiles, BN, BK,
                 NS, GATE)),
     ], [1, 1], [24, 24])
@@ -204,10 +169,9 @@ def tensor_fp8_grouped_gluon(A, As, stride_as_m, stride_as_e, B, Bs, expert_star
     Writes ``Y`` at the sorted rows, or at ``scatter_idx`` when given."""
     if launches_skipped():  # an opaque op's fake impl: the outputs are allocated, and descriptors need real pointers
         return
-    E, rows, K = B.shape
+    E, _, K = B.shape
     S = Y.shape[0]
-    w_view, w_box = (B.view(E, rows // 2, 2, K), [1, BLOCK_N, 1, BLOCK_K]) if gate else (B, [1, BLOCK_N, BLOCK_K])
-    w_desc = TensorDescriptor.from_tensor(w_view, w_box, gl.NVMMASharedLayout.get_default_for(w_box, gl.float8e4nv))
+    w_desc = weight_descriptor(B, gate, BLOCK_N, BLOCK_K)
     a_desc = token_tile_descriptor(A, min(TOKEN_TILES), BLOCK_K, gather_idx is not None)  # rebound per config
     schedules, schedule_stride = token_tile_schedules(expert_start, S)
     with device_context(A.device):

@@ -49,12 +49,15 @@ def _cold_banks(args, kwargs, min_bytes=1 << 20):
     nbytes = sum(t.untyped_storage().nbytes() for t in tensors.values())
     device = next(iter(tensors.values())).device
     count = min(rotation_count(nbytes, device), max(1, free_device_bytes(device) // 2 // nbytes + 1))
-    banks = [(args, kwargs)]
-    for _ in range(count - 1):
+    def bank():
         copies = {key: t.clone() for key, t in tensors.items()}
-        swap = lambda v: copies.get(id(v), v) if isinstance(v, torch.Tensor) else v  # noqa: E731
-        banks.append((tuple(swap(a) for a in args), {k: swap(v) for k, v in kwargs.items()}))
-    return banks
+
+        def swap(v):
+            return copies.get(id(v), v) if isinstance(v, torch.Tensor) else v
+
+        return tuple(swap(a) for a in args), {k: swap(v) for k, v in kwargs.items()}
+
+    return [(args, kwargs)] + [bank() for _ in range(count - 1)]
 
 
 def _run_banks(run, path, banks):
@@ -156,10 +159,10 @@ class PathAutotuner:
             banks = _cold_banks(args, kwargs)
             for path in offered:
                 self._run(path, args, kwargs)  # tunes the path's own kernels before it is timed
-                # graph replay: eager timing at decode sizes measures host dispatch, not the path (FP8 rowwise
-                # N=7168 K=5120 M=1, B200: cuBLAS 62 vs Triton 102us eager, 11.8 vs 8.7us replayed), over cold
-                # copies of the operands, as a model reads its weights (a 50 MB FP8 weight sits in L2 when one
-                # call is replayed: Mistral-4 qkv M=1 timed Triton 9.4 vs cuBLAS 11.6us warm, 15.1 vs 14.0 cold)
+                # - graph replay: eager timing at decode sizes measures host dispatch (FP8 rowwise N=7168 K=5120 M=1,
+                #   B200: cuBLAS 62 vs Triton 102 us eager, 11.8 vs 8.7 us replayed);
+                # - cold operand copies: one replayed call keeps a 50 MB FP8 weight in L2 (Mistral-4 qkv M=1: Triton
+                #   9.4 vs cuBLAS 11.6 us warm, 15.1 vs 14.0 cold)
                 timings[path] = do_bench(
                     functools.partial(_run_banks, self._run, path, banks), quantiles=(0.5,), cudagraph=True, rep=100
                 ) / len(banks)

@@ -28,14 +28,12 @@ from triton.experimental.gluon.nvidia.blackwell import TensorDescriptor
 from .._ops import add_op_namespace_prefix
 from ..bayesian_autotuner import bayesian_autotune
 from ..compat import compile_time_only_triton_op, compile_time_only_triton_wrap, device_context, launches_skipped, sm_count
-from .common import SMEM_BUDGET
+from .common import GL_DTYPES, SMEM_BUDGET
 
 BLOCK_M = gl.constexpr(256)  # output rows per CTA pair (128 per CTA: the paired MMA's M)
 BN = gl.constexpr(256)  # weight rows per tile: BN=128 never won (down 8192 tokens: 436 vs 384 us)
 EPILOGUE_N = gl.constexpr(64)  # output columns per epilogue subtile
 CGA = gl.constexpr(((1, 0),))  # the pair splits the M (and the B rows') dimension
-_GL_DTYPES = {torch.uint8: gl.uint8, torch.float8_e4m3fn: gl.float8e4nv, torch.bfloat16: gl.bfloat16,
-              torch.float16: gl.float16}
 
 
 @gluon.jit
@@ -208,12 +206,21 @@ def _stage_bytes(bk):
     return (BLOCK_M.value // 2) * (bk // 2) + (BN.value // 2) * (bk // 2) + (bk // 64) * 512 + (BN.value // 128) * (bk // 64) * 512
 
 
-# per CTA outside the ring: the two output subtile buffers and the tile's rank-32 LoRA rows
-_FIXED_BYTES = 2 * (BLOCK_M.value // 2) * EPILOGUE_N.value * 2 + (BLOCK_M.value // 2) * 32 * 2 + BN.value // 2 * 32 * 2
+def _fixed_bytes(rank):
+    """Per CTA outside the ring: the two bf16 output subtile buffers and the tile's LoRA rows (its half of the down
+    projection, half of each ``lora_b`` half, 16-bit)."""
+    return 2 * (BLOCK_M.value // 2) * EPILOGUE_N.value * 2 + (BLOCK_M.value // 2 + BN.value // 2) * rank * 2
 
 
 def _smem_fit(configs, named_args, **kwargs):
-    return [c for c in configs if c.kwargs["NS"] * _stage_bytes(c.kwargs["BK"]) + _FIXED_BYTES <= SMEM_BUDGET]
+    fixed = _fixed_bytes(named_args["d_desc"].base.shape[1])
+    return [c for c in configs if c.kwargs["NS"] * _stage_bytes(c.kwargs["BK"]) + fixed <= SMEM_BUDGET]
+
+
+def svdquant_rank_fits(rank: int) -> bool:
+    """Whether a LoRA rank runs on the kernel: a multiple of the 16-wide bf16 MMA K, leaving room for the shallowest
+    ring (rank 128 at most)."""
+    return rank % 16 == 0 and 3 * _stage_bytes(128) + _fixed_bytes(rank) <= SMEM_BUDGET
 
 
 def _pre_hook(nargs):
@@ -226,7 +233,7 @@ def _pre_hook(nargs):
     for name, box in boxes.items():
         desc = nargs[name]
         desc.block_shape = box
-        desc.layout = gl.NVMMASharedLayout.get_default_for(box, _GL_DTYPES[desc.base.dtype], cga_layout=CGA.value)
+        desc.layout = gl.NVMMASharedLayout.get_default_for(box, GL_DTYPES[desc.base.dtype], cga_layout=CGA.value)
     nargs["as_desc"].block_shape = [1, BLOCK_M.value // 128, bk // 64, 2, 256]
     nargs["bs_desc"].block_shape = [1, BN.value // 128, bk // 64, 2, 256]
     nargs["as_desc"].layout = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=5,
@@ -301,7 +308,7 @@ def _placeholder_descriptor(t, box):
     """A descriptor over ``t`` whose box and layout ``_pre_hook`` rebinds per config. Byte-wide operands (packed E2M1
     values, E4M3 scales) take an unswizzled placeholder layout."""
     layout = (gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=len(box)) if t.element_size() == 1
-              else gl.NVMMASharedLayout.get_default_for(box, _GL_DTYPES[t.dtype]))
+              else gl.NVMMASharedLayout.get_default_for(box, GL_DTYPES[t.dtype]))
     return TensorDescriptor.from_tensor(t, box, layout)
 
 

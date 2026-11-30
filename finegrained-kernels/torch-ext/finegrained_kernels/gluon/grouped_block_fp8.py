@@ -23,8 +23,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.blackwell import (TensorMemoryLayout, allocate_tensor_memory,
                                                                  tcgen05_commit, tcgen05_mma)
-from triton.experimental.gluon.language.nvidia.hopper import mbarrier, tma
-from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
+from triton.experimental.gluon.language.nvidia.hopper import mbarrier
 
 from .._ops import add_op_namespace_prefix
 from ..compat import (FP8_DTYPE, compile_time_only_triton_op, compile_time_only_triton_wrap, device_context,
@@ -36,8 +35,9 @@ from ..loading.scales import decode_group_scale
 from ..pruners import require_moe_dims_aligned
 from ..quant import fp8_act_quant_block_dynamic, fp8_act_quant_inline
 from ..bayesian_autotuner import bayesian_autotune
-from .common import (TOKEN_TILES, gather_rows, grouped_pre_hook, load_token_tile, schedule_item, smem_fit_pruner,
-                     token_tile_descriptor, token_tile_schedule, token_tile_schedules)
+from .common import (TOKEN_TILES, barriers, destination_rows, grouped_loader, grouped_pre_hook, schedule_item,
+                     smem_fit_pruner, token_tile_descriptor, token_tile_schedule, token_tile_schedules,
+                     weight_descriptor)
 
 BLOCK_N = 128  # weight rows per item (the 128-row scale block)
 BLOCK_K = 128  # one scale block per K step
@@ -51,33 +51,6 @@ def _decode_act_scale(scale):
     if scale.dtype == gl.uint8:
         scale = (scale.to(gl.int32) << 23).to(gl.float32, bitcast=True)
     return scale
-
-
-@gluon.jit
-def _loader(w_desc, a_desc, w_bufs, u_bufs, a_bufs, ready, slot_free, GatherIdx, Schedule, n_items, k_tiles,
-            NB: gl.constexpr, BN: gl.constexpr, BT: gl.constexpr, BKL: gl.constexpr, NS: gl.constexpr,
-            KSUB: gl.constexpr, GATE: gl.constexpr):
-    GATHER: gl.constexpr = GatherIdx is not None
-    nbytes: gl.constexpr = ((2 if GATE else 1) * w_desc.block_type.nbytes
-                            + (BT if GATHER else 1) * a_desc.block_type.nbytes)
-    c = 0
-    for it in range(gl.program_id(0), n_items, gl.num_programs(0)):
-        expert, m_start, row_end, nb = schedule_item(it, Schedule, NB)
-        if GATHER:
-            src_rows = gather_rows(GatherIdx, m_start, row_end, a_desc.shape[0], BT)
-        else:
-            src_rows = m_start
-        for k in range(gl.cdiv(k_tiles, KSUB)):  # each stage carries KSUB 128-wide K steps
-            s = c % NS
-            mbarrier.wait(slot_free.index(s), ((c // NS) & 1) ^ 1)
-            mbarrier.expect(ready.index(s), nbytes)
-            if GATE:  # the stack interleaves gate (even) and up (odd) rows: one strided box each
-                tma.async_load(w_desc, [expert, nb * BN, 0, k * BKL], ready.index(s), w_bufs.index(s))
-                tma.async_load(w_desc, [expert, nb * BN, 1, k * BKL], ready.index(s), u_bufs.index(s))
-            else:
-                tma.async_load(w_desc, [expert, nb * BN, k * BKL], ready.index(s), w_bufs.index(s))
-            load_token_tile(a_desc, src_rows, m_start, k * BKL, ready.index(s), a_bufs.index(s), GATHER)
-            c += 1
 
 
 @gluon.jit
@@ -115,8 +88,7 @@ def _mma(w_bufs, u_bufs, a_bufs, gate_parts, up_parts, ready, slot_free, part_re
 
 @gluon.jit
 def _rescale_epilogue(gate_parts, up_parts, part_ready, part_free, As, Bs, C, Cs, GatherIdx, ScatterIdx, Schedule,
-                      n_items,
-                      k_tiles, stride_as_m, stride_bs_e, stride_bs_n, stride_c_m, stride_cs_m,
+                      n_items, k_tiles, stride_as_m, stride_bs_e, stride_bs_n, stride_c_m, stride_cs_m,
                       NB: gl.constexpr, BN: gl.constexpr, BT: gl.constexpr, NBUF: gl.constexpr, GATE: gl.constexpr,
                       ACT_FN: gl.constexpr, SWIGLU_ALPHA: gl.constexpr, SWIGLU_LIMIT: gl.constexpr,
                       SIMULATE_UNFUSED: gl.constexpr, INTERMEDIATE_DTYPE: gl.constexpr, REQUANT: gl.constexpr,
@@ -140,8 +112,8 @@ def _rescale_epilogue(gate_parts, up_parts, part_ready, part_free, As, Bs, C, Cs
         w_row = Bs + expert * stride_bs_e + (2 * nb if GATE else nb) * stride_bs_n
         acc_g = gl.zeros([BN, BT], gl.float32, reg)
         acc_u = gl.zeros([BN, BT], gl.float32, reg)
-        # the scales are loaded one K step ahead: a load issued after the previous step's barrier left its latency
-        # (~300 ns) on every step (UE8M0 down, DeepSeek-V4-Base T=64, B200: 477 -> see the module docstring)
+        # the scales are loaded one K step ahead: a load issued after the previous step's barrier leaves its latency
+        # (~300 ns) on every step
         a_next = gl.load(a_row, mask=valid, other=0)
         w_next = gl.load(w_row)
         u_next = gl.load(w_row + stride_bs_n) if GATE else w_next
@@ -165,10 +137,7 @@ def _rescale_epilogue(gate_parts, up_parts, part_ready, part_free, As, Bs, C, Cs
             mbarrier.arrive(part_free.index(p))
             c += 1
         out = glu(acc_g, acc_u, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE) if GATE else acc_g
-        if ScatterIdx is not None:
-            dst = gl.load(ScatterIdx + rows, mask=valid, other=0)
-        else:
-            dst = rows
+        dst = destination_rows(ScatterIdx, rows, valid)
         c_ptrs = C + dst.to(gl.int64)[None, :] * stride_c_m + (nb * BN + nn)[:, None]
         if REQUANT:  # per-(row, 128-column block) FP8 scale over the tile's 128 rows, as the Triton epilogue
             q, q_s = fp8_act_quant_inline(out, TRANSPOSED=True, UE8M0=Cs.dtype.element_ty == gl.uint8)
@@ -221,29 +190,22 @@ def block_fp8_grouped_kernel(w_desc, a_desc, As, Bs, C, Cs, GatherIdx, ScatterId
     tmem: gl.constexpr = TensorMemoryLayout([BN, BT], col_stride=1)
     gate_parts = allocate_tensor_memory(gl.float32, [2 * NBUF, BN, BT], tmem)
     up_parts = allocate_tensor_memory(gl.float32, [2 * NBUF if GATE else 1, BN, BT], tmem)
-    ready = mbarrier.allocate_mbarrier(batch=NS)
-    slot_free = mbarrier.allocate_mbarrier(batch=NS)
-    part_ready = mbarrier.allocate_mbarrier(batch=2 * NBUF)
-    part_free = mbarrier.allocate_mbarrier(batch=2 * NBUF)
-    for i in gl.static_range(NS):
-        mbarrier.init(ready.index(i), count=1)
-        mbarrier.init(slot_free.index(i), count=1)
-    for i in gl.static_range(2 * NBUF):
-        mbarrier.init(part_ready.index(i), count=1)
-        mbarrier.init(part_free.index(i), count=1)
+    ready = barriers(NS)
+    slot_free = barriers(NS)
+    part_ready = barriers(2 * NBUF)
+    part_free = barriers(2 * NBUF)
     gl.warp_specialize([
         (_rescale_epilogue, (gate_parts, up_parts, part_ready, part_free, As, Bs, C, Cs, GatherIdx, ScatterIdx, Schedule,
-                             n_items,
-                             k_tiles, stride_as_m, stride_bs_e, stride_bs_n, stride_c_m, stride_cs_m, NB, BN, BT, NBUF,
-                             GATE, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE, REQUANT,
-                             0)),
+                             n_items, k_tiles, stride_as_m, stride_bs_e, stride_bs_n, stride_c_m, stride_cs_m, NB, BN,
+                             BT, NBUF, GATE, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
+                             REQUANT, 0)),
         (_rescale_epilogue, (gate_parts, up_parts, part_ready, part_free, As, Bs, C, Cs, GatherIdx, ScatterIdx, Schedule,
-                             n_items,
-                             k_tiles, stride_as_m, stride_bs_e, stride_bs_n, stride_c_m, stride_cs_m, NB, BN, BT, NBUF,
-                             GATE, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE, REQUANT,
-                             1)),
-        (_loader, (w_desc, a_desc, w_bufs, u_bufs, a_bufs, ready, slot_free, GatherIdx, Schedule, n_items, k_tiles, NB,
-                   BN, BT, BKL, NS, KSUB, GATE)),
+                             n_items, k_tiles, stride_as_m, stride_bs_e, stride_bs_n, stride_c_m, stride_cs_m, NB, BN,
+                             BT, NBUF, GATE, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
+                             REQUANT, 1)),
+        # each stage carries KSUB 128-wide K steps
+        (grouped_loader, (w_desc, a_desc, w_bufs, u_bufs, a_bufs, ready, slot_free, GatherIdx, Schedule, n_items,
+                          gl.cdiv(k_tiles, KSUB), NB, BN, BT, BKL, BKL, NS, GATE)),
         (_mma, (w_bufs, u_bufs, a_bufs, gate_parts, up_parts, ready, slot_free, part_ready, part_free, n_items, k_tiles,
                 BN, BK, NS, NBUF, KSUB, GATE)),
     ], [4, 1, 1], [RESCALE_REGS, 24, 24])
@@ -256,12 +218,9 @@ def block_fp8_grouped_gluon(A, As, B, Bs, expert_start, C, Cs, N, gate, act_fn, 
     requantized intermediate's scales) at the sorted rows, or at ``scatter_idx`` when given."""
     if launches_skipped():  # an opaque op's fake impl: the outputs are allocated, and descriptors need real pointers
         return
-    E, rows, K = B.shape
+    E, _, K = B.shape
     S = C.shape[0]
-    # gate|up: the (E, 2N, K) stack viewed (E, N, 2, K), so the gate (even) and up (odd) rows are one box each
-    w_view, w_box = (B.view(E, rows // 2, 2, K), [1, BLOCK_N, 1, BLOCK_K]) if gate else (B, [1, BLOCK_N, BLOCK_K])
-    w_layout = gl.NVMMASharedLayout.get_default_for(w_box, gl.float8e4nv)
-    w_desc = TensorDescriptor.from_tensor(w_view, w_box, w_layout)
+    w_desc = weight_descriptor(B, gate, BLOCK_N, BLOCK_K)
     a_desc = token_tile_descriptor(A, min(TOKEN_TILES), BLOCK_K, gather_idx is not None)  # rebound per config
     schedules, schedule_stride = token_tile_schedules(expert_start, S)
     with device_context(A.device):

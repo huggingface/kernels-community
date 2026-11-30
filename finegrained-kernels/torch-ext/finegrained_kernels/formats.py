@@ -135,16 +135,6 @@ def _is_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
         or is_preswizzled_mx(weight, scale)
     )
 
-def is_tensor_wide(block_size, weight: torch.Tensor) -> bool:
-    """True when ``block_size`` selects per-tensor (tensor-dynamic) scaling: ``None`` or
-    equal to the weight's full ``(N, K)`` — one scale block spanning the whole matrix.
-    Handles 2D ``(N, K)`` and 3D ``(E, N, K)`` weights via the last two dims. (2D path
-    only — the grouped/batched dispatchers derive the format from the SCALE shape via
-    ``weight_block_size``.)"""
-    return block_size is None or (
-        block_size[0] == weight.shape[-2] and block_size[1] == weight.shape[-1]
-    )
-
 def is_rowwise(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     """Row-wise FP8 weight/scale pair: E4M3 weights with one fp32 scale per output row —
     ``scale`` ``(N, 1)`` for a 2D ``(N, K)`` weight, ``(E, N, 1)`` for a 3D stack (e.g. Llama 4

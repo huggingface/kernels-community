@@ -418,8 +418,8 @@ def _gate_up_activations(hidden, fmt, gate_up_scale, global_scale, activation_sc
 _GLUON_UNSUPPORTED = (
     "gate_up_proj_scale_exceptions", "down_proj_scale_exceptions", "gate_up_proj_weight_global_scale",
     "down_proj_weight_global_scale", "gate_up_proj_input_global_scale", "down_proj_input_global_scale",
-    "activation_scale_ub", "gate_up_proj_weight_zero_point", "down_proj_weight_zero_point", "gate_up_proj_weight_perm", "down_proj_weight_perm",
-    "gate_up_proj_pre_quant_scale", "down_proj_pre_quant_scale",
+    "activation_scale_ub", "gate_up_proj_weight_zero_point", "down_proj_weight_zero_point", "gate_up_proj_weight_perm",
+    "down_proj_weight_perm", "gate_up_proj_pre_quant_scale", "down_proj_pre_quant_scale",
 )
 
 

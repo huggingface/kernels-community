@@ -1452,12 +1452,14 @@ def test_svdquant_scheduling(monkeypatch, strategy):
 @pytest.mark.skipif(internals.matmul.nvfp4_svdquant_matmul_gluon is None or not SUPPORTS_SWIZZLED_SCALES,
                     reason="the Gluon SVDQuant kernel needs Triton >= 3.9 on sm_10x")
 @pytest.mark.parametrize("simulate_unfused", [False, True], ids=["fused", "simulate_unfused"])
-@pytest.mark.parametrize("M,N,K,bias", [(300, 640, 512, True), (1024, 2304, 1024, False)],
-                         ids=["tails_bias", "two_n_tiles"])
-def test_svdquant_gluon_path(monkeypatch, M, N, K, bias, simulate_unfused):
+@pytest.mark.parametrize("M,N,K,bias,rank", [(300, 640, 512, True, 32), (1024, 2304, 1024, False, 32),
+                                              (300, 640, 512, False, 64), (300, 640, 512, False, 128)],
+                         ids=["tails_bias", "two_n_tiles", "rank64", "rank128"])
+def test_svdquant_gluon_path(monkeypatch, M, N, K, bias, rank, simulate_unfused):
     """``mx_dynamic_matmul``'s ``gluon`` path (two-CTA Gluon GEMM) against its Triton path on the same SVDQuant
     operands: the same epilogue (global scales, bias, unscaled LoRA correction, ``simulate_unfused`` rounding), so
-    only the FP32 MMA order differs (a BF16 ulp at most). M and N tails leave partial tiles."""
+    only the FP32 MMA order differs (a BF16 ulp at most). M and N tails leave partial tiles; wider ranks shrink the
+    ring the shared memory leaves."""
     calls = []
     gluon_op = internals.matmul.nvfp4_svdquant_matmul_gluon
     monkeypatch.setattr(internals.matmul, "nvfp4_svdquant_matmul_gluon",
@@ -1467,8 +1469,8 @@ def test_svdquant_gluon_path(monkeypatch, M, N, K, bias, simulate_unfused):
     W, Ws = W[0], finegrained_kernels.swizzle_mx_scales(Ws[0])
     x = torch.randn(M, K, generator=g, device=TEST_DEVICE, dtype=torch.bfloat16)
     smooth = torch.linspace(0.5, 1.5, K, device=TEST_DEVICE, dtype=torch.bfloat16)
-    lora_a = torch.randn(32, K, generator=g, device=TEST_DEVICE, dtype=torch.bfloat16) / K**0.5
-    lora_b = torch.randn(N, 32, generator=g, device=TEST_DEVICE, dtype=torch.bfloat16) * 20
+    lora_a = torch.randn(rank, K, generator=g, device=TEST_DEVICE, dtype=torch.bfloat16) / K**0.5
+    lora_b = torch.randn(N, rank, generator=g, device=TEST_DEVICE, dtype=torch.bfloat16) * 20
     act_global = ((x * smooth).abs().amax().float() / (6 * 448)).reshape(1)
     args = (x, W, None, Ws)
     kwargs = dict(activation_format="nvfp4", simulate_unfused=simulate_unfused, a_global_scale=act_global,
