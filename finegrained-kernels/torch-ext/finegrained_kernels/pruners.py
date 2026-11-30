@@ -17,7 +17,6 @@ import triton
 
 from .compat import (
     FP8_DTYPE,
-    is_nvidia,
     get_active_device_type,
     is_sm10x,
     is_triton_greater_or_equal,
@@ -200,58 +199,6 @@ def block_within_dim_pruner(dim_arg: str, block_key: str = "BLOCK_SIZE_K", when=
         )
 
     return config_filter(ok, when=when, on_empty=raise_no_dividing_block)
-
-
-def activation_dtype(args):
-    """The activation dtype a kernel multiplies: ``A``'s, or the quantized form of a raw ``A`` it quantizes on load
-    (``ACT_QUANT``)."""
-    act_quant = args.get("ACT_QUANT")
-    if act_quant is None:
-        return args["A"].dtype
-    return torch.int8 if act_quant == "int8" else FP8_DTYPE
-
-
-def int_scale_group_tile_pruner(divides_k: bool = True):
-    """``early_config_prune`` for the integer weight-only kernels' K tile: whole scale groups (each group's scale
-    broadcasts over its columns of the dequantized tile) or a whole number of tiles per group (a group wider than the
-    tile, per-channel included), and a tile that divides K wherever the K-loop has no tail (``divides_k``: the 2D and
-    grouped kernels) or a group spans tiles (a slid-back tail tile would straddle two groups). The batched loop slides
-    its last tile back in bounds otherwise. ``SCALE_MODE="acc"``
-    (``int_weight_only_compute``) needs one group over the tile and a bf16/fp16 MMA without a second-level scale."""
-
-    def ok(c, args):
-        # The packed scalar decode helpers support bf16/fp16 and INT8; FP8 operands only against INT4 weights
-        # (int4_e4m3_scalar, the table lookup), on NVIDIA.
-        if (
-            activation_dtype(args) == torch.float8_e4m3fn
-            and c.kwargs.get("COMPUTE_MODE") == "scalar"
-            and not (args.get("INT_BITS") == 4 and is_nvidia())
-        ):
-            return False
-        # INT32 partials must stay integral through the final K sum; the split-K workspace is FP32.
-        if activation_dtype(args) == torch.int8 and c.kwargs.get("SPLIT_K", 1) != 1:
-            return False
-        bk, group = c.kwargs["BLOCK_SIZE_K"], args["SCALE_GROUP_K"]
-        if c.kwargs.get("SCALE_MODE", "tile") == "acc" and not (
-            # the scale on the step's fp32 partial: one group over the tile, a float MMA, no second-level scale
-            bk <= group
-            and activation_dtype(args) in (torch.bfloat16, torch.float16)
-            and c.kwargs.get("COMPUTE_MODE", "dot") == "dot"
-            and args.get("BsGlobal") is None
-        ):
-            return False
-        if group > bk:
-            return group % bk == 0 and args["K"] % bk == 0
-        return bk % group == 0 and (not divides_k or args["K"] % bk == 0)
-
-    def raise_no_tile(configs, args):
-        raise ValueError(
-            f"no K tile fits K={args['K']} with scale group {args['SCALE_GROUP_K']}: every remaining config "
-            f"would skip or straddle part of K"
-        )
-
-    # correctness vetoes raise when they empty the grid (the fallback would drop the K tail)
-    return config_filter(ok, on_empty=raise_no_tile)
 
 
 def block_fits_dim_pruner(dim_arg: str, block_key: str = "BLOCK_SIZE_K"):
@@ -1237,25 +1184,6 @@ def warp_spec_memory_mode_pruner(weight_only: bool = False, gather_only: bool = 
     return config_filter(ok, when=lambda args: is_sm10x())
 
 
-def int_2d_warp_spec_pruner():
-    """``early_config_prune`` for the integer 2D kernel: ``warp_specialize`` with a host-TMA activation and a pointer
-    weight (A descriptor, B pointer) fails ``TritonGPUOptimizePartitionWarps`` (``PassManager::run failed``).
-    Charted on B200 / Triton 3.8 over the kernel's own WS neighbourhood (4- and 8-bit, warps {4, 8, 16}, BM {64, 128},
-    BK {128, 256, 512}, BN {32, 64, 128}, stages {2, 4}, all four operand-mode pairs): every lowering failure is in
-    that pair, at warps 4 and 8 (68 of the 100 cells there that fit shared memory; warps 16 lowers), and none in the
-    other pairs. The pair is fenced whole: its cells that do lower never came within 1.6x of a crown in any recorded
-    tune (decode 5-10x off), so the exact boundary (tile bytes, width, warps) buys nothing. CUDA-only."""
-
-    def ok(c, args):
-        mixed = (
-            c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
-            and c.kwargs.get("B_MEMORY_MODE", "pointer") == "pointer"
-        )
-        return not (c.kwargs.get("WARP_SPEC") and mixed)
-
-    return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
-
-
 def weight_only_swap_scope_pruner():
     """Batched FP8 integer-weight dots support the swapped MMA; the other batched weight-only
     kernels swap only for scalar decode. The scalar reduce requires the swapped row layout."""
@@ -1680,34 +1608,6 @@ def swap_max_m_pruner(m_arg: str, max_m: int):
         m = args[m_arg]
         bm = c.kwargs["BLOCK_SIZE_M"]
         return m <= max_m and m <= bm <= triton.next_power_of_2(max(2, m))
-
-    return config_filter(ok)
-
-
-def block_m_cap_pruner(m_arg: str, min_bm: int = 16):
-    """``early_config_prune`` dropping configs whose ``BLOCK_SIZE_M`` exceeds the launch's row count rounded up to a
-    power of two (floor ``min_bm``, the MMA atom): a dense GEMM with M below the tile has one M tile either way, so
-    the extra rows only pad the MMA and shrink the grid, and benching them dilutes a decode tune (int4 2D, B200:
-    the 4096x12288 M=16 tune crowned 28.2us against the 25.2us its BM=16 basin holds). Non-empty: ``min_bm`` stays."""
-
-    def ok(c, args):
-        bm = c.kwargs.get("BLOCK_SIZE_M")
-        return bm is None or bm <= max(min_bm, triton.next_power_of_2(args[m_arg]))
-
-    return config_filter(ok)
-
-
-def scalar_block_m_pruner(m_arg: str):
-    """``early_config_prune`` keeping only the ``scalar`` configs whose ``BLOCK_SIZE_M`` is the launch's row count
-    rounded up to a power of two: the reduce dequantizes each weight word once for its BM rows, so a smaller BM
-    re-dequantizes per program and a larger one reduces padding rows (int4 2D, B200, 4096x4096: M=2 BM 1/2/4 =
-    9.0/7.7/10.2us, M=4 14.2/11.2/9.9us), and the TPE missed the matched tile at the default budget. Non-empty:
-    the dot configs stay."""
-
-    def ok(c, args):
-        return c.kwargs.get("COMPUTE_MODE") != "scalar" or c.kwargs["BLOCK_SIZE_M"] == triton.next_power_of_2(
-            args[m_arg]
-        )
 
     return config_filter(ok)
 
@@ -2358,21 +2258,6 @@ def weight_only_2d_smem(c, args) -> int:
     weight_set = rows * (bk * 4 * b.shape[-1] // args["K"]) + _int_group_tiles(c, args, rows)
     barriers = _mbarrier_bytes(a_sets, tma_a, stages - 1, tma_b, tc)
     return a_sets * bm * bk * a.element_size() + (stages - 1) * weight_set + decoded + barriers
-
-
-def int_weight_only_batched_smem(c, args) -> int:
-    """``int_weight_only_matmul_batched_kernel`` (one token row per program, padded to BM MMA rows): ``num_stages - 1``
-    packed weight tiles and A tiles, plus the A tile the dot reads; the ``scalar`` reduce stages only an unbuffered
-    TMA weight tile. Measured fit verdicts: 11800 compiled configs over 3 launches, none mispredicted."""
-    k = c.kwargs
-    rows = _weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
-    bk, stages = k["BLOCK_SIZE_K"], c.num_stages
-    weight_tile = rows * (bk * 4 * args["B"].shape[-1] // args["K"])
-    _, tma_b = _tma_operands(c)
-    if k.get("COMPUTE_MODE") == "scalar":
-        return weight_tile if tma_b else 0
-    a_tile = config_dim(c, args, "BLOCK_SIZE_M") * bk * args["A"].element_size()
-    return (stages - 1) * (weight_tile + a_tile + 8 * tma_b) + a_tile
 
 
 def mx_dynamic_2d_smem(c, args) -> int:

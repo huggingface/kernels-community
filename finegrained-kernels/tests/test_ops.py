@@ -45,8 +45,6 @@ from utils import (  # type: ignore
     dq_scale,
     DTYPE_TO_TOL,
     finegrained_kernels,
-    int_fp8_global,
-    int_group,
     internals,
     is_memory_overflow,
     IS_SM89,
@@ -55,16 +53,12 @@ from utils import (  # type: ignore
     maybe_compile,
     prepare_weight_scales,
     quant_dequant_a,
-    INT_BITS,
-    INT_GROUP,
     REQUANT_FN,
     REQUANT_GROUP,
     SUPPORTS_SWIZZLED_SCALES,
     sweep_configs,
     TEST_DEVICE,
     WEIGHTS,
-    dq_int,
-    make_gptq_act_order,
 )
 
 embedding_lookup = internals.embedding.embedding_lookup
@@ -78,19 +72,11 @@ ue8m0_as_uint8 = internals.formats.ue8m0_as_uint8
 decode_group_scale = internals.scales.decode_group_scale
 nvfp4_act_quant = internals.quant.nvfp4_act_quant
 apply_glu = internals.epilogue.apply_glu
-repack_modelopt_int4 = finegrained_kernels.repack_modelopt_int4
-repack_modelopt_int8 = finegrained_kernels.repack_modelopt_int8
-repack_ggml_int = finegrained_kernels.repack_ggml_int
-dequantize_int_weight = finegrained_kernels.dequantize_int_weight
-repack_awq_int4 = finegrained_kernels.repack_awq_int4
-repack_gptq_int4 = finegrained_kernels.repack_gptq_int4
 block_fp8_weight_only_matmul_batched_kernel = internals.batched.block_fp8_weight_only_matmul_batched_kernel
-int_weight_only_matmul_batched_kernel = internals.batched.int_weight_only_matmul_batched_kernel
 mx_dynamic_matmul_batched_kernel = internals.batched.mx_dynamic_matmul_batched_kernel
 w8a8_tensor_dynamic_fp8_matmul_batched_kernel = internals.batched.w8a8_tensor_dynamic_fp8_matmul_batched_kernel
 block_fp8_weight_only_matmul_grouped_kernel = internals.grouped.block_fp8_weight_only_matmul_grouped_kernel
 full_precision_matmul_grouped_kernel = internals.grouped.full_precision_matmul_grouped_kernel
-int_weight_only_matmul_grouped_kernel = internals.grouped.int_weight_only_matmul_grouped_kernel
 mx_dynamic_matmul_grouped_kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
 mx_weight_only_matmul_grouped_kernel = internals.grouped.mx_weight_only_matmul_grouped_kernel
 w8a8_block_dynamic_fp8_matmul_grouped_kernel = internals.grouped.w8a8_block_dynamic_fp8_matmul_grouped_kernel
@@ -98,7 +84,6 @@ w8a8_block_static_fp8_matmul_grouped_kernel = internals.grouped.w8a8_block_stati
 w8a8_tensor_dynamic_fp8_matmul_grouped_kernel = internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped_kernel
 block_fp8_weight_only_matmul_2d_kernel = internals.matmul.block_fp8_weight_only_matmul_2d_kernel
 full_precision_matmul_2d_kernel = internals.matmul.full_precision_matmul_2d_kernel
-int_weight_only_matmul_2d_kernel = internals.matmul.int_weight_only_matmul_2d_kernel
 mx_dynamic_matmul_kernel = internals.matmul.mx_dynamic_matmul_kernel
 w8a8_block_dynamic_fp8_matmul_kernel = internals.matmul.w8a8_block_dynamic_fp8_matmul_kernel
 w8a8_tensor_dynamic_fp8_matmul_kernel = internals.matmul.w8a8_tensor_dynamic_fp8_matmul_kernel
@@ -135,8 +120,6 @@ class Problem:
     empty_expert: bool = False
     compile: bool = False
     bias: bool = False  # a per-expert output bias, added on the accumulator before the GLU
-    zero_points: bool = False  # asymmetric integer weights: a zero point per weight scale group
-    int_group: int | None = INT_GROUP  # None spans K (per-channel)
     pre_quant_scale: bool = False  # AWQ input transform, shared for dense or per expert when routed
     dtype: torch.dtype = torch.bfloat16
     ci: bool = field(default=True, compare=False)  # carries the kernels_ci mark
@@ -146,8 +129,6 @@ class Problem:
         tag = self.weights
         if self.activation_scale_ub is not None:
             tag += "_capped"
-        if self.weights in INT_BITS and self.int_group != INT_GROUP:
-            tag += f"_group{self.int_group or 'channel'}"
         if self.gate:
             tag += f"_gate_{self.act_fn}"
             if self.swiglu_alpha is not None:
@@ -178,8 +159,6 @@ class Problem:
             tag += "_compile"
         if self.bias:
             tag += "_bias"
-        if self.zero_points:
-            tag += "_zp"
         if self.pre_quant_scale:
             tag += "_prequantscale"
         if self.dtype != torch.bfloat16:
@@ -412,55 +391,6 @@ def scenarios() -> list[Problem]:
             S=1024,
             compile=True,
         ),
-        # int4 weight-only (the format matrix above gives each row its plain cell): the gated GLU with
-        # a bias, decode (the batched swap reduce at S=1), a K off the BK grid (the batched tail tile
-        # slides back) and fp16 activations, each with and without zero points
-        Problem(ci=False, weights="int4", gate=True, swiglu_alpha=1.702, swiglu_limit=7.0, bias=True),
-        Problem(weights="int4", zero_points=True, gate=True, bias=True),
-        # >= WEIGHT_ONLY_STAGE_MIN_ROWS rows per expert: the grouped op is offered staged BF16 weights too
-        Problem(weights="int4", zero_points=True, gate=True, bias=True, S=1024),
-        Problem(ci=False, weights="int4", S=1),
-        Problem(ci=False, weights="int4", zero_points=True, S=8),
-        Problem(ci=False, weights="int4", zero_points=True, K=640),
-        Problem(ci=False, weights="int4", dtype=torch.float16),
-        Problem(ci=False, weights="int4", zero_points=True, dtype=torch.float16),
-        # the 8- and 2-bit widths ride the same kernels (the width follows from the weight's word count)
-        Problem(ci=False, weights="int8", zero_points=True, S=1),
-        Problem(ci=False, weights="int8", zero_points=True, gate=True, bias=True),
-        Problem(ci=False, weights="int8", dtype=torch.float16),
-        Problem(ci=False, weights="int2", zero_points=True, S=1),
-        Problem(weights="int2", zero_points=True, gate=True, bias=True),
-        # Wide groups and per-channel scales retain rounded weight dequantization.
-        Problem(ci=False, weights="int2", int_group=512, K=1024),
-        Problem(ci=False, weights="int4", int_group=512, K=1024, zero_points=True, gate=True, bias=True),
-        Problem(ci=False, weights="int8", int_group=None, K=1024, zero_points=True),
-        # per-channel with K off the 128 grid (gpt-oss K=2880): only a 64-wide K tile divides K
-        Problem(weights="int8", int_group=None, K=320),
-        Problem(ci=False, weights="int4", int_group=None, K=1024, compile=True),
-        Problem(ci=False, weights="int4", zero_points=True, compile=True),
-        Problem(weights="int4", S=8, gate=True, bias=True, pre_quant_scale=True, compile=True),
-        Problem(
-            weights="int4",
-            S=32,
-            gate=True,
-            bias=True,
-            activation_format="fp8",
-            static=True,
-            pre_quant_scale=True,
-            compile=True,
-        ),
-        # ungated W4A8 prefill: the path tuner may take the dequantize-to-E4M3 cuBLAS route
-        Problem(weights="int4", S=512, activation_format="fp8", static=True, pre_quant_scale=True),
-        Problem(
-            weights="int8",
-            int_group=None,
-            gate=True,
-            bias=True,
-            activation_format="int8",
-            static=True,
-            pre_quant_scale=True,
-            compile=True,
-        ),
     ]
     return out
 
@@ -496,17 +426,6 @@ def _bias(problem: Problem, op):
     return bias[0] if op == "matmul" else bias
 
 
-def _zero_points(problem: Problem, E):
-    """The scenario's integer zero points, else None: one per weight scale group, ``(E, rows, K // group)``
-    over the stack the weights were made at. Seeded, so the reference and the op read the identical values."""
-    if not problem.zero_points:
-        return None
-    g = torch.Generator(device=TEST_DEVICE).manual_seed(2)
-    rows = 2 * problem.N if problem.gate else problem.N
-    shape = (E, rows, problem.K // int_group(problem, problem.K))
-    return torch.randint(0, 1 << INT_BITS[problem.weights], shape, device=TEST_DEVICE, dtype=torch.uint8, generator=g)
-
-
 def _make_noncontig(x):
     base = torch.empty((x.numel(), 2), dtype=x.dtype, device=x.device)
     base[:, 0] = x
@@ -523,8 +442,6 @@ def _static_scale(problem: Problem, op, A):
     if not problem.static:
         return None
     scale = make_static_activation_scale(A)
-    if problem.activation_format == "int8":
-        scale = scale * (448.0 / 127.0)
     if op == "matmul":
         return scale
     fan = torch.linspace(0.5, 2.0, problem.E, device=A.device, dtype=torch.float32)
@@ -631,32 +548,16 @@ def _fp32_intermediate(problem: Problem, op, A, expert_ids, B, Bs, Bs_global, As
         if op != "matmul":
             scale = scale[expert_ids.long().clamp(max=problem.E - 1)]
         A_raw = A * scale
-    if problem.static and problem.activation_format in ("fp8", "int8"):
+    if problem.static and problem.activation_format == "fp8":
         act_scale = _rowwise(problem, _static_scale(problem, op, A), expert_ids)
-        normalized = A_raw.float() / act_scale
-        if problem.activation_format == "int8":
-            A_quant = normalized.round().clamp(-128, 127)
-        else:
-            A_quant = normalized.clamp(-448, 448).to(torch.float8_e4m3fn).float()
-        A_dq = A_quant * act_scale
+        A_dq = (A_raw.float() / act_scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * act_scale
     elif problem.pre_quant_scale and problem.weights == "nvfp4" and As_global is not None:
         aq, scales = nvfp4_act_quant(A_raw, global_scale=As_global, expert_index=expert_ids)
         A_dq = dq_grouped(aq.view(torch.int8), scales, NVFP4_SCALE_GROUP_K) * _rowwise(problem, As_global, expert_ids)
     else:
         A_dq = _act_dequant(problem, op, A_raw, As, As_global, expert_ids)
     # (E, rows, K) fp32
-    if problem.weights in INT_BITS:  # dequantized to the activation dtype, as the GEMM does
-        W = dq_int(
-            B,
-            Bs,
-            _zero_points(problem, B.shape[0]),
-            None if problem.activation_format in ("fp8", "int8") else problem.dtype,
-            int_group(problem, problem.K),
-        )
-        if problem.activation_format == "fp8":
-            global_scale = Bs_global.view(-1, 1, 1)
-            W = (W / global_scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * global_scale
-    elif problem.gate:
+    if problem.gate:
         W = dequant_gate_up(row, B, Bs, Bs_global)
     else:
         W = row["dequant"](B, Bs, Bs_global)
@@ -746,9 +647,6 @@ def _op(
         kw["output_dtype"] = output_dtype or (None if problem.prequant else problem.dtype)
     if problem.bias:
         kw["bias"] = _bias(problem, op)
-    if problem.zero_points:
-        zero_points = _zero_points(problem, B.shape[0])
-        kw["b_zero"] = zero_points[0] if op == "matmul" else zero_points
     if out_global is not None:  # provided NVFP4 output global (next proj's input_scale)
         kw["output_global_scale"] = out_global
     if problem.static:  # fused static activation quant — As is the calibrated scale
@@ -844,9 +742,7 @@ def _check(problem: Problem, dq_out, ref_cmp, expert_ids, op):
         atol, rtol = DTYPE_TO_TOL[problem.dtype]
         if IS_SM89:
             atol = max(atol, 1e-2 * ref_cmp[keep].abs().max().item())
-        fp8_weight_only = problem.weights.startswith("fp8_") and problem.activation_format == "bf16"
-        int_weight_only = problem.weights in INT_BITS and problem.activation_format is None
-        if fp8_weight_only or int_weight_only:
+        if problem.weights.startswith("fp8_") and problem.activation_format == "bf16":
             # SCALE_MODE places the weight scale on a bf16-rounded operand or on the fp32 partial, one bf16 rounding
             # from the reference at the output's scale (B200: 2.6e-3..3.4e-3 of max|ref|, under 2^-8 = 3.9e-3)
             atol = max(atol, 2.0**-8 * ref_cmp[keep].abs().max().item())
@@ -869,16 +765,10 @@ def _check(problem: Problem, dq_out, ref_cmp, expert_ids, op):
 
 def _make_weights(problem: Problem, row, E):
     """The scenario's weights: ``(B, Bs, Bs_global)``; under gate the interleaved gate|up stack."""
-    kwargs = {"group": int_group(problem, problem.K)} if problem.weights in INT_BITS else {}
-    if problem.gate and problem.weights not in INT_BITS:
+    if problem.gate:
         B, Bs, Bs_global = make_gate_up(row, problem.N, problem.K, E)
-    else:  # INT groups run along K per row: the stack quantizes as is
-        B, Bs, Bs_global = row["make"](2 * problem.N if problem.gate else problem.N, problem.K, E, **kwargs)
-    if problem.weights in INT_BITS and problem.activation_format == "fp8":
-        Bs = Bs.float()
-        Bs_global = int_fp8_global(B, Bs, int_group(problem, problem.K))
-    elif problem.weights in INT_BITS and problem.activation_format == "int8":
-        Bs = Bs.float()
+    else:
+        B, Bs, Bs_global = row["make"](problem.N, problem.K, E)
     if problem.csf_encoding:
         # E4M3 codes 24 apart (more than the 15 a CSF offset holds): an exception in every expert
         Bs[..., 0, :2] = Bs.new_tensor([0.125, 1.0])
@@ -901,8 +791,7 @@ def _skip_unsupported(problem: Problem, op: str) -> None:
         pytest.skip("per-expert globals need routing (MoE only)")
 
     mx = problem.weights in ("mxfp8", "mxfp8_u8", "mxfp4", "nvfp4")
-    int_quantized = problem.weights in INT_BITS and problem.activation_format in ("fp8", "int8")
-    if not mx and not int_quantized and (problem.activation_format not in (None, "bf16") or problem.quantize_output):
+    if not mx and (problem.activation_format not in (None, "bf16") or problem.quantize_output):
         pytest.skip("an explicit activation format / requant is MX-only for matmul_2d")
 
 
@@ -1125,33 +1014,6 @@ _SWEEP_CELLS = [
     # more output tiles than SMs: the persistent output-tile pipelines loop over several tiles per program (bias keeps
     # the launch off the scaled_mm route)
     (Problem(weights="fp8_rowwise", S=2048, N=1024, bias=True), "matmul", w8a8_tensor_dynamic_fp8_matmul_kernel),
-    # the int4 weight-only kernels: the 2D kernel's tile x WS x memory-mode space and the batched
-    # dot / swapped-reduce arms, asymmetric so the zero-point reads are in every config
-    (Problem(weights="int4", zero_points=True, gate=True), "matmul", int_weight_only_matmul_2d_kernel),
-    (Problem(weights="int4", zero_points=True, S=8), "batched", int_weight_only_matmul_batched_kernel),
-    # the 2D kernel's single-token scalar reduce: its narrow tiles and the gate|up rows
-    (Problem(weights="int4", zero_points=True, gate=True, S=1), "matmul", int_weight_only_matmul_2d_kernel),
-    (Problem(weights="int4", zero_points=True, gate=True), "grouped", int_weight_only_matmul_grouped_kernel),
-    # the grouped scalar decode arm: one- to four-row tiles, admitted below half a routed row per expert
-    (Problem(weights="int4", zero_points=True, gate=True, S=4, E=16), "grouped", int_weight_only_matmul_grouped_kernel),
-    (Problem(weights="int8", zero_points=True, S=4), "matmul", int_weight_only_matmul_2d_kernel),
-    (Problem(weights="int2", zero_points=True, S=4), "matmul", int_weight_only_matmul_2d_kernel),
-    # Sweeps include BK < group, so a tuned winner cannot hide wide-group addressing.
-    (
-        Problem(weights="int4", int_group=512, K=1024, S=4, zero_points=True, gate=True),
-        "matmul",
-        int_weight_only_matmul_2d_kernel,
-    ),
-    (
-        Problem(weights="int4", int_group=512, K=1024, zero_points=True, gate=True),
-        "batched",
-        int_weight_only_matmul_batched_kernel,
-    ),
-    (
-        Problem(weights="int4", int_group=None, K=1024, zero_points=True, gate=True),
-        "grouped",
-        int_weight_only_matmul_grouped_kernel,
-    ),
 ]
 
 
@@ -1446,117 +1308,6 @@ def test_embedding_invalid_index_fails_in_separate_process(index, packed):
 
 
 @pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
-@pytest.mark.parametrize("op", ["matmul", "batched", "grouped"])
-def test_int_natural_layout_refused(op):
-    """int32 words, a checkpoint's natural packing, are refused by every integer op: only uint32 words, the
-    interleaved layout ``interleave_int_words`` and the repacks emit, are read."""
-    B, Bs, _ = WEIGHTS["int4"]["make"](256, 512, 1)
-    A = torch.randn(4, 512, device=TEST_DEVICE, dtype=torch.bfloat16)
-    expert_ids = torch.zeros(4, device=TEST_DEVICE, dtype=torch.int32)
-    expert_start = torch.tensor([0, 4], device=TEST_DEVICE, dtype=torch.int32)
-    run = {
-        "matmul": lambda W: finegrained_kernels.matmul_2d(A, W[0], None, Bs[0]),
-        "batched": lambda W: finegrained_kernels.matmul_batched(A, W, None, Bs, expert_ids=expert_ids),
-        "grouped": lambda W: finegrained_kernels.matmul_grouped(A, W, None, Bs, expert_start=expert_start),
-    }[op]
-    run(B)
-    with pytest.raises(AssertionError, match="interleave_int_words"):
-        run(B.view(torch.int32))
-
-
-@pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
-@pytest.mark.parametrize("checkpoint", ["gptq", "gptq_v2", "gptq_symmetric", "awq"])
-def test_gptq_awq_repacks(checkpoint):
-    """GPTQ / AWQ int4 linears packed by their own conventions (GPTQ: values along K, zero points along N minus 1,
-    0 under ``gptq_v2``; AWQ: both along N in its ``[0, 2, 4, 6, 1, 3, 5, 7]`` column order) repack to weights whose
-    dequant is ``(q - zero) * scale`` of the source values."""
-    g = torch.Generator(device=TEST_DEVICE).manual_seed(4)
-    K, N, group = 512, 256, 128
-    q = torch.randint(0, 16, (K, N), device=TEST_DEVICE, dtype=torch.int32, generator=g)
-    z = torch.randint(0, 16, (K // group, N), device=TEST_DEVICE, dtype=torch.int32, generator=g)
-    if checkpoint == "gptq_symmetric":
-        z.fill_(8)
-    scales = (torch.rand(K // group, N, device=TEST_DEVICE, generator=g) * 0.02 + 0.005).to(torch.float16)
-    nibble = 4 * torch.arange(8, device=TEST_DEVICE, dtype=torch.int32)
-
-    def pack_n(x, order=range(8)):  # (rows, N) -> (rows, N // 8), word nibble i = column order[i]
-        cols = x.reshape(x.shape[0], N // 8, 8)[..., list(order)]
-        return (cols << nibble).sum(-1, dtype=torch.int32)
-
-    if checkpoint == "awq":
-        awq_order = (0, 2, 4, 6, 1, 3, 5, 7)
-        W, Ws, Wz = repack_awq_int4(pack_n(q, awq_order), pack_n(z, awq_order), scales)
-    else:
-        qweight = (q.reshape(K // 8, 8, N) << nibble[None, :, None]).sum(1, dtype=torch.int32)
-        offset = 0 if checkpoint == "gptq_v2" else 1
-        W, Ws, Wz = repack_gptq_int4(
-            qweight,
-            pack_n((z - offset) & 0xF),
-            scales,
-            zeros_offset=offset,
-            symmetric=checkpoint == "gptq_symmetric",
-        )
-    assert W.dtype == torch.uint32
-    ref = (q.T - z.T.repeat_interleave(group, dim=1)).to(torch.float16) * scales.T.repeat_interleave(group, dim=1)
-    assert torch.equal(dequantize_int_weight(W, Ws, K, Wz), ref)
-
-
-@pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
-@pytest.mark.parametrize("checkpoint", ["modelopt_int4", "modelopt_int8", "ggml_q4_0", "ggml_q8_0"])
-def test_signed_int_repacks(checkpoint):
-    """ModelOpt (INT4 across output-channel pairs, INT8 unpacked) and GGML (Q4_0 / Q8_0 blocks) store signed values
-    with a symmetric scale; the repacked weights preserve the signed-weight reference and run through the ops."""
-    g = torch.Generator(device=TEST_DEVICE).manual_seed(4)
-    K, N = 512, 256
-    ggml = checkpoint.startswith("ggml")
-    bits = 4 if checkpoint in ("modelopt_int4", "ggml_q4_0") else 8
-    group = 32 if ggml else (128 if bits == 4 else K)
-    # Cover dense 2D and stacked experts without a separate codec/metadata test matrix.
-    leading = () if bits == 4 else (2,)
-    signed = torch.randint(
-        -(1 << (bits - 1)), 1 << (bits - 1), (*leading, N, K), device=TEST_DEVICE, dtype=torch.int8, generator=g
-    )
-    scales = (torch.rand(*leading, N, K // group, device=TEST_DEVICE, generator=g) * 0.02 + 0.005).to(
-        torch.float16 if ggml else torch.float32
-    )
-    if ggml:
-        d = scales.half()
-        d[..., 1::2] *= -1  # canonical Q4_0 scales can be negative
-        d[..., 0] = 0
-        blocks = torch.empty(*leading, N, K // group, 2 + 4 * bits, device=TEST_DEVICE, dtype=torch.uint8)
-        blocks[..., :2] = d.contiguous().view(torch.uint8).view(*leading, N, K // group, 2)
-        values = signed.reshape(*leading, N, K // group, group)
-        if bits == 4:
-            values = values.int() + 8
-            blocks[..., 2:] = (values[..., :16] | (values[..., 16:] << 4)).to(torch.uint8)
-        else:
-            blocks[..., 2:] = values.view(torch.uint8)
-        W, Ws, Wz = repack_ggml_int(blocks, "Q4_0" if bits == 4 else "Q8_0")
-        scales = d.float()  # GGML reconstructs q*d in FP32 before casting the weight.
-    elif bits == 4:
-        qweight = ((signed[0::2].int() & 15) | ((signed[1::2].int() & 15) << 4)).to(torch.uint8)
-        W, Ws, Wz = repack_modelopt_int4(qweight, scales)
-    else:
-        W, Ws, Wz = repack_modelopt_int8(signed, scales.squeeze(-1))
-    ref = signed.to(scales.dtype) * scales.repeat_interleave(group, dim=-1)
-    assert W.dtype == torch.uint32 and Wz is None
-    assert torch.equal(dequantize_int_weight(W, Ws, K), ref)
-    A = torch.randn(8, K, device=TEST_DEVICE, dtype=torch.float16, generator=g)
-    if bits == 4:
-        out = finegrained_kernels.matmul_2d(A, W, None, Ws)
-        expected = A.float() @ ref.half().float().T
-    else:
-        expert_ids = torch.arange(8, device=TEST_DEVICE, dtype=torch.int32) % 2
-        run = torch.compile(finegrained_kernels.matmul_batched, fullgraph=True)
-        out = run(A, W, None, Ws, expert_ids=expert_ids)
-        expected = torch.bmm(ref[expert_ids.long()].half().float(), A.float().unsqueeze(-1)).squeeze(-1)
-    atol, rtol = DTYPE_TO_TOL[torch.float16]
-    # SCALE_MODE="acc" scales the exact integer dot instead of each fp16-rounded weight (``_check``)
-    atol = max(atol, 2.0**-8 * expected.abs().max().item())
-    torch.testing.assert_close(out.float(), expected.half().float(), atol=atol, rtol=rtol)
-
-
-@pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
 @pytest.mark.parametrize("weights", ["mxfp8", "mxfp4", "nvfp4"])
 def test_dequant_mx_weight_matches_reference(weights):
     """The offline-dequant path's MX weight materialization (``dequant_mx_weight``) against the independent dequant, for
@@ -1572,10 +1323,11 @@ def test_dequant_mx_weight_matches_reference(weights):
 @pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
 def test_path_choice_with_dynamic_shapes():
     """A path-tuned op traced with dynamic shapes keys its decision on a symbolic M, which has no tuned decision (nor a
-    hash): the trace takes the default path instead of failing (an INT4 linear compiled across decode and batch)."""
+    hash): the trace takes the default path instead of failing (a row-wise FP8 linear compiled across decode and
+    batch)."""
     torch.manual_seed(0)
     N, K = 256, 512
-    B, Bs, _ = WEIGHTS["int4"]["make"](N, K, 1)
+    B, Bs, _ = WEIGHTS["fp8_rowwise"]["make"](N, K, 1)
     B, Bs = B[0], Bs[0]
     run = torch.compile(finegrained_kernels.matmul_2d, fullgraph=True, dynamic=True)
     for M in (1, 64):
@@ -1589,7 +1341,6 @@ def test_path_choice_with_dynamic_shapes():
     [
         ("bf16", full_precision_matmul_grouped_kernel, None),
         ("mxfp8", mx_dynamic_matmul_grouped_kernel, None),
-        ("int4", int_weight_only_matmul_grouped_kernel, None),
         ("fp8_tensor", block_fp8_weight_only_matmul_grouped_kernel, "bf16"),
     ],
 )
@@ -1640,55 +1391,3 @@ def test_grouped_packed_schedule_built_by_its_configs(weights, tuner, activation
         tuner.early_config_prune, tuner.configs = orig_prune, orig_configs
         tuner.cache.clear()
     assert torch.equal(outs[0], outs[1]), "the packed-schedule config differs from its inline twin"
-
-
-@pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
-@pytest.mark.parametrize("M", [1, 16, 256])
-@pytest.mark.parametrize("op", ["matmul", "grouped", "batched"])
-def test_int4_act_order(op, M):
-    """Act-order GPTQ (``desc_act=True``, groups scattered across K): repacked to contiguous groups plus a K order the
-    ops gather A's columns by (``b_perm``), every op matches ``A @ W_ref.T`` with the weight dequantized in A's own
-    order."""
-
-    torch.manual_seed(0)
-    E, N, K = (1 if op == "matmul" else 4), 256, 512
-    W, Ws, Wz, perm, W_ref = make_gptq_act_order(N, K, E)
-    A = torch.randn(M, K, device=TEST_DEVICE, dtype=torch.bfloat16)
-    if op == "matmul":
-        out = finegrained_kernels.matmul_2d(A, W[0], None, Ws[0], b_zero=Wz[0], b_perm=perm[0])
-        ref = A.float() @ W_ref[0].T
-    else:
-        expert_ids = torch.randint(0, E, (M,), device=TEST_DEVICE, dtype=torch.int32)
-        ref = torch.einsum("sk,snk->sn", A.float(), W_ref[expert_ids.long()])
-        if op == "batched":
-            out = finegrained_kernels.matmul_batched(A, W, None, Ws, expert_ids=expert_ids, b_zero=Wz, b_perm=perm)
-        else:
-            order = torch.argsort(expert_ids, stable=True)
-            expert_start = torch.zeros(E + 1, device=TEST_DEVICE, dtype=torch.int32)
-            expert_start[1:] = torch.histc(expert_ids.float(), bins=E, min=0, max=E - 1).to(torch.int32).cumsum(0)
-            out = finegrained_kernels.matmul_grouped(
-                A,
-                W,
-                None,
-                Ws,
-                expert_start=expert_start,
-                gather_idx=order.to(torch.int32),
-                b_zero=Wz,
-                b_perm=perm,
-            )
-            ref = ref[order]
-    err = ((out.float() - ref).norm() / ref.norm()).item()
-    assert err < 4e-3, f"{op} M={M}: act-order vs dequantized reference {err:.2e}"
-
-
-@pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
-def test_gptq_identity_g_idx_repack():
-    """An identity ``g_idx`` (contiguous groups) repacks exactly as no ``g_idx``: three tensors, same bits."""
-    torch.manual_seed(0)
-    N, K = 256, 512
-    q = torch.randint(0, 2**31 - 1, (K // 8, N), device=TEST_DEVICE, dtype=torch.int32)
-    z = torch.randint(0, 2**31 - 1, (K // 128, N // 8), device=TEST_DEVICE, dtype=torch.int32)
-    s = torch.rand(K // 128, N, device=TEST_DEVICE).to(torch.bfloat16)
-    identity = repack_gptq_int4(q, z, s, g_idx=torch.arange(K, device=TEST_DEVICE, dtype=torch.int32) // 128)
-    plain = repack_gptq_int4(q, z, s)
-    assert len(identity) == 3 and all(torch.equal(x, y) for x, y in zip(identity, plain))

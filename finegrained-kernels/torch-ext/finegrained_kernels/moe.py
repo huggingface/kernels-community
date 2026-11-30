@@ -69,8 +69,6 @@ from .formats import (
     ue8m0_as_uint8,
     weight_block_size,
     weight_format,
-    INT_WEIGHT_DTYPES,
-    int_weight_bits,
 )
 from .norm import norm_column_factor, rms_inv_rows, rms_norm_rows
 from .loading.scales import csf_weight_scales
@@ -211,26 +209,10 @@ def _validate_moe(
     down_proj,
     down_proj_scale,
     gate,
-    gate_up_zero,
-    down_zero,
 ):
-    """Both projections share a weight format, scale grouping and integer zero-point recipe."""
-    gate_up_int = gate_up_proj.dtype in INT_WEIGHT_DTYPES
-    down_int = down_proj.dtype in INT_WEIGHT_DTYPES
+    """Both projections share a weight format and scale grouping."""
     hidden = down_proj.shape[-2]
     intermediate = gate_up_proj.shape[-2] // (2 if gate else 1)
-    if gate_up_int or down_int:
-        error = "gate_up_proj and down_proj must use the same integer quantization recipe"
-        if not (gate_up_int and down_int) or gate_up_proj_scale is None or down_proj_scale is None:
-            raise ValueError(error)
-        gate_up_bits = int_weight_bits(hidden, gate_up_proj)
-        down_bits = int_weight_bits(intermediate, down_proj)
-        gate_up_groups, down_groups = gate_up_proj_scale.shape[-1], down_proj_scale.shape[-1]
-        # Per-channel recipes span each projection's own K; H and I need not match.
-        same_groups = gate_up_groups == down_groups == 1 or hidden // gate_up_groups == intermediate // down_groups
-        if gate_up_bits != down_bits or not same_groups or (gate_up_zero is None) != (down_zero is None):
-            raise ValueError(error)
-        return
     gate_up_is_mx = is_mx(gate_up_proj, gate_up_proj_scale)
     if gate_up_proj_scale is None or down_proj_scale is None:
         matching = gate_up_proj_scale is None and down_proj_scale is None and gate_up_proj.dtype == down_proj.dtype
@@ -333,14 +315,12 @@ def _block_format(
     down_proj_scale,
     activation_format,
     gate,
-    gate_up_zero,
-    down_zero,
 ):
     """The MoE block's activation format, resolved to a name: validates the weight pairing; an
     explicit ``activation_format`` (``"bf16"`` weight-only, or a format) is respected as-is,
     ``None`` follows the weights (fp8 / mxfp8 / mxfp4 / nvfp4 — mxfp4 weights default to mxfp4
     activations, the all-fp4 W4A4 chain; unquantized BF16/FP16 weights carry no scales, so their
-    activations stay ``"bf16"``, the full-precision path; nor do int4 weights, which run weight-only).
+    activations stay ``"bf16"``, the full-precision path).
     The answer depends only on dtypes, shapes and flags, so eager calls memoize it per recipe: every
     MoE forward asks, and the detection and validation cost ~20us of an eager decode's host time."""
     if torch.compiler.is_compiling():
@@ -351,8 +331,6 @@ def _block_format(
             down_proj_scale,
             activation_format,
             gate,
-            gate_up_zero,
-            down_zero,
         )
     key = (
         activation_format,
@@ -364,8 +342,6 @@ def _block_format(
                 gate_up_proj_scale,
                 down_proj,
                 down_proj_scale,
-                gate_up_zero,
-                down_zero,
             )
         ),
     )
@@ -378,8 +354,6 @@ def _block_format(
             down_proj_scale,
             activation_format,
             gate,
-            gate_up_zero,
-            down_zero,
         )
     return fmt
 
@@ -391,8 +365,6 @@ def _resolve_block_format(
     down_proj_scale,
     activation_format,
     gate,
-    gate_up_zero,
-    down_zero,
 ):
     """``_block_format`` without the memo."""
     _validate_moe(
@@ -401,12 +373,10 @@ def _resolve_block_format(
         down_proj,
         down_proj_scale,
         gate,
-        gate_up_zero,
-        down_zero,
     )
     if activation_format is not None:
         return activation_format
-    if gate_up_proj_scale is None or gate_up_proj.dtype in INT_WEIGHT_DTYPES:
+    if gate_up_proj_scale is None:
         return "bf16"
     return weight_format(gate_up_proj, gate_up_proj_scale)
 
@@ -499,10 +469,6 @@ def moe_fused_grouped(
     activation_format: str | None = None,
     gate: bool = True,
     activation_scale_ub: float | None = None,
-    gate_up_proj_weight_zero_point: torch.Tensor | None = None,  # integer weights' (E, 2I, H // group)
-    down_proj_weight_zero_point: torch.Tensor | None = None,  # (E, H, I // group)
-    gate_up_proj_weight_perm: torch.Tensor | None = None,  # act-order integer weights' (E, H) int32 K orders
-    down_proj_weight_perm: torch.Tensor | None = None,  # (E, I); None once fold_act_order_into_gate_up folded it
     gate_up_proj_pre_quant_scale: torch.Tensor | None = None,
     down_proj_pre_quant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -569,8 +535,6 @@ def moe_fused_grouped(
         down_proj_scale_inv,
         activation_format,
         gate,
-        gate_up_proj_weight_zero_point,
-        down_proj_weight_zero_point,
     )
     glu = _fused_glu(act_fn, swiglu_alpha, swiglu_limit, simulate_unfused, gate)
     fused = glu["act_fn"] is not None
@@ -599,8 +563,6 @@ def moe_fused_grouped(
         Bs=gate_up_proj_scale_inv,
         a_global_scale=gate_up_proj_input_global_scale,
         b_global_scale=gate_up_proj_weight_global_scale,
-        b_zero=gate_up_proj_weight_zero_point,
-        b_perm=gate_up_proj_weight_perm,
         a_pre_quant_scale=gate_up_proj_pre_quant_scale,
         # the intermediate requant normalizes against the DOWN's calibrated input global,
         # which the down then consumes as its activation global — the two-level handoff
@@ -630,8 +592,6 @@ def moe_fused_grouped(
         Bs=down_proj_scale_inv,
         a_global_scale=down_proj_input_global_scale,
         b_global_scale=down_proj_weight_global_scale,
-        b_zero=down_proj_weight_zero_point,
-        b_perm=down_proj_weight_perm,
         a_pre_quant_scale=down_proj_pre_quant_scale,
         expert_start=expert_start,
         bias=down_proj_bias,
@@ -684,10 +644,6 @@ def moe_fused_batched(
     activation_format: str | None = None,
     gate: bool = True,
     activation_scale_ub: float | None = None,
-    gate_up_proj_weight_zero_point: torch.Tensor | None = None,  # integer weights' (E, 2I, H // group)
-    down_proj_weight_zero_point: torch.Tensor | None = None,  # (E, H, I // group)
-    gate_up_proj_weight_perm: torch.Tensor | None = None,  # act-order integer weights' (E, H) int32 K orders
-    down_proj_weight_perm: torch.Tensor | None = None,  # (E, I); None once fold_act_order_into_gate_up folded it
     gate_up_proj_pre_quant_scale: torch.Tensor | None = None,
     down_proj_pre_quant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -734,8 +690,6 @@ def moe_fused_batched(
         down_proj_scale_inv,
         activation_format,
         gate,
-        gate_up_proj_weight_zero_point,
-        down_proj_weight_zero_point,
     )
     glu = _fused_glu(act_fn, swiglu_alpha, swiglu_limit, simulate_unfused, gate)
     fused = glu["act_fn"] is not None
@@ -753,8 +707,6 @@ def moe_fused_batched(
         Bs=gate_up_proj_scale_inv,
         a_global_scale=gate_up_proj_input_global_scale,
         b_global_scale=gate_up_proj_weight_global_scale,
-        b_zero=gate_up_proj_weight_zero_point,
-        b_perm=gate_up_proj_weight_perm,
         a_pre_quant_scale=gate_up_proj_pre_quant_scale,
         # the two-level handoff, as in the grouped sibling
         output_global_scale=down_proj_input_global_scale if down_proj_pre_quant_scale is None else None,
@@ -792,8 +744,6 @@ def moe_fused_batched(
         Bs=down_proj_scale_inv,
         a_global_scale=down_proj_input_global_scale,
         b_global_scale=down_proj_weight_global_scale,
-        b_zero=down_proj_weight_zero_point,
-        b_perm=down_proj_weight_perm,
         a_pre_quant_scale=down_proj_pre_quant_scale,
         expert_ids=expert_ids,
         bias=down_proj_bias,
@@ -847,10 +797,6 @@ def moe_unfused_grouped(
     activation_format: str | None = None,
     gate: bool = True,
     activation_scale_ub: float | None = None,
-    gate_up_proj_weight_zero_point: torch.Tensor | None = None,  # integer weights' (E, 2I, H // group)
-    down_proj_weight_zero_point: torch.Tensor | None = None,  # (E, H, I // group)
-    gate_up_proj_weight_perm: torch.Tensor | None = None,  # act-order integer weights' (E, H) int32 K orders
-    down_proj_weight_perm: torch.Tensor | None = None,  # (E, I); None once fold_act_order_into_gate_up folded it
     gate_up_proj_pre_quant_scale: torch.Tensor | None = None,
     down_proj_pre_quant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -890,8 +836,6 @@ def moe_unfused_grouped(
         down_proj_scale_inv,
         activation_format,
         gate,
-        gate_up_proj_weight_zero_point,
-        down_proj_weight_zero_point,
     )
 
     # gate_up as a plain GEMM (no gate epilogue) over gathered hidden -> expert-ordered (S, 2I).
@@ -912,8 +856,6 @@ def moe_unfused_grouped(
         Bs=gate_up_proj_scale_inv,
         a_global_scale=gate_up_proj_input_global_scale,
         b_global_scale=gate_up_proj_weight_global_scale,
-        b_zero=gate_up_proj_weight_zero_point,
-        b_perm=gate_up_proj_weight_perm,
         a_pre_quant_scale=gate_up_proj_pre_quant_scale,
         expert_start=expert_start,
         bias=gate_up_proj_bias,
@@ -934,8 +876,6 @@ def moe_unfused_grouped(
         Bs=down_proj_scale_inv,
         a_global_scale=down_proj_input_global_scale,
         b_global_scale=down_proj_weight_global_scale,
-        b_zero=down_proj_weight_zero_point,
-        b_perm=down_proj_weight_perm,
         a_pre_quant_scale=down_proj_pre_quant_scale,
         expert_start=expert_start,
         bias=down_proj_bias,
@@ -1166,10 +1106,6 @@ def moe_unfused_batched(
     activation_format: str | None = None,
     gate: bool = True,
     activation_scale_ub: float | None = None,
-    gate_up_proj_weight_zero_point: torch.Tensor | None = None,  # integer weights' (E, 2I, H // group)
-    down_proj_weight_zero_point: torch.Tensor | None = None,  # (E, H, I // group)
-    gate_up_proj_weight_perm: torch.Tensor | None = None,  # act-order integer weights' (E, H) int32 K orders
-    down_proj_weight_perm: torch.Tensor | None = None,  # (E, I); None once fold_act_order_into_gate_up folded it
     gate_up_proj_pre_quant_scale: torch.Tensor | None = None,
     down_proj_pre_quant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -1208,8 +1144,6 @@ def moe_unfused_batched(
         down_proj_scale_inv,
         activation_format,
         gate,
-        gate_up_proj_weight_zero_point,
-        down_proj_weight_zero_point,
     )
     # gate_up as a plain GEMM (no gate epilogue) over gathered hidden -> (S, 2I).
     gate_up_out = matmul_batched(
@@ -1219,8 +1153,6 @@ def moe_unfused_batched(
         Bs=gate_up_proj_scale_inv,
         a_global_scale=gate_up_proj_input_global_scale,
         b_global_scale=gate_up_proj_weight_global_scale,
-        b_zero=gate_up_proj_weight_zero_point,
-        b_perm=gate_up_proj_weight_perm,
         a_pre_quant_scale=gate_up_proj_pre_quant_scale,
         expert_ids=expert_ids,
         bias=gate_up_proj_bias,
@@ -1239,8 +1171,6 @@ def moe_unfused_batched(
         Bs=down_proj_scale_inv,
         a_global_scale=down_proj_input_global_scale,
         b_global_scale=down_proj_weight_global_scale,
-        b_zero=down_proj_weight_zero_point,
-        b_perm=down_proj_weight_perm,
         a_pre_quant_scale=down_proj_pre_quant_scale,
         expert_ids=expert_ids,
         bias=down_proj_bias,
