@@ -16,8 +16,19 @@ y[t, c] = sum over lag of (static[lag, c] + dynamic[t, head(c), lag]) * x[t - la
 ```
 
 The PyTorch version materializes the windows and the summed taps as two big float32 tensors; this kernel reads them in
-place. Forward and backward are both there, so it's for training as well as prefill. At Inkling 2's size (8 heads of
-128 channels, 4 taps) it uses about 5x less memory and is an order of magnitude faster.
+place. Forward and backward are both there, so it's for training as well as prefill, and it's an order of magnitude
+faster.
+
+Peak memory of one forward and backward at Inkling 2's size (8 heads of 128 channels, 4 taps, batch 1):
+
+| tokens | PyTorch | this kernel | saving |
+|---|---|---|---|
+| 2k | 136 MiB | 25 MiB | 5.4x |
+| 8k | 544 MiB | 101 MiB | 5.4x |
+| 32k | 2,176 MiB | 438 MiB | 5.0x |
+| 128k | 8,704 MiB | 1,680 MiB | 5.2x |
+
+That's per call, and Inkling 2 makes two (keys and values) in every full-attention layer.
 
 ## Usage
 
