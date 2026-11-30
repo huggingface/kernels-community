@@ -49,11 +49,28 @@ def _apply_rotary(q, k, cos, sin):
     return _to_bhsd(q_out_sbhd), _to_bhsd(k_out_sbhd)
 
 
+def _apply_rotary_transformers(q, k, cos, sin, unsqueeze_dim=1):
+    # Follow the broadcasting of transformers' `apply_rotary_pos_emb`, where `cos.unsqueeze(unsqueeze_dim)` must
+    # broadcast against q / k, and bring everything to the layout `_apply_rotary` expects.
+    if cos.dim() == 2:
+        # (seq, head_dim) without a batch dimension, e.g. Pixtral's 2D RoPE called with unsqueeze_dim=0
+        cos, sin = cos[None], sin[None]
+        unsqueeze_dim += 1
+    if unsqueeze_dim == 1:
+        # q / k as (batch, heads, seq, head_dim)
+        return _apply_rotary(q, k, cos, sin)
+    if unsqueeze_dim == 2:
+        # q / k as (batch, seq, heads, head_dim)
+        q_out, k_out = _apply_rotary(q.transpose(1, 2), k.transpose(1, 2), cos, sin)
+        return q_out.transpose(1, 2), k_out.transpose(1, 2)
+    raise ValueError(f"Unsupported layout: cos of shape {tuple(cos.shape)} with unsqueeze_dim={unsqueeze_dim}")
+
+
 class apply_rotary_transformers(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, q, k, cos, sin, unsqueeze_dim=1):
-        return _apply_rotary(q, k, cos, sin)
+        return _apply_rotary_transformers(q, k, cos, sin, unsqueeze_dim)
 
 
 __all__ = ["apply_rotary_transformers"]
