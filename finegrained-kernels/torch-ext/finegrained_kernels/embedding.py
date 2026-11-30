@@ -64,12 +64,7 @@ def _load_scale(
     PACKING: tl.constexpr,
 ):
     """Decoded fp32 scale for each of the tile's ``BLOCK`` output values."""
-    if (
-        D % BLOCK == 0
-        and S_COL != 0
-        and BLOCK % SCALE_BLOCK_COL == 0
-        and FORMAT != "mxfp8"
-    ):
+    if D % BLOCK == 0 and S_COL != 0 and BLOCK % SCALE_BLOCK_COL == 0 and FORMAT != "mxfp8":
         # Load one scale per group; MXFP8 favors its existing flat byte loads.
         groups = (program % (D // BLOCK)) * (BLOCK // SCALE_BLOCK_COL)
         groups += tl.arange(0, BLOCK // SCALE_BLOCK_COL)
@@ -79,9 +74,7 @@ def _load_scale(
             other=0.0,
         )
         scale = decode_group_scale(scale).to(tl.float32)
-        scale = tl.broadcast_to(
-            scale[:, None], (BLOCK // SCALE_BLOCK_COL, SCALE_BLOCK_COL)
-        ).reshape((BLOCK,))
+        scale = tl.broadcast_to(scale[:, None], (BLOCK // SCALE_BLOCK_COL, SCALE_BLOCK_COL)).reshape((BLOCK,))
     else:
         scale_offsets = (row // SCALE_BLOCK_ROW) * S_ROW
         if S_COL != 0:
@@ -137,8 +130,20 @@ def _embedding_kernel(
     value = tl.load(W + weight_row * W_ROW + col * W_COL, valid, other=0.0)
     value = _decode_weight(value, row, FORMAT)
     scale = _load_scale(
-        S, program, row, col, valid, valid_rows & in_bounds, D, S_ROW, S_COL,
-        SCALE_BLOCK_ROW, SCALE_BLOCK_COL, FORMAT, BLOCK, packing,
+        S,
+        program,
+        row,
+        col,
+        valid,
+        valid_rows & in_bounds,
+        D,
+        S_ROW,
+        S_COL,
+        SCALE_BLOCK_ROW,
+        SCALE_BLOCK_COL,
+        FORMAT,
+        BLOCK,
+        packing,
     )
     value = value * scale
     if FORMAT == "nvfp4":
@@ -173,9 +178,7 @@ def _check_inputs(weight, indices, scale, global_scale, output_dtype, weight_for
     if weight_format in ("fp8", "int8"):
         expected_dtype = FP8_DTYPE if weight_format == "fp8" else torch.int8
         if weight.dtype != expected_dtype or scale.dtype not in float_dtypes:
-            raise ValueError(
-                f"{weight_format.upper()} requires {expected_dtype} weights and floating scales."
-            )
+            raise ValueError(f"{weight_format.upper()} requires {expected_dtype} weights and floating scales.")
         if scale.numel() == 1 and weight_format == "fp8":
             pass
         elif scale.shape in ((vocab,), (vocab, 1)):
@@ -183,15 +186,12 @@ def _check_inputs(weight, indices, scale, global_scale, output_dtype, weight_for
         elif (
             weight_format == "fp8"
             and block_size > 0
-            and scale.shape
-            == (triton.cdiv(vocab, block_size), triton.cdiv(width, block_size))
+            and scale.shape == (triton.cdiv(vocab, block_size), triton.cdiv(width, block_size))
         ):
             row_block = col_block = block_size
             scale_row, scale_col = scale.stride()
         else:
-            raise ValueError(
-                "FP8 scales must be scalar, per-row, or a block grid; INT8 scales must be per-row."
-            )
+            raise ValueError("FP8 scales must be scalar, per-row, or a block grid; INT8 scales must be per-row.")
     else:
         if weight_format == "mxfp8":
             if weight.dtype != FP8_DTYPE:
@@ -207,18 +207,13 @@ def _check_inputs(weight, indices, scale, global_scale, output_dtype, weight_for
             scale_dtypes = (torch.uint8,)
         else:
             if scale.ndim != 2 or scale.shape[1] == 0 or width % scale.shape[1]:
-                raise ValueError(
-                    "INT4 scales must be a per-row grid of equal column groups."
-                )
+                raise ValueError("INT4 scales must be a per-row grid of equal column groups.")
             col_block = width // scale.shape[1]
             scale_dtypes = float_dtypes
-        if (
-            width % col_block
-            or scale.shape != (vocab, width // col_block)
-            or scale.dtype not in scale_dtypes
-        ):
+        if width % col_block or scale.shape != (vocab, width // col_block) or scale.dtype not in scale_dtypes:
             raise ValueError(
-                f"{weight_format.upper()} requires a ({vocab}, {width // col_block}) scale grid with dtype in {scale_dtypes}."
+                f"{weight_format.upper()} requires a ({vocab}, {width // col_block}) scale grid with dtype in "
+                f"{scale_dtypes}."
             )
         scale_row, scale_col = scale.stride()
     if weight_format == "nvfp4":
@@ -228,14 +223,10 @@ def _check_inputs(weight, indices, scale, global_scale, output_dtype, weight_for
             or global_scale.numel() != 1
             or global_scale.device != weight.device
         ):
-            raise ValueError(
-                "NVFP4 requires one FP32 global multiplier on the table's device."
-            )
+            raise ValueError("NVFP4 requires one FP32 global multiplier on the table's device.")
     elif global_scale is not None:
         raise ValueError("Only NVFP4 embeddings use a global multiplier.")
-    dtype = output_dtype or (
-        torch.bfloat16 if weight_format in ("nvfp4", "mxfp8", "mxfp4") else scale.dtype
-    )
+    dtype = output_dtype or (torch.bfloat16 if weight_format in ("nvfp4", "mxfp8", "mxfp4") else scale.dtype)
     if dtype not in float_dtypes:
         raise ValueError("Embedding output must be float16, bfloat16, or float32.")
     return weight_format, scale, (width, vocab, scale_row, scale_col, row_block, col_block), dtype

@@ -160,7 +160,8 @@ class BayesianAutotuner(Autotuner):
         hooks (those keep Triton's stock timing)."""
         return (
             self._do_bench is None
-            and not self.user_defined_pre_hook and not self.user_defined_post_hook
+            and not self.user_defined_pre_hook
+            and not self.user_defined_post_hook
             and driver.active.get_current_target().backend == "cuda"
         )
 
@@ -255,7 +256,7 @@ class BayesianAutotuner(Autotuner):
                 continue
             if v.dtype == torch.float8_e4m3fn:
                 flat = v.reshape(-1).view(torch.uint8)
-                bad = bool((((flat & 0x7F) == 0x7F)).any())
+                bad = bool(((flat & 0x7F) == 0x7F).any())
             elif v.is_floating_point():
                 bad = bool((~v.reshape(-1).float().isfinite()).any())
             else:
@@ -284,17 +285,13 @@ class BayesianAutotuner(Autotuner):
             v = nargs.get(param.name)
             if hasattr(v, "dtype"):
                 parts.append(f"{param.name}:{v.dtype}")
-            elif param.is_constexpr and isinstance(
-                v, (bool, int, float, str, type(None))
-            ):
+            elif param.is_constexpr and isinstance(v, (bool, int, float, str, type(None))):
                 parts.append(f"{param.name}={v}")
             elif isinstance(v, int) and not isinstance(v, bool):
                 # non-constexpr ints feed Triton's specialization (==1 / %16 divisibility),
                 # which is (shape, config)-dependent for WS lowering failures — hashing the
                 # bucket keeps one shape's PassManager failure from fencing every shape
-                parts.append(
-                    f"{param.name}:i{1 if v == 1 else (16 if v % 16 == 0 else 0)}"
-                )
+                parts.append(f"{param.name}:i{1 if v == 1 else (16 if v % 16 == 0 else 0)}")
         return hashlib.sha256("-".join(parts).encode("utf-8")).hexdigest()
 
     def _failed_compile_memo(self) -> dict:
@@ -331,9 +328,7 @@ class BayesianAutotuner(Autotuner):
         if getattr(self, "_failed_memo_cache", None) is None:
             return
         try:
-            self._failed_memo_cache.put(
-                json.dumps(self._failed_memo), self._failed_memo_file, binary=False
-            )
+            self._failed_memo_cache.put(json.dumps(self._failed_memo), self._failed_memo_file, binary=False)
         except Exception:
             pass  # persistence is best-effort; the in-memory memo still holds
 
@@ -345,8 +340,12 @@ class BayesianAutotuner(Autotuner):
         if self._tmp_cold_banks is None:
             self._tmp_cold_banks = self.cold_banks({**dict(zip(self.arg_names, args)), **meta})
             if not self._tmp_cold_banks[1]:
-                logger.warning("[autotune] %s: only %d weight bank(s) fit in memory; timing is partly warm "
-                               "and this crown is not cached", self.fn_name, len(self._tmp_cold_banks[0]))
+                logger.warning(
+                    "[autotune] %s: only %d weight bank(s) fit in memory; timing is partly warm "
+                    "and this crown is not cached",
+                    self.fn_name,
+                    len(self._tmp_cold_banks[0]),
+                )
 
         config_args = config.all_kwargs()
         conflicts = meta.keys() & config.kwargs.keys()
@@ -524,7 +523,9 @@ class BayesianAutotuner(Autotuner):
             if bad is not None:
                 logger.warning(
                     "[autotune] %s: non-finite %s on the FIRST launch of key=%s — relaunching once",
-                    self.fn_name, bad, key,
+                    self.fn_name,
+                    bad,
+                    key,
                 )
                 ret = self.fn.run(*args, **kwargs, **config.all_kwargs())
         self.nargs = None
@@ -599,10 +600,7 @@ class BayesianAutotuner(Autotuner):
             # picking, each pick costs an O(configs) TPE rescan, and the tune degenerates into a
             # silent multi-hour spin instead of a diagnosable error. Cap the failures at the same
             # budget as the measurements and fail loudly.
-            if (
-                not warned_failures
-                and sum(1 for t in timings.values() if t == float("inf")) >= self.max_failures
-            ):
+            if not warned_failures and sum(1 for t in timings.values() if t == float("inf")) >= self.max_failures:
                 # Loud, once, and non-fatal. Aborting here would break tunes that DO find a winner
                 # after many rejects (mxfp4 W4A4 at a non-128 N burns >100), trading a silent
                 # inefficiency for a hard failure. Warning keeps the waste visible — this is how
@@ -620,9 +618,7 @@ class BayesianAutotuner(Autotuner):
                     sum(1 for t in timings.values() if t == float("inf")),
                     len(self._failures),
                 )
-            ranked = sorted(
-                (i for i, t in timings.items() if t != float("inf")), key=timings.get
-            )
+            ranked = sorted((i for i, t in timings.items() if t != float("inf")), key=timings.get)
             if not ranked:  # nothing compiled yet — keep seeding in shuffled order
                 nxt = next((i for i in order if i not in timings), None)
                 if nxt is None:
@@ -644,9 +640,7 @@ class BayesianAutotuner(Autotuner):
                 score = 0.0
                 for d, v in sigs[i]:
                     V = len(dim_vals[d])
-                    lp = (good_c[d][v] + 1.0) / (
-                        n_good + V
-                    )  # P(v | good), Laplace-smoothed
+                    lp = (good_c[d][v] + 1.0) / (n_good + V)  # P(v | good), Laplace-smoothed
                     gp = (bad_c[d][v] + 1.0) / (n_bad + V)  # P(v | bad)
                     score += math.log(lp) - math.log(gp)
                 if score > best_score:
@@ -731,14 +725,7 @@ class BayesianAutotuner(Autotuner):
         # warp specialization), which partitions the grid into disjoint performance
         # basins. Numeric kwargs (tiles/warps/stages) are ordinal — the TPE's densities
         # and coordinate descent handle those.
-        basin_axes = sorted(
-            {
-                k
-                for c in configs
-                for k, v in c.kwargs.items()
-                if isinstance(v, (bool, str))
-            }
-        )
+        basin_axes = sorted({k for c in configs for k, v in c.kwargs.items() if isinstance(v, (bool, str))})
         if not basin_axes:
             return []
 
@@ -770,8 +757,7 @@ class BayesianAutotuner(Autotuner):
             def distance(i):
                 args = configs[i].all_kwargs()
                 return sum(
-                    (options.index(args[k]) / max(1, len(options) - 1) - 0.5) ** 2
-                    for k, options in axes.items()
+                    (options.index(args[k]) / max(1, len(options) - 1) - 0.5) ** 2 for k, options in axes.items()
                 )
 
             anchors.append(min(idxs, key=distance))
@@ -854,16 +840,21 @@ class BayesianAutotuner(Autotuner):
         keylog = self.key_log_path
         if keylog:
             with open(keylog, "a") as f:
-                f.write(json.dumps({
-                    "fn": fn.__name__,
-                    "hit": cache.get_file(file_name) is not None,
-                    "tuning_key": str(tuning_key),
-                    "keys": str(self.keys),
-                    "n_configs": len(configs),
-                    "env": str(sorted(env_vars.items())),
-                    "fn_cache_key": fn.cache_key[:16],
-                    "hash": cache_key[:16],
-                }) + "\n")
+                f.write(
+                    json.dumps(
+                        {
+                            "fn": fn.__name__,
+                            "hit": cache.get_file(file_name) is not None,
+                            "tuning_key": str(tuning_key),
+                            "keys": str(self.keys),
+                            "n_configs": len(configs),
+                            "env": str(sorted(env_vars.items())),
+                            "fn_cache_key": fn.cache_key[:16],
+                            "hash": cache_key[:16],
+                        }
+                    )
+                    + "\n"
+                )
 
         # signature -> live Config (carries the pre_hook); used to re-match the cached winner
         by_sig = {tuple(sorted(c.all_kwargs().items())): c for c in configs}
@@ -880,10 +871,7 @@ class BayesianAutotuner(Autotuner):
                     return False
                 self.cache[tuning_key] = best
                 self.configs_timings = {
-                    by_sig[s]: t
-                    for kw, t in data["timings"]
-                    for s in (tuple(sorted(kw.items())),)
-                    if s in by_sig
+                    by_sig[s]: t for kw, t in data["timings"] for s in (tuple(sorted(kw.items())),) if s in by_sig
                 }
                 return True
             except Exception:
@@ -911,9 +899,7 @@ class BayesianAutotuner(Autotuner):
                     json.dumps(
                         {
                             "best": self.cache[tuning_key].all_kwargs(),
-                            "timings": [
-                                (c.all_kwargs(), t) for c, t in self.configs_timings.items()
-                            ],
+                            "timings": [(c.all_kwargs(), t) for c, t in self.configs_timings.items()],
                         }
                     ),
                     file_name,
@@ -970,7 +956,6 @@ def _tuning_lock(cache, file_name: str):
                 fcntl.flock(lock_file, fcntl.LOCK_UN)
             finally:
                 lock_file.close()
-
 
 
 def bayesian_autotune(
