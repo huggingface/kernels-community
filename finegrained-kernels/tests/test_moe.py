@@ -249,7 +249,9 @@ MOE_PROBLEMS = [
     MoEProblem(ci=False, weights="fp8_rowwise", num_top_k=4, bias=True),
     MoEProblem(weights="mxfp8", bias=True),
     MoEProblem(weights="nvfp4", input_globals=True, bias=True),
-    MoEProblem(weights="mxfp4", activation_format="bf16", swiglu_alpha=1.702, swiglu_limit=7.0, num_tokens=1, bias=True),
+    MoEProblem(
+        weights="mxfp4", activation_format="bf16", swiglu_alpha=1.702, swiglu_limit=7.0, num_tokens=1, bias=True
+    ),
     # ── int4 weight-only (W4A16), symmetric and with zero points: decode, batch, the GPT-OSS-style gate_up
     # (clamped SwiGLU + bias), and EP sentinels ──
     MoEProblem(ci=False, weights="int4", num_tokens=1),
@@ -263,10 +265,16 @@ MOE_PROBLEMS = [
     MoEProblem(weights="int2", zero_points=True, num_tokens=64, num_top_k=2),
     MoEProblem(ci=False, weights="int4", int_group=None, zero_points=True),
     MoEProblem(weights="int4", pre_quant_scale=True, num_tokens=4, num_top_k=2),
-    MoEProblem(weights="int4", activation_format="fp8", static=True, pre_quant_scale=True,
-               num_tokens=32, num_top_k=2),
-    MoEProblem(weights="int8", int_group=None, activation_format="int8", static=True, pre_quant_scale=True,
-               num_tokens=32, num_top_k=2),
+    MoEProblem(weights="int4", activation_format="fp8", static=True, pre_quant_scale=True, num_tokens=32, num_top_k=2),
+    MoEProblem(
+        weights="int8",
+        int_group=None,
+        activation_format="int8",
+        static=True,
+        pre_quant_scale=True,
+        num_tokens=32,
+        num_top_k=2,
+    ),
     # ── expert parallelism: non-local experts sentinel-masked ──
     MoEProblem(weights="mxfp8", num_tokens=8, sentinel_fraction=0.875),
     MoEProblem(weights="fp8_128x128", num_tokens=8, sentinel_fraction=0.875),
@@ -291,9 +299,7 @@ MOE_PROBLEMS = [
     ),
 ]
 
-_MOE_PARAMS = [
-    pytest.param(p, id=p.id, marks=pytest.mark.kernels_ci if p.ci else ()) for p in MOE_PROBLEMS
-]
+_MOE_PARAMS = [pytest.param(p, id=p.id, marks=pytest.mark.kernels_ci if p.ci else ()) for p in MOE_PROBLEMS]
 
 
 def _make_moe_weights(problem: MoEProblem):
@@ -306,7 +312,9 @@ def _make_moe_weights(problem: MoEProblem):
     make = row["make"]
     if problem.weights in INT_BITS:  # INT groups run along K per row: the stack quantizes as is
         gate_up, gate_up_s, gate_up_g = make(
-            2 * problem.intermediate_dim, problem.hidden_dim, problem.num_experts,
+            2 * problem.intermediate_dim,
+            problem.hidden_dim,
+            problem.num_experts,
             group=int_group(problem, problem.hidden_dim),
         )
     else:
@@ -314,7 +322,9 @@ def _make_moe_weights(problem: MoEProblem):
             row, problem.intermediate_dim, problem.hidden_dim, problem.num_experts
         )
     down, down_s, down_g = make(
-        problem.hidden_dim, problem.intermediate_dim, problem.num_experts,
+        problem.hidden_dim,
+        problem.intermediate_dim,
+        problem.num_experts,
         **({"group": int_group(problem, problem.intermediate_dim)} if problem.weights in INT_BITS else {}),
     )
     if problem.weights == "nvfp4" and problem.activation_format == "fp8":
@@ -338,9 +348,7 @@ def _make_moe_weights(problem: MoEProblem):
 
 def _make_moe_inputs(problem: MoEProblem):
     """Random ``(hidden, top_k_index, top_k_weights)`` for the fused-MoE problem shape."""
-    hidden = torch.randn(
-        problem.num_tokens, problem.hidden_dim, device=TEST_DEVICE, dtype=problem.dtype
-    )
+    hidden = torch.randn(problem.num_tokens, problem.hidden_dim, device=TEST_DEVICE, dtype=problem.dtype)
     top_k_index = torch.randint(
         0,
         problem.num_experts,
@@ -355,9 +363,7 @@ def _make_moe_inputs(problem: MoEProblem):
         n_sentinel = int(round(flat.numel() * problem.sentinel_fraction))
         idx = torch.randperm(flat.numel(), device=flat.device)[:n_sentinel]
         flat[idx] = -1 if problem.negative_sentinels else problem.num_experts
-    top_k_weights = torch.rand(
-        problem.num_tokens, problem.num_top_k, device=TEST_DEVICE, dtype=problem.dtype
-    )
+    top_k_weights = torch.rand(problem.num_tokens, problem.num_top_k, device=TEST_DEVICE, dtype=problem.dtype)
     return hidden, top_k_index, top_k_weights
 
 
@@ -375,9 +381,7 @@ def _input_globals(problem: MoEProblem, hidden):
     gate_up_in_g = (hidden.abs().amax() / (6.0 * 448.0)).clamp(min=1e-30).float().reshape(1)
     down_in_g = torch.full((1,), 1e3, device=hidden.device, dtype=torch.float32)
     if problem.expert_globals:
-        fan = torch.linspace(
-            0.5, 2.0, problem.num_experts, device=hidden.device, dtype=torch.float32
-        )
+        fan = torch.linspace(0.5, 2.0, problem.num_experts, device=hidden.device, dtype=torch.float32)
         down_in_g = (down_in_g * fan).contiguous()
     return gate_up_in_g, down_in_g
 
@@ -416,7 +420,9 @@ def _biases(problem: MoEProblem):
     activation dtype as a checkpoint ships them; ``None`` on a problem without them."""
     if not problem.bias:
         return None, None
-    gate_up_bias = torch.randn(problem.num_experts, 2 * problem.intermediate_dim, device=TEST_DEVICE, dtype=problem.dtype)
+    gate_up_bias = torch.randn(
+        problem.num_experts, 2 * problem.intermediate_dim, device=TEST_DEVICE, dtype=problem.dtype
+    )
     down_bias = torch.randn(problem.num_experts, problem.hidden_dim, device=TEST_DEVICE, dtype=problem.dtype)
     return gate_up_bias, down_bias
 
@@ -428,8 +434,12 @@ def _zero_points(problem: MoEProblem):
         return None, None
     E, H, inter = problem.num_experts, problem.hidden_dim, problem.intermediate_dim
     high = 1 << INT_BITS[problem.weights]
-    gate_up_zero = torch.randint(0, high, (E, 2 * inter, H // int_group(problem, H)), device=TEST_DEVICE, dtype=torch.uint8)
-    down_zero = torch.randint(0, high, (E, H, inter // int_group(problem, inter)), device=TEST_DEVICE, dtype=torch.uint8)
+    gate_up_zero = torch.randint(
+        0, high, (E, 2 * inter, H // int_group(problem, H)), device=TEST_DEVICE, dtype=torch.uint8
+    )
+    down_zero = torch.randint(
+        0, high, (E, H, inter // int_group(problem, inter)), device=TEST_DEVICE, dtype=torch.uint8
+    )
     return gate_up_zero, down_zero
 
 
@@ -450,8 +460,9 @@ def _common_kwargs(problem: MoEProblem, hidden, top_k_index, gate_up, gate_up_s,
     gate_up_pre_scale = down_pre_scale = None
     if problem.pre_quant_scale:
         gate_up_pre_scale = torch.linspace(0.5, 1.5, problem.hidden_dim, device=hidden.device, dtype=hidden.dtype)
-        down_pre_scale = torch.linspace(0.5, 1.5, problem.num_experts * problem.intermediate_dim,
-                                        device=hidden.device, dtype=hidden.dtype).view(problem.num_experts, problem.intermediate_dim)
+        down_pre_scale = torch.linspace(
+            0.5, 1.5, problem.num_experts * problem.intermediate_dim, device=hidden.device, dtype=hidden.dtype
+        ).view(problem.num_experts, problem.intermediate_dim)
     kwargs = dict(
         gate_up_proj_bias=gate_up_bias,
         down_proj_bias=down_bias,
@@ -483,8 +494,12 @@ def _fused_tolerance(problem: MoEProblem, ref):
     dequantized weight, "acc" scales the exact dot): one weight rounding plus the output's own, two output ulps at the
     largest output (a FP8 bias row reached 61184, where one bf16 ulp is 256 but 2^-8 of the max only 239)."""
     atol, rtol = DTYPE_TO_TOL[problem.dtype]
-    weight_only = (problem.weights in INT_BITS and problem.activation_format in (None, "bf16")
-                   or problem.weights.startswith("fp8") and problem.activation_format == "bf16")
+    weight_only = (
+        problem.weights in INT_BITS
+        and problem.activation_format in (None, "bf16")
+        or problem.weights.startswith("fp8")
+        and problem.activation_format == "bf16"
+    )
     top = ref.float().abs().max().item()
     if weight_only and top > 0:
         atol = max(atol, 2 * torch.finfo(problem.dtype).eps * 2.0 ** math.floor(math.log2(top)))
@@ -506,11 +521,15 @@ def _fused_scales(problem: MoEProblem, gate_up_s, down_s):
         return gate_up_s, down_s, {}
     gate_up_fixed, gate_up_exceptions, gate_up_offsets = prepare_csf(gate_up_s)
     down_fixed, down_exceptions, down_offsets = prepare_csf(down_s)
-    return gate_up_fixed, down_fixed, dict(
-        gate_up_proj_scale_exceptions=gate_up_exceptions,
-        gate_up_proj_scale_exception_offsets=gate_up_offsets,
-        down_proj_scale_exceptions=down_exceptions,
-        down_proj_scale_exception_offsets=down_offsets,
+    return (
+        gate_up_fixed,
+        down_fixed,
+        dict(
+            gate_up_proj_scale_exceptions=gate_up_exceptions,
+            gate_up_proj_scale_exception_offsets=gate_up_offsets,
+            down_proj_scale_exceptions=down_exceptions,
+            down_proj_scale_exception_offsets=down_offsets,
+        ),
     )
 
 
@@ -523,9 +542,7 @@ def _run_pair(problem: MoEProblem, fused_fn, unfused_fn):
     # The decoupled API takes pure block scales + the globals as separate args (nvfp4 weights are
     # two-level; other formats have a bare block scale + None global).
     common = _common_kwargs(problem, hidden, top_k_index, gate_up, gate_up_s, gate_up_g, down_g)
-    ref = unfused_fn(
-        hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **common
-    )
+    ref = unfused_fn(hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **common)
     fused_gate_up_s, fused_down_s, csf = _fused_scales(problem, gate_up_s, down_s)
     # The parity holds per GEMM kernel: the reference runs the Triton grouped GEMMs, whose tuned tiles the fused
     # chain shares on the `grouped` path. The `gluon` path matches the swapped tcgen05 tiles bit for bit but not an
@@ -612,16 +629,22 @@ _PRODUCTION_ARM_PROBLEMS = [
     MoEProblem(weights="fp8_128x128"),
     MoEProblem(weights="nvfp4", input_globals=True),
     MoEProblem(weights="mxfp8", num_tokens=8, sentinel_fraction=0.875),
-    MoEProblem(weights="mxfp4", activation_format="bf16", swiglu_alpha=1.702, swiglu_limit=7.0, num_tokens=1, bias=True),
+    MoEProblem(
+        weights="mxfp4", activation_format="bf16", swiglu_alpha=1.702, swiglu_limit=7.0, num_tokens=1, bias=True
+    ),
 ]
 
 
 @pytest.mark.kernels_ci
 @pytest.mark.skipif(TEST_DEVICE is None, reason="Accelerator not available")
-@pytest.mark.parametrize("fused_fn, unfused_fn", [
-    (moe.moe_fused_grouped, moe.moe_unfused_grouped),
-    (moe.moe_fused_batched, moe.moe_unfused_batched),
-], ids=["grouped", "batched"])
+@pytest.mark.parametrize(
+    "fused_fn, unfused_fn",
+    [
+        (moe.moe_fused_grouped, moe.moe_unfused_grouped),
+        (moe.moe_fused_batched, moe.moe_unfused_batched),
+    ],
+    ids=["grouped", "batched"],
+)
 @pytest.mark.parametrize("problem", _PRODUCTION_ARM_PROBLEMS, ids=lambda p: p.id)
 def test_fused_production_arm(problem, fused_fn, unfused_fn):
     """The DEPLOYED fused forward (``simulate_unfused=False`` — fp32-accumulate epilogue,
@@ -633,12 +656,8 @@ def test_fused_production_arm(problem, fused_fn, unfused_fn):
     gate_up, gate_up_s, gate_up_g, down, down_s, down_g = _make_moe_weights(problem)
     hidden, top_k_index, top_k_weights = _make_moe_inputs(problem)
     common = _common_kwargs(problem, hidden, top_k_index, gate_up, gate_up_s, gate_up_g, down_g)
-    ref = unfused_fn(
-        hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **common
-    )
-    out = fused_fn(
-        hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **common
-    )
+    ref = unfused_fn(hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **common)
+    out = fused_fn(hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **common)
     assert out.shape == ref.shape and out.dtype == ref.dtype
     denom = ref.float().norm().clamp(min=1e-6)
     rel = (out.float() - ref.float()).norm() / denom
@@ -651,14 +670,24 @@ _GLUON_PROBLEMS = [
     MoEProblem(weights="fp8_128x128_ue8m0", num_tokens=64, num_experts=16, num_top_k=4, sentinel_fraction=0.5),
     MoEProblem(weights="fp8_tensor", num_tokens=64, num_experts=16, num_top_k=4, static=True),
     MoEProblem(weights="fp8_rowwise", num_tokens=64, num_experts=16, num_top_k=4),
-    MoEProblem(weights="mxfp4", activation_format="bf16", swiglu_alpha=1.702, swiglu_limit=7.0, num_tokens=64,
-               num_experts=16, num_top_k=4, bias=True),
+    MoEProblem(
+        weights="mxfp4",
+        activation_format="bf16",
+        swiglu_alpha=1.702,
+        swiglu_limit=7.0,
+        num_tokens=64,
+        num_experts=16,
+        num_top_k=4,
+        bias=True,
+    ),
 ]
 
 
 @pytest.mark.kernels_ci
-@pytest.mark.skipif(moe.mx_weight_only_matmul_grouped_gluon is None or not is_sm10x(),
-                    reason="the Gluon grouped kernels need Triton >= 3.9 on sm_10x")
+@pytest.mark.skipif(
+    moe.mx_weight_only_matmul_grouped_gluon is None or not is_sm10x(),
+    reason="the Gluon grouped kernels need Triton >= 3.9 on sm_10x",
+)
 @pytest.mark.parametrize("simulate_unfused", [False, True], ids=["fused", "simulate_unfused"])
 @pytest.mark.parametrize("problem", _GLUON_PROBLEMS, ids=lambda p: p.id)
 def test_fused_gluon_path(problem, simulate_unfused):
@@ -704,16 +733,20 @@ def test_torch_grouped_baseline(problem):
     gate_up, gate_up_s, gate_up_g, down, down_s, down_g = _make_moe_weights(problem)
     hidden, top_k_index, top_k_weights = _make_moe_inputs(problem)
     common = _common_kwargs(problem, hidden, top_k_index, gate_up, gate_up_s, gate_up_g, down_g)
-    ref = moe.moe_unfused_grouped(
-        hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **common
-    )
+    ref = moe.moe_unfused_grouped(hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **common)
 
     def preblock(ws):  # the baseline's own layout: torchao's rearrange, done once offline
         return triton_mx_block_rearrange_per_group_3d(ws.view(torch.uint8)).view(ws.dtype)
 
     out = moe.moe_torch_grouped(
-        hidden, top_k_index, top_k_weights, gate_up, down,
-        preblock(gate_up_s), preblock(down_s), **common,
+        hidden,
+        top_k_index,
+        top_k_weights,
+        gate_up,
+        down,
+        preblock(gate_up_s),
+        preblock(down_s),
+        **common,
     )
     assert out.shape == ref.shape
     denom = ref.float().norm().clamp(min=1e-6)
@@ -741,12 +774,8 @@ def _run_compiled_across_shapes(fused_fn, weights):
         gate_up, gate_up_s, gate_up_g, down, down_s, down_g = _make_moe_weights(problem)
         hidden, top_k_index, top_k_weights = _make_moe_inputs(problem)
         kw = dict(gate_up_proj_weight_global_scale=gate_up_g, down_proj_weight_global_scale=down_g)
-        out = compiled(
-            hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **kw
-        )
-        ref = fused_fn(
-            hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **kw
-        )
+        out = compiled(hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **kw)
+        ref = fused_fn(hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **kw)
         torch.testing.assert_close(out, ref, **_fused_tolerance(problem, ref), msg=problem.id)
 
 
@@ -791,9 +820,17 @@ def test_fused_int4_act_order(forward, num_tokens, fold):
         gu, gu_s, gu_z, _ = fold_act_order_into_gate_up(gu, gu_s, gu_z, None, dn_perm)
         down_perm = None
     out = forward(
-        hidden, top_k_index, top_k_weights, gu, dn, gu_s, dn_s,
-        gate_up_proj_weight_zero_point=gu_z, down_proj_weight_zero_point=dn_z,
-        gate_up_proj_weight_perm=gu_perm, down_proj_weight_perm=down_perm,
+        hidden,
+        top_k_index,
+        top_k_weights,
+        gu,
+        dn,
+        gu_s,
+        dn_s,
+        gate_up_proj_weight_zero_point=gu_z,
+        down_proj_weight_zero_point=dn_z,
+        gate_up_proj_weight_perm=gu_perm,
+        down_proj_weight_perm=down_perm,
     )
     ref = torch.zeros(num_tokens, H, device=TEST_DEVICE)
     for t in range(num_tokens):
@@ -823,8 +860,9 @@ def test_fused_int_recipe_mismatch(forward, mismatch):
     elif mismatch == "zero":
         down_zero = torch.zeros_like(ds, dtype=torch.uint8)
     else:
-        dn = torch.empty(problem.num_experts, problem.hidden_dim, problem.intermediate_dim,
-                         device=hidden.device, dtype=hidden.dtype)
+        dn = torch.empty(
+            problem.num_experts, problem.hidden_dim, problem.intermediate_dim, device=hidden.device, dtype=hidden.dtype
+        )
         ds = None
     with pytest.raises(ValueError, match="same integer quantization recipe"):
         forward(hidden, ids, weights, gu, dn, gs, ds, down_proj_weight_zero_point=down_zero)

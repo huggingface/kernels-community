@@ -1,5 +1,6 @@
 """Pieces the persistent grouped Gluon kernels share: the item schedule, the token-tile load (a box, or a row gather
 straight from the unsorted activations) and the tuning hooks."""
+
 import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -8,8 +9,13 @@ from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 from ..scheduling import fill_packed_schedule_rows, packed_schedule_buffer
 
-GL_DTYPES = {torch.uint8: gl.uint8, torch.float8_e4m3fn: gl.float8e4nv, torch.bfloat16: gl.bfloat16,
-             torch.float16: gl.float16, torch.int32: gl.int32}
+GL_DTYPES = {
+    torch.uint8: gl.uint8,
+    torch.float8_e4m3fn: gl.float8e4nv,
+    torch.bfloat16: gl.bfloat16,
+    torch.float16: gl.float16,
+    torch.int32: gl.int32,
+}
 
 
 def token_tile_schedules(expert_start: torch.Tensor, num_routed_rows: int) -> tuple[torch.Tensor, int]:
@@ -90,15 +96,33 @@ def load_token_tile(a_desc, src_rows, m_start, k_off, bar, buf, GATHER: gl.const
 
 
 @gluon.jit
-def grouped_loader(w_desc, a_desc, w_bufs, u_bufs, a_bufs, ready, slot_free, GatherIdx, Schedule, n_items, k_steps,
-                   NB: gl.constexpr, BN: gl.constexpr, BT: gl.constexpr, W_STEP: gl.constexpr, A_STEP: gl.constexpr,
-                   NS: gl.constexpr, GATE: gl.constexpr):
+def grouped_loader(
+    w_desc,
+    a_desc,
+    w_bufs,
+    u_bufs,
+    a_bufs,
+    ready,
+    slot_free,
+    GatherIdx,
+    Schedule,
+    n_items,
+    k_steps,
+    NB: gl.constexpr,
+    BN: gl.constexpr,
+    BT: gl.constexpr,
+    W_STEP: gl.constexpr,
+    A_STEP: gl.constexpr,
+    NS: gl.constexpr,
+    GATE: gl.constexpr,
+):
     """The loader warp: per item, ``k_steps`` stages of an ``NS``-deep TMA ring, each the weight box (gate|up: one
     strided box per projection, ``weight_descriptor``) ``W_STEP`` stored elements along K further, and the token tile
     ``A_STEP`` columns further."""
     GATHER: gl.constexpr = GatherIdx is not None
-    nbytes: gl.constexpr = ((2 if GATE else 1) * w_desc.block_type.nbytes
-                            + (BT if GATHER else 1) * a_desc.block_type.nbytes)
+    nbytes: gl.constexpr = (2 if GATE else 1) * w_desc.block_type.nbytes + (
+        BT if GATHER else 1
+    ) * a_desc.block_type.nbytes
     c = 0
     for it in range(gl.program_id(0), n_items, gl.num_programs(0)):
         expert, m_start, row_end, nb = schedule_item(it, Schedule, NB)
@@ -126,13 +150,20 @@ TOKEN_TILES = (16, 32)
 SMEM_BUDGET = 216 * 1024
 
 
-def grouped_pre_hook(desc_name: str, weight_desc_name: str | None = None, weight_values_per_element: int = 1,
-                     k_key: str = "BK", token_box_k: bool = True):
+def grouped_pre_hook(
+    desc_name: str,
+    weight_desc_name: str | None = None,
+    weight_values_per_element: int = 1,
+    k_key: str = "BK",
+    token_box_k: bool = True,
+):
     """Per config, as at launch: the token tile's box over ``desc_name`` for the config's ``BT``. Host-only (the
-    tuner runs it on its precompile threads, on private descriptor copies). A config that tunes the K width of a load (``k_key``)
+    tuner runs it on its precompile threads, on private descriptor copies). A config that tunes the K width of a
+    load (``k_key``)
     also gets it on that box and on the weight box over ``weight_desc_name``, whose elements pack
     ``weight_values_per_element`` values along K; ``token_box_k=False`` keeps the token box's K, for a kernel that
     loads one token tile per K step of a wider weight load."""
+
     def hook(nargs):
         bt = nargs["BT"]
         desc = nargs[desc_name]
@@ -144,13 +175,16 @@ def grouped_pre_hook(desc_name: str, weight_desc_name: str | None = None, weight
             w_desc = nargs[weight_desc_name]
             w_desc.block_shape = [*w_desc.block_shape[:-1], block_k // weight_values_per_element]
             w_desc.layout = gl.NVMMASharedLayout.get_default_for(w_desc.block_shape, GL_DTYPES[w_desc.base.dtype])
+
     return hook
 
 
 def smem_fit_pruner(stage_bytes):
     """``early_config_prune`` keeping the configs whose ``NS``-stage ring fits shared memory; ``stage_bytes(kwargs,
     gate)`` is one stage of the kernel's ring."""
+
     def prune(configs, named_args, **kwargs):
         gate = kwargs.get("GATE", named_args.get("GATE"))
         return [c for c in configs if c.kwargs["NS"] * stage_bytes(c.kwargs, gate) <= SMEM_BUDGET]
+
     return prune

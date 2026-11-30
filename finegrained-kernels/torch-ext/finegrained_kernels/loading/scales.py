@@ -20,8 +20,10 @@ import triton.language as tl
 
 from .._ops import add_op_namespace_prefix
 from ..compat import (
-    compile_time_only_triton_op, compile_time_only_triton_wrap,
-    device_context, sm_count,
+    compile_time_only_triton_op,
+    compile_time_only_triton_wrap,
+    device_context,
+    sm_count,
 )
 from ..formats import block_fp8_weight_scale_grid, ue8m0_as_uint8
 from ..quant import e2m1_cols_to_f32, fp8_act_quant_inline, mx_act_quant_inline
@@ -78,8 +80,13 @@ def load_block_fp8_act_tile(
 
 @triton.jit
 def load_swizzled_scale(
-    desc, blk_idx, k_idx,
-    REP: tl.constexpr, REP_K: tl.constexpr, BLOCK: tl.constexpr, SCALE_COLS: tl.constexpr,
+    desc,
+    blk_idx,
+    k_idx,
+    REP: tl.constexpr,
+    REP_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    SCALE_COLS: tl.constexpr,
 ):
     """Bulk-load one scale tile from a ``SWIZZLE_32_4_4`` descriptor and un-swizzle it to the
     ``(BLOCK, SCALE_COLS)`` layout ``tl.dot_scaled`` consumes. ``REP = BLOCK // 128``,
@@ -200,9 +207,16 @@ def load_weight_scale_tile(
         # gate and up rows are the contiguous n_width span at the same pid_n, i.e. the plain read
         # over the doubled extent.
         b_s = load_swizzled_scale_tile(
-            bs_descriptor, bs_ptr, expert_id, pid_n, k_idx,
-            2 * N if GATE else N, K,
-            n_width, SCALE_COLS, SCALE_GROUP_K,
+            bs_descriptor,
+            bs_ptr,
+            expert_id,
+            pid_n,
+            k_idx,
+            2 * N if GATE else N,
+            K,
+            n_width,
+            SCALE_COLS,
+            SCALE_GROUP_K,
         )
     else:
         # affine per-group load off (expert, N-tile row, K-group) from the un-advanced base.
@@ -293,9 +307,7 @@ def load_mx_act_tile(
             a_raw = tl.load(a_ptrs, mask=row_mask[:, None], other=0.0).to(tl.float32)
         if as_global is not None:  # NVFP4 two-level: normalize by the calibrated act global
             a_raw = a_raw / tl.load(as_global + as_global_row).to(tl.float32)
-        a, a_scale = mx_act_quant_inline(
-            a_raw, BLOCK_SIZE_M, BLOCK_SIZE_K, SCALE_GROUP_K, FORMAT
-        )
+        a, a_scale = mx_act_quant_inline(a_raw, BLOCK_SIZE_M, BLOCK_SIZE_K, SCALE_GROUP_K, FORMAT)
     return a, a_scale
 
 
@@ -336,7 +348,7 @@ def decode_group_scale(scale):
         exponent = scale
         scale = (exponent.to(tl.int32) << 23).to(tl.float32, bitcast=True)
         # UE8M0 reserves byte 255 for NaN; byte 0 is the FP32 subnormal 2^-127.
-        scale = tl.where(exponent == 0, 2.0 ** -127, scale)
+        scale = tl.where(exponent == 0, 2.0**-127, scale)
         scale = tl.where(exponent == 255, float("nan"), scale)
     elif scale.dtype == tl.float8e4nv:
         scale = scale.to(tl.float32)
@@ -377,9 +389,16 @@ def mx_2d_scale_ptrs(
 
 @triton.jit
 def dequant_block_fp8_weight_tile(
-    w, Scales, expert, offs_n, offs_k,
-    stride_scale_e, stride_scale_n, stride_scale_k,
-    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    w,
+    Scales,
+    expert,
+    offs_n,
+    offs_k,
+    stride_scale_e,
+    stride_scale_n,
+    stride_scale_k,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
     GATE_SCALES: tl.constexpr = False,
     SWAP_AB: tl.constexpr = False,
     DTYPE: tl.constexpr = tl.bfloat16,
@@ -396,19 +415,28 @@ def dequant_block_fp8_weight_tile(
     if BLOCK_K % tile_k == 0 or tile_k % BLOCK_K == 0:
         # Broadcast compact K-group scales rather than staging a full FP32 tile.
         groups: tl.constexpr = max(tile_k // BLOCK_K, 1)
-        ptrs = (Scales + expert * stride_scale_e + scale_n[:, None] * stride_scale_n
-                + (first_k // BLOCK_K + tl.arange(0, groups)[None, :]) * stride_scale_k)
+        ptrs = (
+            Scales
+            + expert * stride_scale_e
+            + scale_n[:, None] * stride_scale_n
+            + (first_k // BLOCK_K + tl.arange(0, groups)[None, :]) * stride_scale_k
+        )
         scales = decode_group_scale(tl.load(ptrs))
         if SWAP_AB:
-            w = (w.to(tl.float32).reshape(offs_n.shape[0], groups, tile_k // groups)
-                 * scales[:, :, None]).reshape(offs_n.shape[0], tile_k)
+            w = (w.to(tl.float32).reshape(offs_n.shape[0], groups, tile_k // groups) * scales[:, :, None]).reshape(
+                offs_n.shape[0], tile_k
+            )
         else:
-            w = (w.to(tl.float32).reshape(groups, tile_k // groups, offs_n.shape[0])
-                 * tl.trans(scales)[:, None, :]).reshape(tile_k, offs_n.shape[0])
+            w = (
+                w.to(tl.float32).reshape(groups, tile_k // groups, offs_n.shape[0]) * tl.trans(scales)[:, None, :]
+            ).reshape(tile_k, offs_n.shape[0])
     else:
-        ptrs = (Scales + expert * stride_scale_e
-                + scale_n[:, None] * stride_scale_n
-                + (offs_k[None, :] // BLOCK_K) * stride_scale_k)
+        ptrs = (
+            Scales
+            + expert * stride_scale_e
+            + scale_n[:, None] * stride_scale_n
+            + (offs_k[None, :] // BLOCK_K) * stride_scale_k
+        )
         scales = decode_group_scale(tl.load(ptrs))
         if not SWAP_AB:
             scales = tl.trans(scales)
@@ -418,25 +446,38 @@ def dequant_block_fp8_weight_tile(
 
 @triton.jit
 def block_fp8_weight_scale_cols(
-    Scales, expert, offs_n, k_off,
-    stride_scale_e, stride_scale_n, stride_scale_k,
-    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    Scales,
+    expert,
+    offs_n,
+    k_off,
+    stride_scale_e,
+    stride_scale_n,
+    stride_scale_k,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
     GATE_SCALES: tl.constexpr = False,
 ):
     """The coarse FP8 block scale of each weight row at K offset ``k_off``, as a vector over the
     output columns. Scaling a K step's ``[M, N]`` partial (or the whole accumulator when one block
     spans K) instead of every weight value leaves the in-loop decode a plain FP8 cast."""
     scale_n = weight_scale_rows(offs_n, BLOCK_N, GATE_SCALES)
-    return decode_group_scale(tl.load(
-        Scales + expert * stride_scale_e + scale_n * stride_scale_n + (k_off // BLOCK_K) * stride_scale_k
-    ))
+    return decode_group_scale(
+        tl.load(Scales + expert * stride_scale_e + scale_n * stride_scale_n + (k_off // BLOCK_K) * stride_scale_k)
+    )
 
 
 @triton.jit
 def block_fp8_scaled_act(
-    a, Scales, expert, offs_n, k_off,
-    stride_scale_e, stride_scale_n, stride_scale_k,
-    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    a,
+    Scales,
+    expert,
+    offs_n,
+    k_off,
+    stride_scale_e,
+    stride_scale_n,
+    stride_scale_k,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
     """An ``[M, BK]`` activation tile times its weight tile's coarse block scale per K group, for a weight tile
     whose rows all sit in one scale block: ``M x BK`` multiplies in place of the ``BK x N`` weight rescale."""
@@ -444,10 +485,14 @@ def block_fp8_scaled_act(
     BK: tl.constexpr = a.shape[1]
     groups: tl.constexpr = max(BK // BLOCK_K, 1)
     scale_row = tl.min(offs_n, 0) // BLOCK_N
-    s = decode_group_scale(tl.load(
-        Scales + expert * stride_scale_e + scale_row * stride_scale_n
-        + (k_off // BLOCK_K + tl.arange(0, groups)) * stride_scale_k
-    ))
+    s = decode_group_scale(
+        tl.load(
+            Scales
+            + expert * stride_scale_e
+            + scale_row * stride_scale_n
+            + (k_off // BLOCK_K + tl.arange(0, groups)) * stride_scale_k
+        )
+    )
     scaled = a.to(tl.float32).reshape(BM, groups, BK // groups) * s[None, :, None]
     return scaled.reshape(BM, BK).to(a.dtype)
 
@@ -463,11 +508,20 @@ def expert_has_rows(ExpertStart, expert):
 
 @triton.jit
 def _dequant_block_fp8_weight_kernel(
-    B, Bs, Out, ExpertStart,
-    N: tl.constexpr, K: tl.constexpr,
-    stride_b_e, stride_b_n, stride_b_k,
-    stride_bs_e, stride_bs_n, stride_bs_k,
-    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    B,
+    Bs,
+    Out,
+    ExpertStart,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_b_e,
+    stride_b_n,
+    stride_b_k,
+    stride_bs_e,
+    stride_bs_n,
+    stride_bs_k,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
     GATE_SCALES: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -481,7 +535,8 @@ def _dequant_block_fp8_weight_kernel(
         weight = tl.load(B + expert * stride_b_e + n * stride_b_n + k * stride_b_k, mask, 0.0)
         scale = tl.load(
             Bs + expert * stride_bs_e + scale_n * stride_bs_n + (k // BLOCK_K) * stride_bs_k,
-            mask, 0.0,
+            mask,
+            0.0,
         )
         value = weight.to(tl.float32) * decode_group_scale(scale)
         tl.store(Out + expert * N * K + offsets, value, mask)
@@ -498,18 +553,30 @@ def dequant_block_fp8_weight(B, Bs, dtype, *, gate=False, expert_start=None):
     Bs = ue8m0_as_uint8(Bs)
     experts = B.shape[0] if B.ndim == 3 else 1
     if expert_start is not None:
-        assert (B.ndim == 3 and expert_start.is_contiguous()
-                and expert_start.numel() >= experts + 1 and expert_start.device == B.device)
+        assert (
+            B.ndim == 3
+            and expert_start.is_contiguous()
+            and expert_start.numel() >= experts + 1
+            and expert_start.device == B.device
+        )
     rows, K = B.shape[-2:]
     output = B.new_empty(B.shape, dtype=dtype)
     with device_context(B.device):
-        compile_time_only_triton_wrap(_dequant_block_fp8_weight_kernel)[
-            (triton.cdiv(rows * K, 2048), experts)
-        ](
-            B, Bs, output, expert_start, rows, K,
-            B.stride(0) if B.ndim == 3 else 0, B.stride(-2), B.stride(-1),
-            Bs.stride(0) if Bs.ndim == 3 else 0, Bs.stride(-2), Bs.stride(-1),
-            BLOCK_N=block_n, BLOCK_K=block_k,
+        compile_time_only_triton_wrap(_dequant_block_fp8_weight_kernel)[(triton.cdiv(rows * K, 2048), experts)](
+            B,
+            Bs,
+            output,
+            expert_start,
+            rows,
+            K,
+            B.stride(0) if B.ndim == 3 else 0,
+            B.stride(-2),
+            B.stride(-1),
+            Bs.stride(0) if Bs.ndim == 3 else 0,
+            Bs.stride(-2),
+            Bs.stride(-1),
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
             GATE_SCALES=gate and Bs.shape[-2] > 1,
             BLOCK_SIZE=2048,
         )
@@ -518,11 +585,21 @@ def dequant_block_fp8_weight(B, Bs, dtype, *, gate=False, expert_start=None):
 
 @triton.jit
 def _dequant_mx_weight_kernel(
-    B, Bs, BsGlobal, Out, ExpertStart,
-    N, K,
-    stride_b_e, stride_b_n, stride_bs_e, stride_bs_n,
-    PACKED: tl.constexpr, SCALE_GROUP_K: tl.constexpr,
-    BLOCK_R: tl.constexpr, BLOCK_K: tl.constexpr,
+    B,
+    Bs,
+    BsGlobal,
+    Out,
+    ExpertStart,
+    N,
+    K,
+    stride_b_e,
+    stride_b_n,
+    stride_bs_e,
+    stride_bs_n,
+    PACKED: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_K: tl.constexpr,
 ):
     expert = tl.program_id(2).to(tl.int64)
     if expert_has_rows(ExpertStart, expert):
@@ -532,13 +609,16 @@ def _dequant_mx_weight_kernel(
         row_ptrs = B + expert * stride_b_e + rows[:, None].to(tl.int64) * stride_b_n
         if PACKED:  # two E2M1 values per byte along K, low nibble first
             offs_byte = tl.program_id(1) * (BLOCK_K // 2) + tl.arange(0, BLOCK_K // 2)
-            packed = tl.load(row_ptrs + offs_byte[None, :], mask=(rows < N)[:, None] & (offs_byte < K // 2)[None, :], other=0)
+            packed = tl.load(
+                row_ptrs + offs_byte[None, :], mask=(rows < N)[:, None] & (offs_byte < K // 2)[None, :], other=0
+            )
             w = e2m1_cols_to_f32(packed)
         else:
             w = tl.load(row_ptrs + offs_k[None, :], mask=mask, other=0.0).to(tl.float32)
         scale = tl.load(
             Bs + expert * stride_bs_e + rows[:, None].to(tl.int64) * stride_bs_n + (offs_k // SCALE_GROUP_K)[None, :],
-            mask=mask, other=0.0,  # a float fill casts to UE8M0 bytes and to E4M3 scales (an int one cannot)
+            mask=mask,
+            other=0.0,  # a float fill casts to UE8M0 bytes and to E4M3 scales (an int one cannot)
         )
         value = w * decode_group_scale(scale)
         if BsGlobal is not None:  # NVFP4's second-level scale, one per expert
@@ -562,14 +642,22 @@ def dequant_mx_weight(B, Bs, dtype, *, b_global_scale=None, expert_start=None):
     output = B.new_empty((E, N, K), dtype=dtype)
     block_r, block_k = 32, 128
     with device_context(B.device):
-        compile_time_only_triton_wrap(_dequant_mx_weight_kernel)[
-            (triton.cdiv(N, block_r), triton.cdiv(K, block_k), E)
-        ](
-            B.view(torch.uint8) if packed else B, Bs,
+        compile_time_only_triton_wrap(_dequant_mx_weight_kernel)[(triton.cdiv(N, block_r), triton.cdiv(K, block_k), E)](
+            B.view(torch.uint8) if packed else B,
+            Bs,
             None if b_global_scale is None else b_global_scale.reshape(-1).float().contiguous(),
-            output, expert_start, N, K,
-            B.stride(0), B.stride(1), Bs.stride(0), Bs.stride(1),
-            PACKED=packed, SCALE_GROUP_K=group, BLOCK_R=block_r, BLOCK_K=block_k,
+            output,
+            expert_start,
+            N,
+            K,
+            B.stride(0),
+            B.stride(1),
+            Bs.stride(0),
+            Bs.stride(1),
+            PACKED=packed,
+            SCALE_GROUP_K=group,
+            BLOCK_R=block_r,
+            BLOCK_K=block_k,
         )
     return output
 
@@ -613,9 +701,7 @@ def prepare_nvfp4_csf_scales(
         raise ValueError("Invalid CSF slab shape")
     rows, cols = slabs * 16, (slab_bytes // 16 - 1) * 2
     if rows * cols > 1 << 24:
-        raise ValueError(
-            "CSF exception positions support at most 2**24 scales per matrix"
-        )
+        raise ValueError("CSF exception positions support at most 2**24 scales per matrix")
     if bool((fixed[:, :, :16] > 240).any()):
         raise ValueError("CSF row bases must be in 0..240")
     streams = [exceptions] if isinstance(exceptions, torch.Tensor) else list(exceptions)
@@ -623,23 +709,12 @@ def prepare_nvfp4_csf_scales(
         raise ValueError("CSF needs one exception stream per expert")
     offsets, words = [0], []
     for stream in streams:
-        if (
-            stream.dtype != torch.uint32
-            or stream.ndim != 1
-            or stream.device != fixed.device
-        ):
-            raise ValueError(
-                "CSF exception streams must be 1D uint32 tensors on the fixed stream's device"
-            )
+        if stream.dtype != torch.uint32 or stream.ndim != 1 or stream.device != fixed.device:
+            raise ValueError("CSF exception streams must be 1D uint32 tensors on the fixed stream's device")
         values = stream.to(torch.int64)
         positions = values & 0xFFFFFF
-        if positions.numel() and (
-            int(positions[-1]) >= rows * cols
-            or bool((positions[1:] <= positions[:-1]).any())
-        ):
-            raise ValueError(
-                "CSF exception positions must be sorted, unique and in range"
-            )
+        if positions.numel() and (int(positions[-1]) >= rows * cols or bool((positions[1:] <= positions[:-1]).any())):
+            raise ValueError("CSF exception positions must be sorted, unique and in range")
         offsets.append(offsets[-1] + stream.numel())
         words.append(stream)
     if offsets[-1] >= 1 << 32:
@@ -674,9 +749,7 @@ def _decode_fixed_kernel(
             row = pair // (COLS // 2)
             slab = expert.to(tl.int64) * (ROWS // 16) + row // 16
             slab_bytes: tl.constexpr = 16 * (1 + COLS // 2)
-            base = tl.load(Fixed + slab * slab_bytes + row % 16, pair < pairs, other=0).to(
-                tl.uint16
-            )
+            base = tl.load(Fixed + slab * slab_bytes + row % 16, pair < pairs, other=0).to(tl.uint16)
             packed = tl.load(
                 Fixed + slab * slab_bytes + 16 + (row % 16) * (COLS // 2) + pair % (COLS // 2),
                 pair < pairs,
@@ -790,11 +863,7 @@ def decompress_nvfp4_csf_scales(
     shape = (experts, rows, cols)
     if out is None:
         out = torch.empty(shape, dtype=torch.float8_e4m3fn, device=fixed.device)
-    if (
-        out.shape != shape
-        or out.dtype != torch.float8_e4m3fn
-        or not out.is_contiguous()
-    ):
+    if out.shape != shape or out.dtype != torch.float8_e4m3fn or not out.is_contiguous():
         raise ValueError(f"CSF workspace must be contiguous E4M3 with shape {shape}")
     if any(t.device != out.device for t in (fixed, exceptions, expert_offsets)):
         raise ValueError("CSF buffers and workspace must share a device")
@@ -821,6 +890,4 @@ def csf_weight_scales(
     so callers keep only the compressed streams resident. Dense scales pass through."""
     if exceptions is None:
         return scales
-    return decompress_nvfp4_csf_scales(
-        scales, exceptions, exception_offsets, expert_start=expert_start
-    )
+    return decompress_nvfp4_csf_scales(scales, exceptions, exception_offsets, expert_start=expert_start)

@@ -22,8 +22,18 @@ from .loading.tiles import load_weight_block_fp8, load_weight_plain
 from .compat import compile_time_only_triton_wrap, device_context, is_nvidia, is_sm10x
 from .formats import int_weight_bits
 from .ptx import (
-    add_mul_x2, add_x2, dp4a, e2m1x8_to_f16x2, e4m3x4_to_f16x2, f16x2_dot4_f32, int4_nibbles_to_16bit_lanes, int8_bytes_to_f16_lanes, int_words_fma_rows,
-    nibbles_to_table_bytes, offset_int8_to_bf16_lanes, round_f32_to_bf16_f32,
+    add_mul_x2,
+    add_x2,
+    dp4a,
+    e2m1x8_to_f16x2,
+    e4m3x4_to_f16x2,
+    f16x2_dot4_f32,
+    int4_nibbles_to_16bit_lanes,
+    int8_bytes_to_f16_lanes,
+    int_words_fma_rows,
+    nibbles_to_table_bytes,
+    offset_int8_to_bf16_lanes,
+    round_f32_to_bf16_f32,
 )
 
 
@@ -49,24 +59,14 @@ def mx_dot_scaled(
     accumulator the caller takes column 0 of (never a fresh per-step init, which trips the sm_100
     accumulator-init pass). A packed ``a`` stays packed (the E4M3-scaled mxf4nvf4 kind is fp4 x fp4
     only) and the token's group scale broadcasts to the rhs columns."""
-    a_fmt: tl.constexpr = (
-        "e2m1" if a.dtype == tl.uint8
-        else ("e4m3" if a.dtype == tl.float8e4nv else "bf16")
-    )
+    a_fmt: tl.constexpr = "e2m1" if a.dtype == tl.uint8 else ("e4m3" if a.dtype == tl.float8e4nv else "bf16")
     w_fmt: tl.constexpr = "e2m1" if w.dtype == tl.uint8 else "e4m3"
     if SWAP_AB:
         rhs = swap_pad_rhs(a, BLOCK_SIZE_K // 2 if a.dtype == tl.uint8 else BLOCK_SIZE_K)
         if a_scale.dtype == tl.uint8:  # UE8M0 broadcast via the zero-add idiom
-            asc = tl.trans(
-                a_scale[:, None]
-                + tl.zeros((BLOCK_SIZE_K // SCALE_GROUP_K, MMA_N_ATOM), tl.uint8)
-            )
+            asc = tl.trans(a_scale[:, None] + tl.zeros((BLOCK_SIZE_K // SCALE_GROUP_K, MMA_N_ATOM), tl.uint8))
         else:  # E4M3 (NVFP4) — no fp8 arithmetic; materialize the broadcast directly
-            asc = tl.trans(
-                tl.broadcast_to(
-                    a_scale[:, None], (BLOCK_SIZE_K // SCALE_GROUP_K, MMA_N_ATOM)
-                )
-            )
+            asc = tl.trans(tl.broadcast_to(a_scale[:, None], (BLOCK_SIZE_K // SCALE_GROUP_K, MMA_N_ATOM)))
         acc = tl.dot_scaled(w, w_scale, w_fmt, rhs, asc, a_fmt, acc)
     else:
         acc = tl.dot_scaled(a, a_scale, a_fmt, w, w_scale, w_fmt, acc)
@@ -122,7 +122,11 @@ def mx_dot_rescale(
             acc = tl.dot(wd, swap_pad_rhs(ad, BLOCK_SIZE_K), acc)
         else:
             wf = e2m1_to_f32(w) if w.dtype == tl.uint8 else w.to(tl.float32)
-            wd = (wf.reshape(NG, GK, w.shape[1]) * tl.trans(w_s)[:, None, :]).reshape(BLOCK_SIZE_K, w.shape[1]).to(tl.bfloat16)
+            wd = (
+                (wf.reshape(NG, GK, w.shape[1]) * tl.trans(w_s)[:, None, :])
+                .reshape(BLOCK_SIZE_K, w.shape[1])
+                .to(tl.bfloat16)
+            )
             ad = (af.reshape(af.shape[0], NG, GK) * a_s[:, :, None]).reshape(af.shape[0], BLOCK_SIZE_K).to(tl.bfloat16)
             acc = tl.dot(ad, wd, acc)
     else:
@@ -137,8 +141,15 @@ def mx_dot_rescale(
 
 
 @triton.jit
-def mx_weight_upcast(w, w_scale, BLOCK_SIZE_K: tl.constexpr, N: tl.constexpr, SCALE_GROUP_K: tl.constexpr,
-                     OUT_DTYPE: tl.constexpr = tl.bfloat16, ROWS_MAJOR: tl.constexpr = False):
+def mx_weight_upcast(
+    w,
+    w_scale,
+    BLOCK_SIZE_K: tl.constexpr,
+    N: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
+    OUT_DTYPE: tl.constexpr = tl.bfloat16,
+    ROWS_MAJOR: tl.constexpr = False,
+):
     """Upcast one MXFP4/MXFP8 weight K-tile ``[BK, N]`` to ``OUT_DTYPE`` for the weight-only path: unpack
     E2M1 -> bf16 directly (fp8 passes through a cast) and apply each ``SCALE_GROUP_K``-row K-group's
     UE8M0 group scale. ``w_scale`` is ``[N, BK // SCALE_GROUP_K]`` (per-N-row, per-group), broadcast over each group's
@@ -186,8 +197,13 @@ def mx_weight_only_compute(
     """
     if SWAP_AB and COMPUTE_MODE == "scalar":
         acc = mx_weight_only_scalar_swapped(
-            acc, tl.reshape(a, (BLOCK_SIZE_K,)), w, w_scale,
-            N_WIDTH, BLOCK_SIZE_K, SCALE_GROUP_K,
+            acc,
+            tl.reshape(a, (BLOCK_SIZE_K,)),
+            w,
+            w_scale,
+            N_WIDTH,
+            BLOCK_SIZE_K,
+            SCALE_GROUP_K,
         )
     elif COMPUTE_MODE == "dot_scaled":
         acc = mx_dot_scaled(acc, a, None, w, w_scale)
@@ -195,9 +211,7 @@ def mx_weight_only_compute(
         lhs = mx_weight_upcast(w, w_scale, BLOCK_SIZE_K, N_WIDTH, SCALE_GROUP_K, a.dtype, ROWS_MAJOR=True)
         acc = tl.dot(lhs, tl.trans(a), acc)
     else:
-        acc = acc + tl.dot(
-            a, mx_weight_upcast(w, w_scale, BLOCK_SIZE_K, N_WIDTH, SCALE_GROUP_K, a.dtype)
-        )
+        acc = acc + tl.dot(a, mx_weight_upcast(w, w_scale, BLOCK_SIZE_K, N_WIDTH, SCALE_GROUP_K, a.dtype))
     return acc
 
 
@@ -224,9 +238,7 @@ def mx_weight_only_scalar_swapped(
     wq = e2m1_cols_to_f32(w) if w.dtype == tl.uint8 else w.to(tl.float32)  # [ROWS_W, BK]
     prod = wq * a.to(tl.float32)[None, :]
     grp = tl.sum(tl.reshape(prod, (ROWS_W, NG, SCALE_GROUP_K)), axis=2)  # [ROWS_W, NG]
-    return acc + tl.reshape(
-        tl.sum(grp * decode_group_scale(w_scale), axis=1), (1, ROWS_W)
-    )
+    return acc + tl.reshape(tl.sum(grp * decode_group_scale(w_scale), axis=1), (1, ROWS_W))
 
 
 # ptx.py's inline asm needs an NVIDIA target; elsewhere plain Triton
@@ -279,11 +291,20 @@ def int8_words_to_int8(w, K_MAJOR: tl.constexpr):
 
 
 @triton.jit
-def int_words_to_offset(w, zero_words, BITS: tl.constexpr, K_MAJOR: tl.constexpr, WHOLE_WORD: tl.constexpr = False,
-                        FP16: tl.constexpr = False, scale_words=None):
-    """Interleaved uint32 words (``int_word_pairs``) to their values as ``OFFSET + q``, exactly, with no integer-to-float
+def int_words_to_offset(
+    w,
+    zero_words,
+    BITS: tl.constexpr,
+    K_MAJOR: tl.constexpr,
+    WHOLE_WORD: tl.constexpr = False,
+    FP16: tl.constexpr = False,
+    scale_words=None,
+):
+    """Interleaved uint32 words (``int_word_pairs``) to their values as ``OFFSET + q``, exactly, with no
+    integer-to-float
     conversion: a value ORed under the offset's exponent bits IS that float, bf16 ``128 + q`` for 2- and 4-bit values
-    (q < 128), fp16 ``1024 + q`` for FP16 scales or 8-bit values (bf16 cannot hold 128 + 255). ``zero_words`` (``None``: no
+    (q < 128), fp16 ``1024 + q`` for FP16 scales or 8-bit values (bf16 cannot hold 128 + 255). ``zero_words``
+    (``None``: no
     zero point) is one word per weight word ``[R, C]`` carrying its group's zero point ``z`` in both 16-bit lanes
     (``int_zero_words``): on CUDA the float ``-(OFFSET + z)``, added to each pair by one packed FMA, so the values
     are ``q - z``; elsewhere the integer lift ``2 ** BITS - z`` added before the OR, so they are
@@ -336,7 +357,8 @@ def int8_words_to_bf16(w, K_MAJOR: tl.constexpr):
 
 @triton.jit
 def _group_words(lane, WORDS_PER_GROUP: tl.constexpr, K_MAJOR: tl.constexpr):
-    """``[R, G]`` per-group lanes repeated over each group's words: ``[R, G * WORDS_PER_GROUP]`` (``K_MAJOR``: ``[G, R]``
+    """``[R, G]`` per-group lanes repeated over each group's words: ``[R, G * WORDS_PER_GROUP]`` (``K_MAJOR``: ``[G,
+    R]``
     to ``[G * WORDS_PER_GROUP, R]``)."""
     if K_MAJOR:
         G: tl.constexpr = lane.shape[0]
@@ -351,16 +373,20 @@ def _group_words(lane, WORDS_PER_GROUP: tl.constexpr, K_MAJOR: tl.constexpr):
 
 @triton.jit
 def int_scale_words(w_scale, WORDS_PER_GROUP: tl.constexpr, K_MAJOR: tl.constexpr):
-    """``[R, G]`` bf16/fp16 group scales to ``int_words_to_offset``'s ``[R, G * WORDS_PER_GROUP]`` scale words (``K_MAJOR``:
+    """``[R, G]`` bf16/fp16 group scales to ``int_words_to_offset``'s ``[R, G * WORDS_PER_GROUP]`` scale words
+    (``K_MAJOR``:
     ``[G, R]`` to ``[G * WORDS_PER_GROUP, R]``), the 16-bit scale ``add_mul_x2`` copies into both lanes."""
     return _group_words(w_scale.to(tl.uint16, bitcast=True), WORDS_PER_GROUP, K_MAJOR)
 
 
 @triton.jit
-def int_zero_words(w_zero, WORDS_PER_GROUP: tl.constexpr, BITS: tl.constexpr, K_MAJOR: tl.constexpr, FP16: tl.constexpr = False):
+def int_zero_words(
+    w_zero, WORDS_PER_GROUP: tl.constexpr, BITS: tl.constexpr, K_MAJOR: tl.constexpr, FP16: tl.constexpr = False
+):
     """``[R, G]`` per-group zero points to ``int_words_to_offset``'s ``[R, G * WORDS_PER_GROUP]`` zero words
     (``K_MAJOR``: ``[G, R]`` to ``[G * WORDS_PER_GROUP, R]``): CUDA, the 16-bit float ``-(OFFSET + z)`` that ``add_x2``
-    copies into both lanes (bf16 ``0xC300 | z``, fp16 ``0xE400 | z``); elsewhere the lift ``2 ** BITS - z`` in both lanes."""
+    copies into both lanes (bf16 ``0xC300 | z``, fp16 ``0xE400 | z``); elsewhere the lift ``2 ** BITS - z`` in both
+    lanes."""
     z = w_zero.to(tl.uint32)
     if _PTX:
         lane = (z | (0xC300 if BITS < 8 and not FP16 else 0xE400)).to(tl.uint16)
@@ -409,7 +435,10 @@ def e4m3_word_products(a_words, w_words):
     w01, w23 = e4m3x4_to_f16x2(w_words.reshape(1, R, C))
     shape: tl.constexpr = (BM, R, C)
     return f16x2_dot4_f32(
-        tl.broadcast_to(a01, shape), tl.broadcast_to(a23, shape), tl.broadcast_to(w01, shape), tl.broadcast_to(w23, shape)
+        tl.broadcast_to(a01, shape),
+        tl.broadcast_to(a23, shape),
+        tl.broadcast_to(w01, shape),
+        tl.broadcast_to(w23, shape),
     )
 
 
@@ -427,10 +456,16 @@ def e2m1_e4m3_word_products(a_words, w_words):
     w01, w23, w45, w67 = e2m1x8_to_f16x2(w_words.reshape(1, R, C))
     shape: tl.constexpr = (BM, R, C)
     low = f16x2_dot4_f32(
-        tl.broadcast_to(a01, shape), tl.broadcast_to(a23, shape), tl.broadcast_to(w01, shape), tl.broadcast_to(w23, shape)
+        tl.broadcast_to(a01, shape),
+        tl.broadcast_to(a23, shape),
+        tl.broadcast_to(w01, shape),
+        tl.broadcast_to(w23, shape),
     )
     high = f16x2_dot4_f32(
-        tl.broadcast_to(a45, shape), tl.broadcast_to(a67, shape), tl.broadcast_to(w45, shape), tl.broadcast_to(w67, shape)
+        tl.broadcast_to(a45, shape),
+        tl.broadcast_to(a67, shape),
+        tl.broadcast_to(w45, shape),
+        tl.broadcast_to(w67, shape),
     )
     return low + high
 
@@ -535,18 +570,28 @@ def int4_e4m3_scalar(acc, a, w, w_scale, w_zero, SCALE_GROUP_K: tl.constexpr, di
 
 @triton.jit
 def int_dequant_tile(
-    w, w_scale, w_zero, ROWS_MAJOR: tl.constexpr, SCALE_GROUP_K: tl.constexpr, BITS: tl.constexpr,
-    OUT_DTYPE: tl.constexpr, WHOLE_WORD: tl.constexpr = False, divisor=None,
+    w,
+    w_scale,
+    w_zero,
+    ROWS_MAJOR: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
+    BITS: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+    WHOLE_WORD: tl.constexpr = False,
+    divisor=None,
 ):
     """One ``BITS``-wide integer weight K-tile of interleaved uint32 words (``int_word_pairs``), output-rows-major
     ``[N, BK // VPW]`` (``ROWS_MAJOR``) or K-major ``[BK // VPW, N]`` (VPW = ``32 // BITS`` values per word),
     dequantized (``int_dequant``) into the K-major ``[BK, N]`` MMA rhs. The tile spans ``BK // SCALE_GROUP_K`` whole
     groups: ``w_scale`` and ``w_zero`` (``None``: symmetric, zero point ``2 ** (BITS - 1)``) are
-    ``[N, BK // SCALE_GROUP_K]``; ``w_scale`` ``None`` leaves the exact ``q - z`` for the accumulator to scale. Rows-major INT4 into E4M3 takes the table lookup (``int4_e4m3_tile``)."""
+    ``[N, BK // SCALE_GROUP_K]``; ``w_scale`` ``None`` leaves the exact ``q - z`` for the accumulator to scale.
+    Rows-major INT4 into E4M3 takes the table lookup (``int4_e4m3_tile``)."""
     if _PTX and BITS == 4 and OUT_DTYPE == tl.float8e4nv and ROWS_MAJOR:
         out = int4_e4m3_tile(w, w_scale, w_zero, SCALE_GROUP_K, divisor)
     else:
-        out = int_offset_dequant_tile(w, w_scale, w_zero, ROWS_MAJOR, SCALE_GROUP_K, BITS, OUT_DTYPE, WHOLE_WORD, divisor)
+        out = int_offset_dequant_tile(
+            w, w_scale, w_zero, ROWS_MAJOR, SCALE_GROUP_K, BITS, OUT_DTYPE, WHOLE_WORD, divisor
+        )
     return out
 
 
@@ -565,8 +610,15 @@ def _group_scale(w_scale, K_MAJOR: tl.constexpr):
 
 @triton.jit
 def int_offset_dequant_tile(
-    w, w_scale, w_zero, ROWS_MAJOR: tl.constexpr, SCALE_GROUP_K: tl.constexpr, BITS: tl.constexpr,
-    OUT_DTYPE: tl.constexpr, WHOLE_WORD: tl.constexpr = False, divisor=None,
+    w,
+    w_scale,
+    w_zero,
+    ROWS_MAJOR: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
+    BITS: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+    WHOLE_WORD: tl.constexpr = False,
+    divisor=None,
 ):
     """``int_dequant_tile`` by arithmetic: the values ``int_words_to_offset`` lifts under a float exponent, then
     ``int_dequant`` per value."""
@@ -589,8 +641,14 @@ def int_offset_dequant_tile(
         ZERO: tl.constexpr = OFFSET + (1 << BITS)
     WPG: tl.constexpr = SCALE_GROUP_K // VPW  # words per scale group
     # a zero-point tile already in the scale's dtype takes its scale inside int_words_to_offset's packed asm
-    PACKED_SCALE: tl.constexpr = (_PTX and (w_zero is not None or SYM_ZERO) and divisor is None and BITS < 8
-                                  and OUT_DTYPE == LIFT_DTYPE and w_scale is not None)
+    PACKED_SCALE: tl.constexpr = (
+        _PTX
+        and (w_zero is not None or SYM_ZERO)
+        and divisor is None
+        and BITS < 8
+        and OUT_DTYPE == LIFT_DTYPE
+        and w_scale is not None
+    )
     if ROWS_MAJOR:
         N: tl.constexpr = w.shape[0]
         BK: tl.constexpr = VPW * w.shape[1]
@@ -604,7 +662,9 @@ def int_offset_dequant_tile(
                 w_zero = tl.full((N, NG), 1 << (BITS - 1), tl.uint8)
             zero_words = None if w_zero is None else int_zero_words(w_zero, WPG, BITS, False, FP16)
             if PACKED_SCALE:
-                v = int_words_to_offset(w, zero_words, BITS, False, WHOLE_WORD, FP16, int_scale_words(w_scale, WPG, False))
+                v = int_words_to_offset(
+                    w, zero_words, BITS, False, WHOLE_WORD, FP16, int_scale_words(w_scale, WPG, False)
+                )
             else:
                 q = int_words_to_offset(w, zero_words, BITS, False, WHOLE_WORD, FP16).reshape(N, NG, SCALE_GROUP_K)
                 v = int_dequant(q, ZERO, _group_scale(w_scale, False), OUT_DTYPE, divisor)
@@ -621,8 +681,9 @@ def int_offset_dequant_tile(
         else:
             zero_words = None if w_zero is None else int_zero_words(tl.trans(w_zero), WPG, BITS, True, FP16)
             if PACKED_SCALE:
-                v = int_words_to_offset(w, zero_words, BITS, True, WHOLE_WORD, FP16,
-                                        int_scale_words(tl.trans(w_scale), WPG, True))
+                v = int_words_to_offset(
+                    w, zero_words, BITS, True, WHOLE_WORD, FP16, int_scale_words(tl.trans(w_scale), WPG, True)
+                )
             else:
                 q = int_words_to_offset(w, zero_words, BITS, True, WHOLE_WORD, FP16).reshape(NG, SCALE_GROUP_K, N)
                 v = int_dequant(q, ZERO, _group_scale(w_scale, True), OUT_DTYPE, divisor)
@@ -644,8 +705,10 @@ def _dequantize_int_kernel(
     BLOCK_SIZE_R: tl.constexpr,
     BLOCK_SIZE_W: tl.constexpr,
 ):
-    """One ``[BLOCK_SIZE_R, BLOCK_SIZE_W]`` word tile back to its ``[BLOCK_SIZE_R, BLOCK_SIZE_W * VPW]`` values through the
-    GEMMs' own decode (``int_dequant_tile``): ``((q - zero) * scale)`` rounded in the scale dtype, then cast to ``Out``'s.
+    """One ``[BLOCK_SIZE_R, BLOCK_SIZE_W]`` word tile back to its ``[BLOCK_SIZE_R, BLOCK_SIZE_W * VPW]`` values
+    through the
+    GEMMs' own decode (``int_dequant_tile``): ``((q - zero) * scale)`` rounded in the scale dtype, then cast to
+    ``Out``'s.
     The tile spans whole scale groups, or sits inside one, so its scales load once per group, not per value."""
     VPW: tl.constexpr = 32 // BITS
     BK: tl.constexpr = BLOCK_SIZE_W * VPW
@@ -653,8 +716,9 @@ def _dequantize_int_kernel(
     offs_r = tl.program_id(0) * BLOCK_SIZE_R + tl.arange(0, BLOCK_SIZE_R)
     offs_w = tl.program_id(1) * BLOCK_SIZE_W + tl.arange(0, BLOCK_SIZE_W)
     r_mask = (offs_r < rows)[:, None]
-    w = tl.load(W + offs_r[:, None].to(tl.int64) * K_WORDS + offs_w[None, :], mask=r_mask & (offs_w < K_WORDS)[None, :],
-                other=0)
+    w = tl.load(
+        W + offs_r[:, None].to(tl.int64) * K_WORDS + offs_w[None, :], mask=r_mask & (offs_w < K_WORDS)[None, :], other=0
+    )
     groups = K_WORDS * VPW // SCALE_GROUP_K
     offs_g = (tl.program_id(1) * BK + tl.arange(0, BK // TILE_GROUP) * TILE_GROUP) // SCALE_GROUP_K
     g_mask = r_mask & (offs_g < groups)[None, :]
@@ -667,17 +731,29 @@ def _dequantize_int_kernel(
         # the packed zero-point add lifts into a 16-bit float, so fp32 scales with zero points subtract per value
         pairs = int_word_pairs(w, BITS, False)
         q = tl.join(pairs & 0xFFFF, pairs >> 16).reshape(BLOCK_SIZE_R, BK).to(tl.int32)
-        v = int_dequant(q.reshape(BLOCK_SIZE_R, BK // TILE_GROUP, TILE_GROUP), zero.to(tl.int32)[:, :, None],
-                        scale[:, :, None], Out.dtype.element_ty, divisor).reshape(BLOCK_SIZE_R, BK)
+        v = int_dequant(
+            q.reshape(BLOCK_SIZE_R, BK // TILE_GROUP, TILE_GROUP),
+            zero.to(tl.int32)[:, :, None],
+            scale[:, :, None],
+            Out.dtype.element_ty,
+            divisor,
+        ).reshape(BLOCK_SIZE_R, BK)
     else:
         v = tl.trans(int_dequant_tile(w, scale, zero, True, TILE_GROUP, BITS, Out.dtype.element_ty, divisor=divisor))
-    tl.store(Out + offs_r[:, None].to(tl.int64) * (K_WORDS * VPW) + offs_k[None, :], v,
-             mask=r_mask & (offs_k < K_WORDS * VPW)[None, :])
+    tl.store(
+        Out + offs_r[:, None].to(tl.int64) * (K_WORDS * VPW) + offs_k[None, :],
+        v,
+        mask=r_mask & (offs_k < K_WORDS * VPW)[None, :],
+    )
 
 
 def dequantize_int_weight(
-    words: torch.Tensor, scales: torch.Tensor, K: int, zeros: torch.Tensor | None = None,
-    dtype: torch.dtype | None = None, global_scale: torch.Tensor | None = None,
+    words: torch.Tensor,
+    scales: torch.Tensor,
+    K: int,
+    zeros: torch.Tensor | None = None,
+    dtype: torch.dtype | None = None,
+    global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """An integer weight in the GEMMs' interleaved layout (``(..., N, K // VPW)`` uint32, ``interleave_int_words``)
     back to ``(..., N, K)`` the way the GEMMs dequantize it: ``(q - zero)`` in the scale dtype times the per-group
@@ -701,8 +777,18 @@ def dequantize_int_weight(
     grid = (triton.cdiv(rows, 8), triton.cdiv(k_words, block_w))
     with device_context(words.device):
         compile_time_only_triton_wrap(_dequantize_int_kernel)[grid](
-            words.contiguous(), scales.contiguous(), None if zeros is None else zeros.contiguous(), global_scale, out,
-            rows, k_words, BITS=bits, SCALE_GROUP_K=group, BLOCK_SIZE_R=8, BLOCK_SIZE_W=block_w, num_warps=4,
+            words.contiguous(),
+            scales.contiguous(),
+            None if zeros is None else zeros.contiguous(),
+            global_scale,
+            out,
+            rows,
+            k_words,
+            BITS=bits,
+            SCALE_GROUP_K=group,
+            BLOCK_SIZE_R=8,
+            BLOCK_SIZE_W=block_w,
+            num_warps=4,
         )
     return out
 
@@ -732,7 +818,8 @@ def _row_split(p, BM: tl.constexpr):
 def int_words_dot(w, zero2, scale2, a, BM: tl.constexpr, BITS: tl.constexpr):
     """Interleaved 2/4/8-bit words ``[R, KW]`` against ``BM`` bf16/fp16 token rows. Dequantize each pair once for all
     rows with the scale's rounding, then accumulate the products in fp32 on sm_100.
-    ``zero2`` holds packed ``offset + zero`` (128 for bf16, 1024 for fp16); ``scale2`` holds each word's packed group scale.
+    ``zero2`` holds packed ``offset + zero`` (128 for bf16, 1024 for fp16); ``scale2`` holds each word's packed
+    group scale.
     Returns fp32 ``[BM, R]`` for ``BM`` in {1, 2, 4}."""
     R: tl.constexpr = w.shape[0]
     KW: tl.constexpr = w.shape[1]
@@ -810,15 +897,19 @@ def int_weight_only_scalar(
 ):
     """The integer weight-only CUDA-core reduce: ``w`` is output-rows-major ``[ROWS_W, BK // VPW]`` interleaved int32
     words, dequantized to ``a``'s dtype with ``int_dequant``'s rounding once for all ``BM`` token rows of ``a``
-    ``[BM, BK]``, and reduced in fp32. Matching bf16/fp16 on sm_100 (2/4 bits, plus 8 bits for fp16) runs ``int_words_dot``; otherwise the dequant is
+    ``[BM, BK]``, and reduced in fp32. Matching bf16/fp16 on sm_100 (2/4 bits, plus 8 bits for fp16) runs
+    ``int_words_dot``; otherwise the dequant is
     computed in fp32 (the reduce's operand dtype). Returns ``acc + [BM, ROWS_W]``."""
     NG: tl.constexpr = BLOCK_SIZE_K // SCALE_GROUP_K
     VPW: tl.constexpr = 32 // BITS
     KW: tl.constexpr = BLOCK_SIZE_K // VPW
     BM: tl.constexpr = a.shape[0]
     if (
-        SM10X and (BITS == 2 or BITS == 4 or a.dtype == tl.float16) and (BM == 1 or BM == 2 or BM == 4)
-        and a.dtype == w_scale.dtype and (a.dtype == tl.bfloat16 or a.dtype == tl.float16)
+        SM10X
+        and (BITS == 2 or BITS == 4 or a.dtype == tl.float16)
+        and (BM == 1 or BM == 2 or BM == 4)
+        and a.dtype == w_scale.dtype
+        and (a.dtype == tl.bfloat16 or a.dtype == tl.float16)
     ):
         WPG: tl.constexpr = SCALE_GROUP_K // VPW  # words per scale group
         s16 = w_scale.to(tl.uint16, bitcast=True).to(tl.uint32)
@@ -885,8 +976,8 @@ def int_weight_only_compute(
         acc = int_weight_only_scalar(acc, a, w, w_scale, w_zero, N_WIDTH, BLOCK_SIZE_K, TILE_GROUP, BITS)
     else:
         # Keep a complete INT4 word with its owner through either orientation.
-        WHOLE_WORD: tl.constexpr = SM10X and BITS == 4 and (
-            (SWAP_AB and ROWS_MAJOR) or (not ROWS_MAJOR and w_zero is None)
+        WHOLE_WORD: tl.constexpr = (
+            SM10X and BITS == 4 and ((SWAP_AB and ROWS_MAJOR) or (not ROWS_MAJOR and w_zero is None))
         )
         if a.dtype == tl.int8:
             # SmoothQuant's per-channel scale applies after the integer dot, not to its INT8 operands.
@@ -905,7 +996,9 @@ def int_weight_only_compute(
         if SCALE_MODE == "acc" and SWAP_AB:
             acc += tl.dot(tl.trans(rhs), tl.trans(a), out_dtype=tl.float32) * w_scale.to(tl.float32)
         elif SCALE_MODE == "acc":
-            acc += plain_dot(tl.zeros(acc.shape, tl.float32), a, rhs, False, K_SLICES) * tl.trans(w_scale).to(tl.float32)
+            acc += plain_dot(tl.zeros(acc.shape, tl.float32), a, rhs, False, K_SLICES) * tl.trans(w_scale).to(
+                tl.float32
+            )
         elif SWAP_AB:
             # Put the token rows on the MMA's smaller N axis (8 lanes instead of 16).
             acc = tl.dot(tl.trans(rhs), tl.trans(a), acc, out_dtype=DOT_DTYPE)
@@ -977,7 +1070,8 @@ def mx_compute(
     column-unpack it losslessly). The acc shapes diverge across modes and orientations, but only
     the taken constexpr branch compiles, so the single return never has to unify them.
     ``BLOCK_SIZE_N`` is the weight tile's row count — the gate_up kernels pass ``2*BN`` with the
-    INTERLEAVED gate|up tile (gate on even rows, up on odd; split back via ``split_gate_up``): one load and one MMA for both
+    INTERLEAVED gate|up tile (gate on even rows, up on odd; split back via ``split_gate_up``): one load and one MMA
+    for both
     projections keeps the native microscaled-MMA M=128 operand at BN=64, doubling the CTAs on the
     parallelism-starved decode grid (dsv4 gate_up 1.34x, bit-exact)."""
     if SWAP_AB:
@@ -1031,7 +1125,9 @@ def swap_pad_rhs(a, BLOCK_SIZE_K: tl.constexpr):
 
 
 @triton.jit
-def plain_dot(acc, a, b, SWAP_AB: tl.constexpr = False, K_SLICES: tl.constexpr = 1, OUT_DTYPE: tl.constexpr = tl.float32):
+def plain_dot(
+    acc, a, b, SWAP_AB: tl.constexpr = False, K_SLICES: tl.constexpr = 1, OUT_DTYPE: tl.constexpr = tl.float32
+):
     """Plain GEMM step with a logical [M, N] accumulator in either operand orientation.
 
     Swapping uses row-major weights [N, K] as the MMA lhs and transposes the
@@ -1054,12 +1150,32 @@ def plain_dot(acc, a, b, SWAP_AB: tl.constexpr = False, K_SLICES: tl.constexpr =
 
 @triton.jit
 def block_fp8_weight_only_dot(
-    acc, a, b_ptrs, b_descriptor, bs_ptr, row0, n_off, k_off,
-    expert_id, offs_n, offs_k, stride_bs_e, stride_bs_n, stride_bs_k,
-    GATE: tl.constexpr, GROUPED: tl.constexpr, B_MEMORY_MODE: tl.constexpr, SWAP_AB: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
-    BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GATE_SCALES: tl.constexpr,
-    SCALE_MODE: tl.constexpr, B_DESCRIPTOR_IS_2D: tl.constexpr = False, K_SLICES: tl.constexpr = 1,
+    acc,
+    a,
+    b_ptrs,
+    b_descriptor,
+    bs_ptr,
+    row0,
+    n_off,
+    k_off,
+    expert_id,
+    offs_n,
+    offs_k,
+    stride_bs_e,
+    stride_bs_n,
+    stride_bs_k,
+    GATE: tl.constexpr,
+    GROUPED: tl.constexpr,
+    B_MEMORY_MODE: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GATE_SCALES: tl.constexpr,
+    SCALE_MODE: tl.constexpr,
+    B_DESCRIPTOR_IS_2D: tl.constexpr = False,
+    K_SLICES: tl.constexpr = 1,
 ):
     """One K step of an FP8 W8A16 GEMM. ``SCALE_MODE`` places the coarse block scale: ``"tile"`` rescales every
     weight value before the dot; ``"acc"`` scales the step's ``[M, N]`` partial (one block spans the step);
@@ -1068,26 +1184,71 @@ def block_fp8_weight_only_dot(
     ``[M, BK]`` activation tile per K group instead, at any BK, where the N tile sits in one scale block."""
     if SCALE_MODE == "tile":
         w = load_weight_block_fp8(
-            b_ptrs, b_descriptor, bs_ptr, row0, n_off, k_off,
-            expert_id, offs_n, offs_k, stride_bs_e, stride_bs_n, stride_bs_k,
-            GATE, GROUPED, B_MEMORY_MODE, SWAP_AB, BLOCK_SIZE_N, BLOCK_SIZE_K,
-            BLOCK_N, BLOCK_K, GATE_SCALES, a.dtype,
+            b_ptrs,
+            b_descriptor,
+            bs_ptr,
+            row0,
+            n_off,
+            k_off,
+            expert_id,
+            offs_n,
+            offs_k,
+            stride_bs_e,
+            stride_bs_n,
+            stride_bs_k,
+            GATE,
+            GROUPED,
+            B_MEMORY_MODE,
+            SWAP_AB,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+            BLOCK_N,
+            BLOCK_K,
+            GATE_SCALES,
+            a.dtype,
             B_DESCRIPTOR_IS_2D=B_DESCRIPTOR_IS_2D,
         )
         return plain_dot(acc, a, w, SWAP_AB, K_SLICES)
     w, _w = load_weight_plain(
-        b_ptrs, b_descriptor, row0, n_off, k_off,
-        GATE, GROUPED, B_MEMORY_MODE, SWAP_AB, BLOCK_SIZE_N, BLOCK_SIZE_K,
+        b_ptrs,
+        b_descriptor,
+        row0,
+        n_off,
+        k_off,
+        GATE,
+        GROUPED,
+        B_MEMORY_MODE,
+        SWAP_AB,
+        BLOCK_SIZE_N,
+        BLOCK_SIZE_K,
         B_DESCRIPTOR_IS_2D=B_DESCRIPTOR_IS_2D,
     )
     w = w.to(a.dtype)
     if SCALE_MODE == "act":
         a = block_fp8_scaled_act(
-            a, bs_ptr, expert_id, offs_n, k_off, stride_bs_e, stride_bs_n, stride_bs_k, BLOCK_N, BLOCK_K,
+            a,
+            bs_ptr,
+            expert_id,
+            offs_n,
+            k_off,
+            stride_bs_e,
+            stride_bs_n,
+            stride_bs_k,
+            BLOCK_N,
+            BLOCK_K,
         )
     if SCALE_MODE == "acc":
         w_s = block_fp8_weight_scale_cols(
-            bs_ptr, expert_id, offs_n, k_off, stride_bs_e, stride_bs_n, stride_bs_k, BLOCK_N, BLOCK_K, GATE_SCALES,
+            bs_ptr,
+            expert_id,
+            offs_n,
+            k_off,
+            stride_bs_e,
+            stride_bs_n,
+            stride_bs_k,
+            BLOCK_N,
+            BLOCK_K,
+            GATE_SCALES,
         )
         return acc + plain_dot(tl.zeros_like(acc), a, w, SWAP_AB, K_SLICES) * w_s
     return plain_dot(acc, a, w, SWAP_AB, K_SLICES)
@@ -1118,9 +1279,16 @@ def fp8_dot(a, b, SWAP_AB: tl.constexpr, BLOCK_SIZE_K: tl.constexpr):
 
 @triton.jit
 def block_dynamic_dot(
-    acc, a, a_s, b, b_s,
-    block_k: tl.constexpr, SWAP_AB: tl.constexpr, USE_DOT_SCALED: tl.constexpr,
-    FAKE_BATCH: tl.constexpr = False, B_SCALE_UNIFORM: tl.constexpr = False,
+    acc,
+    a,
+    a_s,
+    b,
+    b_s,
+    block_k: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+    USE_DOT_SCALED: tl.constexpr,
+    FAKE_BATCH: tl.constexpr = False,
+    B_SCALE_UNIFORM: tl.constexpr = False,
     B_SCALE_GROUPS: tl.constexpr = 1,
 ):
     """Accumulate one block-dynamic (1x128/128x128) fp8 K-tile into ``acc``, oriented by

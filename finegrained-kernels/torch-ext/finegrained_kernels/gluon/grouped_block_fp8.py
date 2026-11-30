@@ -14,6 +14,7 @@ warp roles of TRT-LLM's batched GEMM.
 
 64-token MoE batch, B200, CUDA graphs, op times (Triton grouped crown in brackets): DeepSeek-V4-Base (UE8M0)
 gate_up 511 (550), down 252 (285); DeepSeek-V3 (fp32 scales) gate_up 1016 (1042), down 484 (512)."""
+
 import itertools
 from typing import List
 
@@ -21,23 +22,50 @@ import torch
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language.nvidia.blackwell import (TensorMemoryLayout, allocate_tensor_memory,
-                                                                 tcgen05_commit, tcgen05_mma)
+from triton.experimental.gluon.language.nvidia.blackwell import (
+    TensorMemoryLayout,
+    allocate_tensor_memory,
+    tcgen05_commit,
+    tcgen05_mma,
+)
 from triton.experimental.gluon.language.nvidia.hopper import mbarrier
 
 from .._ops import add_op_namespace_prefix
-from ..compat import (FP8_DTYPE, compile_time_only_triton_op, compile_time_only_triton_wrap, device_context,
-                      launches_skipped, sm_count, tl_dtype)
+from ..compat import (
+    FP8_DTYPE,
+    compile_time_only_triton_op,
+    compile_time_only_triton_wrap,
+    device_context,
+    launches_skipped,
+    sm_count,
+    tl_dtype,
+)
 from ..epilogue import glu
-from ..formats import (expert_weight_shape, gate_out_cols, resolve_output_dtype, routed_rows,
-                       tokens_per_expert_bucket, ue8m0_as_uint8)
+from ..formats import (
+    expert_weight_shape,
+    gate_out_cols,
+    resolve_output_dtype,
+    routed_rows,
+    tokens_per_expert_bucket,
+    ue8m0_as_uint8,
+)
 from ..loading.scales import decode_group_scale
 from ..pruners import require_moe_dims_aligned
 from ..quant import fp8_act_quant_block_dynamic, fp8_act_quant_inline
 from ..bayesian_autotuner import bayesian_autotune
-from .common import (TOKEN_TILES, barriers, destination_rows, grouped_loader, grouped_pre_hook, schedule_item,
-                     smem_fit_pruner, token_tile_descriptor, token_tile_schedule, token_tile_schedules,
-                     weight_descriptor)
+from .common import (
+    TOKEN_TILES,
+    barriers,
+    destination_rows,
+    grouped_loader,
+    grouped_pre_hook,
+    schedule_item,
+    smem_fit_pruner,
+    token_tile_descriptor,
+    token_tile_schedule,
+    token_tile_schedules,
+    weight_descriptor,
+)
 
 BLOCK_N = 128  # weight rows per item (the 128-row scale block)
 BLOCK_K = 128  # one scale block per K step
@@ -54,9 +82,25 @@ def _decode_act_scale(scale):
 
 
 @gluon.jit
-def _mma(w_bufs, u_bufs, a_bufs, gate_parts, up_parts, ready, slot_free, part_ready, part_free, n_items, k_tiles,
-         BN: gl.constexpr, BK: gl.constexpr, NS: gl.constexpr, NBUF: gl.constexpr, KSUB: gl.constexpr,
-         GATE: gl.constexpr):
+def _mma(
+    w_bufs,
+    u_bufs,
+    a_bufs,
+    gate_parts,
+    up_parts,
+    ready,
+    slot_free,
+    part_ready,
+    part_free,
+    n_items,
+    k_tiles,
+    BN: gl.constexpr,
+    BK: gl.constexpr,
+    NS: gl.constexpr,
+    NBUF: gl.constexpr,
+    KSUB: gl.constexpr,
+    GATE: gl.constexpr,
+):
     c = 0
     i = 0
     for it in range(gl.program_id(0), n_items, gl.num_programs(0)):
@@ -76,23 +120,59 @@ def _mma(w_bufs, u_bufs, a_bufs, gate_parts, up_parts, ready, slot_free, part_re
                     a = a_bufs.index(s).slice(sub * BK, BK, dim=1).permute((1, 0))
                     if GATE:  # one barrier covers both: tcgen05 completions are ordered
                         tcgen05_mma(w_all.slice(sub * BK, BK, dim=1), a, gate_parts.index(p), use_acc=False)
-                        tcgen05_mma(u_all.slice(sub * BK, BK, dim=1), a, up_parts.index(p), use_acc=False,
-                                    mbarriers=[part_ready.index(p)])
+                        tcgen05_mma(
+                            u_all.slice(sub * BK, BK, dim=1),
+                            a,
+                            up_parts.index(p),
+                            use_acc=False,
+                            mbarriers=[part_ready.index(p)],
+                        )
                     else:
-                        tcgen05_mma(w_all.slice(sub * BK, BK, dim=1), a, gate_parts.index(p), use_acc=False,
-                                    mbarriers=[part_ready.index(p)])
+                        tcgen05_mma(
+                            w_all.slice(sub * BK, BK, dim=1),
+                            a,
+                            gate_parts.index(p),
+                            use_acc=False,
+                            mbarriers=[part_ready.index(p)],
+                        )
             tcgen05_commit(slot_free.index(s))  # the stage's MMAs all read it
             c += 1
         i += 1
 
 
 @gluon.jit
-def _rescale_epilogue(gate_parts, up_parts, part_ready, part_free, As, Bs, C, Cs, GatherIdx, ScatterIdx, Schedule,
-                      n_items, k_tiles, stride_as_m, stride_bs_e, stride_bs_n, stride_c_m, stride_cs_m,
-                      NB: gl.constexpr, BN: gl.constexpr, BT: gl.constexpr, NBUF: gl.constexpr, GATE: gl.constexpr,
-                      ACT_FN: gl.constexpr, SWIGLU_ALPHA: gl.constexpr, SWIGLU_LIMIT: gl.constexpr,
-                      SIMULATE_UNFUSED: gl.constexpr, INTERMEDIATE_DTYPE: gl.constexpr, REQUANT: gl.constexpr,
-                      WG: gl.constexpr):
+def _rescale_epilogue(
+    gate_parts,
+    up_parts,
+    part_ready,
+    part_free,
+    As,
+    Bs,
+    C,
+    Cs,
+    GatherIdx,
+    ScatterIdx,
+    Schedule,
+    n_items,
+    k_tiles,
+    stride_as_m,
+    stride_bs_e,
+    stride_bs_n,
+    stride_c_m,
+    stride_cs_m,
+    NB: gl.constexpr,
+    BN: gl.constexpr,
+    BT: gl.constexpr,
+    NBUF: gl.constexpr,
+    GATE: gl.constexpr,
+    ACT_FN: gl.constexpr,
+    SWIGLU_ALPHA: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
+    SIMULATE_UNFUSED: gl.constexpr,
+    INTERMEDIATE_DTYPE: gl.constexpr,
+    REQUANT: gl.constexpr,
+    WG: gl.constexpr,
+):
     """Warpgroup ``WG`` (0 or 1) takes every other item of the CTA, so one item's GLU / requant / store overlaps the
     other warpgroup's rescale of the next item."""
     reg: gl.constexpr = gate_parts.index(0).get_reg_layout()
@@ -136,7 +216,11 @@ def _rescale_epilogue(gate_parts, up_parts, part_ready, part_free, As, Bs, C, Cs
                 acc_g = gl.fma(gate_parts.index(p).load(reg), (a_s * w_s)[None, :], acc_g)
             mbarrier.arrive(part_free.index(p))
             c += 1
-        out = glu(acc_g, acc_u, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE) if GATE else acc_g
+        out = (
+            glu(acc_g, acc_u, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE)
+            if GATE
+            else acc_g
+        )
         dst = destination_rows(ScatterIdx, rows, valid)
         c_ptrs = C + dst.to(gl.int64)[None, :] * stride_c_m + (nb * BN + nn)[:, None]
         if REQUANT:  # per-(row, 128-column block) FP8 scale over the tile's 128 rows, as the Triton epilogue
@@ -151,10 +235,14 @@ def _configs():
     """Token tile x K width per load x TMA ring depth x partials per rescale warpgroup x its register budget. A
     256-wide load (two 128-wide scale blocks) streams each weight row in 256-byte pieces."""
     return [
-        triton.Config(dict(BT=bt, BKL=bkl, NS=ns, NBUF=nbuf, RESCALE_REGS=regs), num_warps=4,
-                      pre_hook=grouped_pre_hook("a_desc", "w_desc", k_key="BKL"))
-        for bt, bkl, ns, nbuf, regs in itertools.product(TOKEN_TILES, (128, 256), (2, 3, 4, 5, 6, 8), (2, 3, 4),
-                                                         (152, 192, 232))
+        triton.Config(
+            dict(BT=bt, BKL=bkl, NS=ns, NBUF=nbuf, RESCALE_REGS=regs),
+            num_warps=4,
+            pre_hook=grouped_pre_hook("a_desc", "w_desc", k_key="BKL"),
+        )
+        for bt, bkl, ns, nbuf, regs in itertools.product(
+            TOKEN_TILES, (128, 256), (2, 3, 4, 5, 6, 8), (2, 3, 4), (152, 192, 232)
+        )
     ]
 
 
@@ -171,14 +259,41 @@ def _stage_bytes(kwargs, gate):
     prune_configs_by={"early_config_prune": smem_fit_pruner(_stage_bytes)},
 )
 @gluon.jit
-def block_fp8_grouped_kernel(w_desc, a_desc, As, Bs, C, Cs, GatherIdx, ScatterIdx, Schedules, schedule_stride, N, K,
-                             stride_as_m, stride_bs_e, stride_bs_n, stride_c_m, stride_cs_m,
-                             tokens_per_expert_bit_length, BN: gl.constexpr, BT: gl.constexpr,
-                             BK: gl.constexpr, BKL: gl.constexpr, NS: gl.constexpr, NBUF: gl.constexpr,
-                             GATE: gl.constexpr,
-                             ACT_FN: gl.constexpr, SWIGLU_ALPHA: gl.constexpr, SWIGLU_LIMIT: gl.constexpr,
-                             SIMULATE_UNFUSED: gl.constexpr, INTERMEDIATE_DTYPE: gl.constexpr, REQUANT: gl.constexpr,
-                             RESCALE_REGS: gl.constexpr, num_warps: gl.constexpr):
+def block_fp8_grouped_kernel(
+    w_desc,
+    a_desc,
+    As,
+    Bs,
+    C,
+    Cs,
+    GatherIdx,
+    ScatterIdx,
+    Schedules,
+    schedule_stride,
+    N,
+    K,
+    stride_as_m,
+    stride_bs_e,
+    stride_bs_n,
+    stride_c_m,
+    stride_cs_m,
+    tokens_per_expert_bit_length,
+    BN: gl.constexpr,
+    BT: gl.constexpr,
+    BK: gl.constexpr,
+    BKL: gl.constexpr,
+    NS: gl.constexpr,
+    NBUF: gl.constexpr,
+    GATE: gl.constexpr,
+    ACT_FN: gl.constexpr,
+    SWIGLU_ALPHA: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
+    SIMULATE_UNFUSED: gl.constexpr,
+    INTERMEDIATE_DTYPE: gl.constexpr,
+    REQUANT: gl.constexpr,
+    RESCALE_REGS: gl.constexpr,
+    num_warps: gl.constexpr,
+):
     Schedule = token_tile_schedule(Schedules, schedule_stride, BT)
     NB = gl.cdiv(N, BN)
     n_items = gl.load(Schedule) * NB
@@ -194,25 +309,148 @@ def block_fp8_grouped_kernel(w_desc, a_desc, As, Bs, C, Cs, GatherIdx, ScatterId
     slot_free = barriers(NS)
     part_ready = barriers(2 * NBUF)
     part_free = barriers(2 * NBUF)
-    gl.warp_specialize([
-        (_rescale_epilogue, (gate_parts, up_parts, part_ready, part_free, As, Bs, C, Cs, GatherIdx, ScatterIdx, Schedule,
-                             n_items, k_tiles, stride_as_m, stride_bs_e, stride_bs_n, stride_c_m, stride_cs_m, NB, BN,
-                             BT, NBUF, GATE, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
-                             REQUANT, 0)),
-        (_rescale_epilogue, (gate_parts, up_parts, part_ready, part_free, As, Bs, C, Cs, GatherIdx, ScatterIdx, Schedule,
-                             n_items, k_tiles, stride_as_m, stride_bs_e, stride_bs_n, stride_c_m, stride_cs_m, NB, BN,
-                             BT, NBUF, GATE, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
-                             REQUANT, 1)),
-        # each stage carries KSUB 128-wide K steps
-        (grouped_loader, (w_desc, a_desc, w_bufs, u_bufs, a_bufs, ready, slot_free, GatherIdx, Schedule, n_items,
-                          gl.cdiv(k_tiles, KSUB), NB, BN, BT, BKL, BKL, NS, GATE)),
-        (_mma, (w_bufs, u_bufs, a_bufs, gate_parts, up_parts, ready, slot_free, part_ready, part_free, n_items, k_tiles,
-                BN, BK, NS, NBUF, KSUB, GATE)),
-    ], [4, 1, 1], [RESCALE_REGS, 24, 24])
+    gl.warp_specialize(
+        [
+            (
+                _rescale_epilogue,
+                (
+                    gate_parts,
+                    up_parts,
+                    part_ready,
+                    part_free,
+                    As,
+                    Bs,
+                    C,
+                    Cs,
+                    GatherIdx,
+                    ScatterIdx,
+                    Schedule,
+                    n_items,
+                    k_tiles,
+                    stride_as_m,
+                    stride_bs_e,
+                    stride_bs_n,
+                    stride_c_m,
+                    stride_cs_m,
+                    NB,
+                    BN,
+                    BT,
+                    NBUF,
+                    GATE,
+                    ACT_FN,
+                    SWIGLU_ALPHA,
+                    SWIGLU_LIMIT,
+                    SIMULATE_UNFUSED,
+                    INTERMEDIATE_DTYPE,
+                    REQUANT,
+                    0,
+                ),
+            ),
+            (
+                _rescale_epilogue,
+                (
+                    gate_parts,
+                    up_parts,
+                    part_ready,
+                    part_free,
+                    As,
+                    Bs,
+                    C,
+                    Cs,
+                    GatherIdx,
+                    ScatterIdx,
+                    Schedule,
+                    n_items,
+                    k_tiles,
+                    stride_as_m,
+                    stride_bs_e,
+                    stride_bs_n,
+                    stride_c_m,
+                    stride_cs_m,
+                    NB,
+                    BN,
+                    BT,
+                    NBUF,
+                    GATE,
+                    ACT_FN,
+                    SWIGLU_ALPHA,
+                    SWIGLU_LIMIT,
+                    SIMULATE_UNFUSED,
+                    INTERMEDIATE_DTYPE,
+                    REQUANT,
+                    1,
+                ),
+            ),
+            # each stage carries KSUB 128-wide K steps
+            (
+                grouped_loader,
+                (
+                    w_desc,
+                    a_desc,
+                    w_bufs,
+                    u_bufs,
+                    a_bufs,
+                    ready,
+                    slot_free,
+                    GatherIdx,
+                    Schedule,
+                    n_items,
+                    gl.cdiv(k_tiles, KSUB),
+                    NB,
+                    BN,
+                    BT,
+                    BKL,
+                    BKL,
+                    NS,
+                    GATE,
+                ),
+            ),
+            (
+                _mma,
+                (
+                    w_bufs,
+                    u_bufs,
+                    a_bufs,
+                    gate_parts,
+                    up_parts,
+                    ready,
+                    slot_free,
+                    part_ready,
+                    part_free,
+                    n_items,
+                    k_tiles,
+                    BN,
+                    BK,
+                    NS,
+                    NBUF,
+                    KSUB,
+                    GATE,
+                ),
+            ),
+        ],
+        [4, 1, 1],
+        [RESCALE_REGS, 24, 24],
+    )
 
 
-def block_fp8_grouped_gluon(A, As, B, Bs, expert_start, C, Cs, N, gate, act_fn, swiglu_alpha, swiglu_limit,
-                            gather_idx, scatter_idx, simulate_unfused=False, intermediate_dtype=torch.bfloat16):
+def block_fp8_grouped_gluon(
+    A,
+    As,
+    B,
+    Bs,
+    expert_start,
+    C,
+    Cs,
+    N,
+    gate,
+    act_fn,
+    swiglu_alpha,
+    swiglu_limit,
+    gather_idx,
+    scatter_idx,
+    simulate_unfused=False,
+    intermediate_dtype=torch.bfloat16,
+):
     """Launch over E4M3 ``A`` + ``As`` (rows, K // 128), expert-sorted or read through ``gather_idx``, and the ``B``
     (E, 2N|N, K) stack with ``Bs`` (E, 2N|N // 128, K // 128). Writes ``C`` (and ``Cs`` when not None, the
     requantized intermediate's scales) at the sorted rows, or at ``scatter_idx`` when given."""
@@ -225,11 +463,33 @@ def block_fp8_grouped_gluon(A, As, B, Bs, expert_start, C, Cs, N, gate, act_fn, 
     schedules, schedule_stride = token_tile_schedules(expert_start, S)
     with device_context(A.device):
         compile_time_only_triton_wrap(block_fp8_grouped_kernel)[(sm_count(A.device.index),)](
-            w_desc, a_desc, As, Bs, C, Cs, gather_idx, scatter_idx, schedules, schedule_stride, N, K, As.stride(0),
-            Bs.stride(0), Bs.stride(1), C.stride(0), Cs.stride(0) if Cs is not None else 0,
-            tokens_per_expert_bucket(S, E), BN=BLOCK_N, BK=BLOCK_K, GATE=gate, ACT_FN=act_fn,
-            SWIGLU_ALPHA=swiglu_alpha, SWIGLU_LIMIT=swiglu_limit, SIMULATE_UNFUSED=simulate_unfused,
-            INTERMEDIATE_DTYPE=tl_dtype(intermediate_dtype), REQUANT=Cs is not None,
+            w_desc,
+            a_desc,
+            As,
+            Bs,
+            C,
+            Cs,
+            gather_idx,
+            scatter_idx,
+            schedules,
+            schedule_stride,
+            N,
+            K,
+            As.stride(0),
+            Bs.stride(0),
+            Bs.stride(1),
+            C.stride(0),
+            Cs.stride(0) if Cs is not None else 0,
+            tokens_per_expert_bucket(S, E),
+            BN=BLOCK_N,
+            BK=BLOCK_K,
+            GATE=gate,
+            ACT_FN=act_fn,
+            SWIGLU_ALPHA=swiglu_alpha,
+            SWIGLU_LIMIT=swiglu_limit,
+            SIMULATE_UNFUSED=simulate_unfused,
+            INTERMEDIATE_DTYPE=tl_dtype(intermediate_dtype),
+            REQUANT=Cs is not None,
         )
 
 
@@ -266,6 +526,22 @@ def w8a8_block_dynamic_fp8_matmul_grouped_gluon(
     else:
         C = A.new_empty(S, gate_out_cols(N, gate, act_fn), dtype=output_dtype)
         Cs = None
-    block_fp8_grouped_gluon(A, As, B, bs_u8, expert_start, C, Cs, N, gate, act_fn, swiglu_alpha, swiglu_limit, gather_idx,
-                            scatter_idx, simulate_unfused, output_dtype)
+    block_fp8_grouped_gluon(
+        A,
+        As,
+        B,
+        bs_u8,
+        expert_start,
+        C,
+        Cs,
+        N,
+        gate,
+        act_fn,
+        swiglu_alpha,
+        swiglu_limit,
+        gather_idx,
+        scatter_idx,
+        simulate_unfused,
+        output_dtype,
+    )
     return [C, Cs] if quantize_output else [C]

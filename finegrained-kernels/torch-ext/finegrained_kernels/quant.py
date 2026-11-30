@@ -21,7 +21,19 @@ from .bayesian_autotuner import bayesian_autotune
 from .path_autotuner import path_autotune
 from .formats import global_scale_stride, is_per_expert_global, normalize_global_scale
 from ._ops import add_op_namespace_prefix
-from .compat import FP8_DTYPE, MX_SCALE_GROUP_K, NVFP4_SCALE_GROUP_K, compile_time_only_triton_op, compile_time_only_triton_wrap, device_context, is_blackwell, is_sm10x, pdl_launch_kwargs, sm_count, FP8_MAX
+from .compat import (
+    FP8_DTYPE,
+    MX_SCALE_GROUP_K,
+    NVFP4_SCALE_GROUP_K,
+    compile_time_only_triton_op,
+    compile_time_only_triton_wrap,
+    device_context,
+    is_blackwell,
+    is_sm10x,
+    pdl_launch_kwargs,
+    sm_count,
+    FP8_MAX,
+)
 from .ptx import e2m1x2_to_bf16x2, e2m1x2_to_e4m3x2, f32x2_to_e2m1x2
 from .swizzle import swizzle_store_block
 from .scheduling import build_tile_layout, resolve_tile_inline
@@ -32,7 +44,8 @@ from .scheduling import build_tile_layout, resolve_tile_inline
 @triton.jit
 def quantize_calibrated_act(vals, scale, OUT_DTYPE: tl.constexpr):
     """Static per-tensor activation quantization against a calibrated ``scale``, bit for bit with ModelOpt's input
-    quantizer: ``vals / scale`` (a true divide; a reciprocal multiply rounds differently), clamped to the target's range,
+    quantizer: ``vals / scale`` (a true divide; a reciprocal multiply rounds differently), clamped to the target's
+    range,
     then INT8 rounded half-to-even (negative half-way values included; a cast would truncate) or saturating E4M3."""
     value = vals.to(tl.float32) / scale
     if OUT_DTYPE == tl.int8:
@@ -47,9 +60,7 @@ def quantize_calibrated_act(vals, scale, OUT_DTYPE: tl.constexpr):
 
 
 @triton.jit
-def fp8_act_quant_inline(
-    a_raw, TRANSPOSED: tl.constexpr = False, UE8M0: tl.constexpr = False
-):
+def fp8_act_quant_inline(a_raw, TRANSPOSED: tl.constexpr = False, UE8M0: tl.constexpr = False):
     """Inline FP8 (E4M3) activation quant for the W8A8 block-scale path.
 
     Per-token amax → fp32 scale ``amax/448`` (floored at 1e-12 against zero rows)
@@ -133,9 +144,7 @@ def mx_act_quant_inline(
       scale before the E2M1 grid — returns ``((M, K//2) uint8, (M, K // SCALE_GROUP_K) E4M3)``.
 
     Only the taken format arm compiles."""
-    a_groups = tl.reshape(
-        a_raw, (BLOCK_SIZE_M, BLOCK_SIZE_K // SCALE_GROUP_K, SCALE_GROUP_K)
-    )
+    a_groups = tl.reshape(a_raw, (BLOCK_SIZE_M, BLOCK_SIZE_K // SCALE_GROUP_K, SCALE_GROUP_K))
     amax = tl.max(tl.abs(a_groups), axis=2)
     if FORMAT == "nvfp4":
         # E4M3 scale (amax/6 rounded to E4M3, NOT a power of two); values divide by the
@@ -212,9 +221,9 @@ def e2m1_to_bf16(b_packed):
         paired = tl.trans(tl.join(lo, hi), 0, 2, 1)
         return tl.reshape(paired, (2 * b_packed.shape[0], b_packed.shape[1])).to(tl.bfloat16, bitcast=True)
     lo = _e2m1_code_to_bf16_bits(b_packed & 0xF)  # [R, C] int32 (bf16 bits)
-    hi = _e2m1_code_to_bf16_bits(b_packed >> 4)   # [R, C]
-    paired = tl.join(lo, hi)                       # [R, C, 2]  (pair in last dim)
-    paired = tl.trans(paired, 0, 2, 1)             # [R, 2, C]  (pair adjacent in row dim)
+    hi = _e2m1_code_to_bf16_bits(b_packed >> 4)  # [R, C]
+    paired = tl.join(lo, hi)  # [R, C, 2]  (pair in last dim)
+    paired = tl.trans(paired, 0, 2, 1)  # [R, 2, C]  (pair adjacent in row dim)
     out = tl.reshape(paired, (2 * b_packed.shape[0], b_packed.shape[1]))  # [2R, C]
     return out.to(tl.uint16).to(tl.bfloat16, bitcast=True)
 
@@ -230,9 +239,7 @@ def e2m1_cols_to_bf16(packed):
         lo = (pair & 0xFFFF).to(tl.uint16)
         hi = (pair >> 16).to(tl.uint16)
         return tl.interleave(lo, hi).to(tl.bfloat16, bitcast=True)
-    bits = tl.interleave(
-        _e2m1_code_to_bf16_bits(packed & 0xF), _e2m1_code_to_bf16_bits(packed >> 4)
-    )
+    bits = tl.interleave(_e2m1_code_to_bf16_bits(packed & 0xF), _e2m1_code_to_bf16_bits(packed >> 4))
     return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
 
 
@@ -249,9 +256,7 @@ def e2m1_cols_to_f32(packed):
         lo = (pair << 16).to(tl.float32, bitcast=True)
         hi = (pair & 0xFFFF0000).to(tl.float32, bitcast=True)
         return tl.interleave(lo, hi)
-    bits = tl.interleave(
-        _e2m1_code_to_bf16_bits(packed & 0xF), _e2m1_code_to_bf16_bits(packed >> 4)
-    )
+    bits = tl.interleave(_e2m1_code_to_bf16_bits(packed & 0xF), _e2m1_code_to_bf16_bits(packed >> 4))
     return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
 
 
@@ -266,9 +271,7 @@ def e2m1_cols_to_e4m3(packed):
         pair = e2m1x2_to_e4m3x2(packed)
         bits = tl.interleave(pair & 0xFF, pair >> 8)
     else:
-        bits = tl.interleave(
-            _e2m1_code_to_e4m3_bits(packed & 0xF), _e2m1_code_to_e4m3_bits(packed >> 4)
-        )
+        bits = tl.interleave(_e2m1_code_to_e4m3_bits(packed & 0xF), _e2m1_code_to_e4m3_bits(packed >> 4))
     return bits.to(tl.uint8).to(tl.float8e4nv, bitcast=True)
 
 
@@ -417,10 +420,14 @@ def _mx_act_quant_kernel(
     GatherIdx,  # (S,) int32 row -> source row of X (grouped: sorted position); None = the row itself
     ExpertStart,  # (NUM_EXPERTS_POW2 + 1,) int32 cumulative sorted-row starts; read iff GROUPED
     GlobalScale,  # fp32 NVFP4 second-level global, per tensor or per expert; None ⇒ single-level (arm folds out)
-    GlobalIdx,  # (T,) row -> expert map, for a per-expert global on the DENSE grid (the batched op's own expert_ids); None on the grouped grid, whose tiles carry an expert
+    # (T,) row -> expert map, for a per-expert global on the DENSE grid (the batched op's own expert_ids); None on
+    # the grouped grid, whose tiles carry an expert
+    GlobalIdx,
     ScaleRows,  # (T, SCALE_ROWS) dense row -> its rows of the swizzled scale tiles (-1 skips); None = the row itself
     stride_global,  # expert stride of GlobalScale (0 broadcasts a scalar)
-    last_global,  # index of GlobalScale's last entry — GlobalIdx is clamped to [0, last_global]: an EP sentinel row names an off-rank expert (masked out of the GEMM, so any in-range global serves it)
+    # index of GlobalScale's last entry — GlobalIdx is clamped to [0, last_global]: an EP sentinel row names an
+    # off-rank expert (masked out of the GEMM, so any in-range global serves it)
+    last_global,
     stride_x_t,
     stride_x_k,
     T,
@@ -433,7 +440,8 @@ def _mx_act_quant_kernel(
     SWIZZLED: tl.constexpr = False,
     GROUPED: tl.constexpr = True,  # grid: expert-sorted tiles (True) vs plain dense rows (False)
     NUM_EXPERTS_POW2: tl.constexpr = 1,  # always passed explicitly; see the dense launch
-    SCALE_ROWS: tl.constexpr = 1,  # ScaleRows entries per row: top_k when a token's scales serve each of its routed rows
+    # ScaleRows entries per row: top_k when a token's scales serve each of its routed rows
+    SCALE_ROWS: tl.constexpr = 1,
     BLOCK_K: tl.constexpr = 32,
     BLOCK_T: tl.constexpr = 32,
     PDL: tl.constexpr = False,
@@ -522,13 +530,21 @@ def _mx_act_quant_kernel(
             )
     elif SWIZZLED:
         store_mx_act_scales(
-            S, SOut, so, s, row_mask, kb, T, K, SCALE_GROUP_K, BLOCK_K, True,
+            S,
+            SOut,
+            so,
+            s,
+            row_mask,
+            kb,
+            T,
+            K,
+            SCALE_GROUP_K,
+            BLOCK_K,
+            True,
             "none" if GROUPED else "blocks",
         )
     else:
-        store_mx_act_scales(
-            S, SOut, out_row, s, row_mask, kb, T, K, SCALE_GROUP_K, BLOCK_K, False, "rows"
-        )
+        store_mx_act_scales(S, SOut, out_row, s, row_mask, kb, T, K, SCALE_GROUP_K, BLOCK_K, False, "rows")
 
 
 def mx_act_quant_grouped(
@@ -558,14 +574,10 @@ def mx_act_quant_grouped(
     S = gather_idx.numel() if gather_idx is not None else T
     n_m_tiles = S // 128 + E
     packed = activation_format != "mxfp8"
-    y = torch.empty(
-        T, K // 2 if packed else K, device=x.device, dtype=torch.uint8 if packed else FP8_DTYPE
-    )
+    y = torch.empty(T, K // 2 if packed else K, device=x.device, dtype=torch.uint8 if packed else FP8_DTYPE)
     scales = _empty_act_scales(T, K // scale_group, swizzled, scale_dtype, x.device, n_m_tiles)
     with device_context(x.device):
-        compile_time_only_triton_wrap(_mx_act_quant_kernel)[
-            lambda META: (n_m_tiles, K // META["BLOCK_K"])
-        ](
+        compile_time_only_triton_wrap(_mx_act_quant_kernel)[lambda META: (n_m_tiles, K // META["BLOCK_K"])](
             x,
             None,  # PreQuantScale
             y,
@@ -598,7 +610,13 @@ ROUTED_ROW_MAP_BLOCK = 32
 
 @triton.jit
 def _routed_row_map_kernel(
-    ExpertStart, RowExpert, ScaleRows, ScatterIdx, S, NUM_EXPERTS_POW2: tl.constexpr, BLOCK: tl.constexpr,
+    ExpertStart,
+    RowExpert,
+    ScaleRows,
+    ScatterIdx,
+    S,
+    NUM_EXPERTS_POW2: tl.constexpr,
+    BLOCK: tl.constexpr,
     PDL: tl.constexpr = False,
 ):
     """For each routed row (expert-sorted): its expert and its row in the grouped GEMM's padded
@@ -654,8 +672,14 @@ def mx_act_quant_routed_rows(
     scale_rows = torch.empty(S, device=x.device, dtype=torch.int32) if store_swizzled else None
     with device_context(x.device):
         compile_time_only_triton_wrap(_routed_row_map_kernel)[(triton.cdiv(S, ROUTED_ROW_MAP_BLOCK),)](
-            expert_start, row_expert, scale_rows, None, S,
-            NUM_EXPERTS_POW2=E, BLOCK=ROUTED_ROW_MAP_BLOCK, **pdl_launch_kwargs(),
+            expert_start,
+            row_expert,
+            scale_rows,
+            None,
+            S,
+            NUM_EXPERTS_POW2=E,
+            BLOCK=ROUTED_ROW_MAP_BLOCK,
+            **pdl_launch_kwargs(),
         )
         compile_time_only_triton_wrap(_mx_act_quant_kernel)[
             lambda META: (triton.cdiv(S, META["BLOCK_T"]), K // META["BLOCK_K"])
@@ -715,8 +739,14 @@ def mx_act_quant_routed_scales(
     scale_rows = torch.empty(S, device=x.device, dtype=torch.int32)  # (T, top_k)
     with device_context(x.device):
         compile_time_only_triton_wrap(_routed_row_map_kernel)[(triton.cdiv(S, ROUTED_ROW_MAP_BLOCK),)](
-            expert_start, None, scale_rows, scatter_idx, S,
-            NUM_EXPERTS_POW2=E, BLOCK=ROUTED_ROW_MAP_BLOCK, **pdl_launch_kwargs(),
+            expert_start,
+            None,
+            scale_rows,
+            scatter_idx,
+            S,
+            NUM_EXPERTS_POW2=E,
+            BLOCK=ROUTED_ROW_MAP_BLOCK,
+            **pdl_launch_kwargs(),
         )
         compile_time_only_triton_wrap(_mx_act_quant_kernel)[
             lambda META: (triton.cdiv(T, META["BLOCK_T"]), K // META["BLOCK_K"])
@@ -765,14 +795,10 @@ def _swizzle_grouped_scales_kernel(
     ``ExpertStart`` (``build_tile_layout``), so no torch index build. One 128x4 block per
     (M-tile, col-block): inverse of ``load_swizzled_scale``. Padding rows write quantized-zero
     scales (the GEMM masks those rows)."""
-    exp_start, freqs, tile_start_excl, total_m_tiles, e_offs = build_tile_layout(
-        ExpertStart, NUM_EXPERTS_POW2, 128
-    )
+    exp_start, freqs, tile_start_excl, total_m_tiles, e_offs = build_tile_layout(ExpertStart, NUM_EXPERTS_POW2, 128)
     pid_m = tl.program_id(0)
     cb = tl.program_id(1)
-    _, sorted_idx, row_mask = resolve_tile_inline(
-        pid_m, exp_start, freqs, tile_start_excl, e_offs, 128
-    )
+    _, sorted_idx, row_mask = resolve_tile_inline(pid_m, exp_start, freqs, tile_start_excl, e_offs, 128)
     if GatherIdx is not None:
         src = tl.load(GatherIdx + sorted_idx, mask=row_mask, other=0)
     else:
@@ -829,8 +855,9 @@ def row_padded_empty(rows: int, cols: int, row_multiple: int, dtype: torch.dtype
     return torch.empty(padded * cols, device=device, dtype=dtype)[: rows * cols].view(rows, cols)
 
 
-def _empty_act_scales(rows: int, groups: int, swizzled: bool, dtype: torch.dtype, device,
-                      row_tiles: int | None = None) -> torch.Tensor:
+def _empty_act_scales(
+    rows: int, groups: int, swizzled: bool, dtype: torch.dtype, device, row_tiles: int | None = None
+) -> torch.Tensor:
     """An empty activation group-scale buffer: the ``(1, row_tiles, cdiv(groups, 4), 2, 256)`` SWIZZLE_32_4_4 tiles
     (``row_tiles`` ``None``: ``cdiv(rows, 128)``), or row-major ``(rows, groups)``."""
     if swizzled:
@@ -898,7 +925,14 @@ def nvfp4_act_quant(
     ``None`` = single-level (``g_a = 1``). ``swizzled=True`` emits the scale directly in
     SWIZZLE_32_4_4 for the tcgen05 fast path."""
     return _launch_act_quant(
-        x, "nvfp4", NVFP4_SCALE_GROUP_K, torch.float8_e4m3fn, swizzled, global_scale, expert_index, gather_idx,
+        x,
+        "nvfp4",
+        NVFP4_SCALE_GROUP_K,
+        torch.float8_e4m3fn,
+        swizzled,
+        global_scale,
+        expert_index,
+        gather_idx,
         row_multiple=row_multiple,
     )
 
@@ -907,30 +941,59 @@ def _svdquant_pruner(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     configs = [c for c in configs if args["K"] % c.kwargs["BLOCK_K"] == 0]
     # One K tile per split cannot amortize padded MMA setup for a rank-32 decode matvec.
-    single_tile_decode = (args["M"] == 1 and args["RANK"] == 32 and args["Y"] is not None
-                          and args["K"] <= args["SPLIT_K"] * max((c.kwargs["BLOCK_K"] for c in configs), default=0))
-    return [c for c in configs if (c.kwargs["BLOCK_M"] > 1 or args["M"] <= 16)
-            and not (c.kwargs["BLOCK_M"] == 1 and c.kwargs["SWAP_AB"])
-            and (not single_tile_decode or c.kwargs["BLOCK_M"] == 1)]
+    single_tile_decode = (
+        args["M"] == 1
+        and args["RANK"] == 32
+        and args["Y"] is not None
+        and args["K"] <= args["SPLIT_K"] * max((c.kwargs["BLOCK_K"] for c in configs), default=0)
+    )
+    return [
+        c
+        for c in configs
+        if (c.kwargs["BLOCK_M"] > 1 or args["M"] <= 16)
+        and not (c.kwargs["BLOCK_M"] == 1 and c.kwargs["SWAP_AB"])
+        and (not single_tile_decode or c.kwargs["BLOCK_M"] == 1)
+    ]
 
 
 @bayesian_autotune(
-    [triton.Config({"BLOCK_M": bm, "BLOCK_K": bk, "SWAP_AB": swap}, num_warps=w, num_stages=s)
-     for bm in (1, 16, 32, 64, 128) for bk in (64, 128, 256, 512) for w in (4, 8) for s in (1, 3, 4)
-     for swap in (False, True)],
+    [
+        triton.Config({"BLOCK_M": bm, "BLOCK_K": bk, "SWAP_AB": swap}, num_warps=w, num_stages=s)
+        for bm in (1, 16, 32, 64, 128)
+        for bk in (64, 128, 256, 512)
+        for w in (4, 8)
+        for s in (1, 3, 4)
+        for swap in (False, True)
+    ],
     ["K", "RANK", "m_bucket", "SPLIT_K", "SWIZZLED"],
     n_trials=100,
     prune_configs_by={"early_config_prune": _svdquant_pruner},
 )
 @triton.jit
 def _svdquant_act_quant_kernel(
-    X, PreQuantScale, GlobalScale,
+    X,
+    PreQuantScale,
+    GlobalScale,
     LoraA,
-    Y, S, SOut, Down, Partials,
-    M, m_bucket,
-    stride_x_m, stride_x_k, stride_la_r, stride_la_k,
-    K: tl.constexpr, SCALE_GROUP_K: tl.constexpr, RANK: tl.constexpr, SPLIT_K: tl.constexpr, SWIZZLED: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr, SWAP_AB: tl.constexpr,
+    Y,
+    S,
+    SOut,
+    Down,
+    Partials,
+    M,
+    m_bucket,
+    stride_x_m,
+    stride_x_k,
+    stride_la_r,
+    stride_la_k,
+    K: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
+    RANK: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    SWIZZLED: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SWAP_AB: tl.constexpr,
 ):
     """BF16 LoRA-down with optional fused NVFP4 quantization of the smoothed input."""
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -944,12 +1007,12 @@ def _svdquant_act_quant_kernel(
         global_scale = tl.load(GlobalScale)
     for kb in range(split, K // BLOCK_K, SPLIT_K):
         cols = kb * BLOCK_K + tl.arange(0, BLOCK_K)
-        x = tl.load(X + rows[:, None] * stride_x_m + cols[None, :] * stride_x_k,
-                    mask=rows[:, None] < M, other=0)
+        x = tl.load(X + rows[:, None] * stride_x_m + cols[None, :] * stride_x_k, mask=rows[:, None] < M, other=0)
         if PreQuantScale is not None:
             x = (x.to(tl.float32) * tl.load(PreQuantScale + cols)[None, :]).to(X.dtype.element_ty)
-        w = tl.load(LoraA + rank[:, None] * stride_la_r + cols[None, :] * stride_la_k,
-                    mask=rank[:, None] < RANK, other=0)
+        w = tl.load(
+            LoraA + rank[:, None] * stride_la_r + cols[None, :] * stride_la_k, mask=rank[:, None] < RANK, other=0
+        )
         if BLOCK_M == 1:
             acc += tl.sum(x.to(tl.float32)[:, None, :] * w.to(tl.float32)[None, :, :], 2)
         elif SWAP_AB:
@@ -963,8 +1026,7 @@ def _svdquant_act_quant_kernel(
             y, scales = mx_act_quant_inline(normalized, BLOCK_M, BLOCK_K, SCALE_GROUP_K, "nvfp4")
             packed_cols = kb * (BLOCK_K // 2) + tl.arange(0, BLOCK_K // 2)
             tl.store(Y + rows[:, None] * (K // 2) + packed_cols[None, :], y, mask=rows[:, None] < M)
-            store_mx_act_scales(S, SOut, rows, scales, rows < M, kb, M, K,
-                                SCALE_GROUP_K, BLOCK_K, SWIZZLED, "rows")
+            store_mx_act_scales(S, SOut, rows, scales, rows < M, kb, M, K, SCALE_GROUP_K, BLOCK_K, SWIZZLED, "rows")
     if SWAP_AB:
         acc = tl.trans(acc)
     mask = (rows[:, None] < M) & (rank[None, :] < RANK)
@@ -978,8 +1040,11 @@ def _svdquant_act_quant_kernel(
 def _svdquant_down_reduce_kernel(Partials, Down, M, RANK: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     splits = tl.arange(0, triton.next_power_of_2(SPLIT_K))
-    parts = tl.load(Partials + splits[:, None] * M * RANK + offsets[None, :],
-                    mask=(splits[:, None] < SPLIT_K) & (offsets[None, :] < M * RANK), other=0)
+    parts = tl.load(
+        Partials + splits[:, None] * M * RANK + offsets[None, :],
+        mask=(splits[:, None] < SPLIT_K) & (offsets[None, :] < M * RANK),
+        other=0,
+    )
     tl.store(Down + offsets, tl.sum(parts, 0), mask=offsets < M * RANK)
 
 
@@ -990,12 +1055,20 @@ def svdquant_act_quant(x, lora_a, pre_quant_scale, global_scale, swizzled):
     K, rank = x.shape[-1], lora_a.shape[0]
     x = x.reshape(-1, K)
     M = x.shape[0]
-    separate_quant = M > 1 and svdquant_act_quant.paths.choose(
-        (K, rank, M.bit_length(), swizzled, pre_quant_scale is None)) == "separate"
+    separate_quant = (
+        M > 1
+        and svdquant_act_quant.paths.choose((K, rank, M.bit_length(), swizzled, pre_quant_scale is None)) == "separate"
+    )
     if separate_quant:
         values, scales = _launch_act_quant(
-            x, "nvfp4", NVFP4_SCALE_GROUP_K, torch.float8_e4m3fn,
-            swizzled, global_scale, pre_quant_scale=pre_quant_scale)
+            x,
+            "nvfp4",
+            NVFP4_SCALE_GROUP_K,
+            torch.float8_e4m3fn,
+            swizzled,
+            global_scale,
+            pre_quant_scale=pre_quant_scale,
+        )
     else:
         values = torch.empty(M, K // 2, device=x.device, dtype=torch.int8)
         scales = _empty_act_scales(M, K // NVFP4_SCALE_GROUP_K, swizzled, torch.float8_e4m3fn, x.device)
@@ -1003,15 +1076,40 @@ def svdquant_act_quant(x, lora_a, pre_quant_scale, global_scale, swizzled):
     down = torch.empty(M, rank, device=x.device, dtype=x.dtype) if M > 1 or split_k == 1 else None
     partials = torch.empty(split_k, M, rank, device=x.device, dtype=torch.float32) if split_k > 1 else None
     with device_context(x.device):
-        compile_time_only_triton_wrap(_svdquant_act_quant_kernel)[lambda meta: (triton.cdiv(M, meta["BLOCK_M"]), split_k)](
-            x, pre_quant_scale, global_scale, lora_a, None if separate_quant else values,
-            None if separate_quant or swizzled else scales, scales if swizzled and not separate_quant else None, down, partials,
-            M, int(M).bit_length(), x.stride(0), x.stride(1), lora_a.stride(0), lora_a.stride(1),
-            K=K, SCALE_GROUP_K=NVFP4_SCALE_GROUP_K, RANK=rank, SPLIT_K=split_k, SWIZZLED=swizzled,
+
+        def grid(meta):
+            return triton.cdiv(M, meta["BLOCK_M"]), split_k
+
+        compile_time_only_triton_wrap(_svdquant_act_quant_kernel)[grid](
+            x,
+            pre_quant_scale,
+            global_scale,
+            lora_a,
+            None if separate_quant else values,
+            None if separate_quant or swizzled else scales,
+            scales if swizzled and not separate_quant else None,
+            down,
+            partials,
+            M,
+            int(M).bit_length(),
+            x.stride(0),
+            x.stride(1),
+            lora_a.stride(0),
+            lora_a.stride(1),
+            K=K,
+            SCALE_GROUP_K=NVFP4_SCALE_GROUP_K,
+            RANK=rank,
+            SPLIT_K=split_k,
+            SWIZZLED=swizzled,
         )
         if split_k > 1 and M > 1:
             compile_time_only_triton_wrap(_svdquant_down_reduce_kernel)[(triton.cdiv(M * rank, 128),)](
-                partials, down, M, RANK=rank, SPLIT_K=split_k, BLOCK=128,
+                partials,
+                down,
+                M,
+                RANK=rank,
+                SPLIT_K=split_k,
+                BLOCK=128,
             )
     return values, scales, partials if M == 1 and split_k > 1 else down
 
@@ -1046,8 +1144,16 @@ MX_ACT_QUANT = {
 
 
 def _launch_act_quant(
-    x, activation_format, scale_group, scale_dtype, swizzled=False, global_scale=None,
-    expert_index=None, gather_idx=None, pre_quant_scale=None, row_multiple=1,
+    x,
+    activation_format,
+    scale_group,
+    scale_dtype,
+    swizzled=False,
+    global_scale=None,
+    expert_index=None,
+    gather_idx=None,
+    pre_quant_scale=None,
+    row_multiple=1,
 ):
     """One-pass activation quant for every format (``mxfp8`` = E4M3 values, else packed E2M1) and
     both scale layouts. ``swizzled=True`` writes the scale straight into the SWIZZLE_32_4_4 buffer
@@ -1063,12 +1169,8 @@ def _launch_act_quant(
     packed = activation_format != "mxfp8"
     per_expert = is_per_expert_global(global_scale)
     if packed:
-        assert K % (2 * scale_group) == 0, (
-            f"K (={K}) must be a multiple of {2 * scale_group} to pack E2M1 pairs"
-        )
-    values = row_padded_empty(
-        T, K // 2 if packed else K, row_multiple, torch.uint8 if packed else FP8_DTYPE, x.device
-    )
+        assert K % (2 * scale_group) == 0, f"K (={K}) must be a multiple of {2 * scale_group} to pack E2M1 pairs"
+    values = row_padded_empty(T, K // 2 if packed else K, row_multiple, torch.uint8 if packed else FP8_DTYPE, x.device)
     scales = _empty_act_scales(T, K // scale_group, swizzled, scale_dtype, x.device)
     with device_context(x.device):
         compile_time_only_triton_wrap(_mx_act_quant_kernel)[
@@ -1105,11 +1207,7 @@ def _launch_act_quant(
 
 
 @bayesian_autotune(
-    [
-        triton.Config({"BLOCK_T": bt}, num_warps=w)
-        for bt in (16, 32, 64, 128)
-        for w in (1, 2, 4, 8)
-    ],
+    [triton.Config({"BLOCK_T": bt}, num_warps=w) for bt in (16, 32, 64, 128) for w in (1, 2, 4, 8)],
     ["K", "BLOCK_K", "t_bucket", "SWIZZLED"],
     n_trials=100,
 )
@@ -1166,15 +1264,29 @@ def _fp8_act_quant_block_dynamic_kernel(
         gdc_launch_dependents()
     if SWIZZLED:
         store_mx_act_scales(
-            None, S, rows, tl.broadcast_to(s[:, None], (BLOCK_T, BLOCK_K // 32)), row_mask, kb, T, K,
-            32, BLOCK_K, True, "blocks",
+            None,
+            S,
+            rows,
+            tl.broadcast_to(s[:, None], (BLOCK_T, BLOCK_K // 32)),
+            row_mask,
+            kb,
+            T,
+            K,
+            32,
+            BLOCK_K,
+            True,
+            "blocks",
         )
     else:
         tl.store(S + rows * (K // BLOCK_K) + kb, s, mask=row_mask)
 
 
 def fp8_act_quant_block_dynamic(
-    x: torch.Tensor, block_k: int, use_ue8m0: bool = False, row_multiple: int = 1, swizzled: bool = False,
+    x: torch.Tensor,
+    block_k: int,
+    use_ue8m0: bool = False,
+    row_multiple: int = 1,
+    swizzled: bool = False,
     zero: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``(T, K)`` activations to block-FP8 once (E4M3 + per-``block_k`` scales)
@@ -1201,8 +1313,19 @@ def fp8_act_quant_block_dynamic(
 
     with device_context(x.device):
         compile_time_only_triton_wrap(_fp8_act_quant_block_dynamic_kernel)[grid](
-            x, y, s, zero, 0 if zero is None else zero.numel(), x.stride(0), x.stride(1), T, T.bit_length(),
-            K=K, BLOCK_K=block_k, UE8M0=use_ue8m0, SWIZZLED=swizzled,
+            x,
+            y,
+            s,
+            zero,
+            0 if zero is None else zero.numel(),
+            x.stride(0),
+            x.stride(1),
+            T,
+            T.bit_length(),
+            K=K,
+            BLOCK_K=block_k,
+            UE8M0=use_ue8m0,
+            SWIZZLED=swizzled,
             **pdl_launch_kwargs(),
         )
     return y, s
@@ -1213,7 +1336,13 @@ def fp8_act_quant_block_dynamic(
 
 @triton.jit
 def _fp8_act_quant_kernel(
-    x_ptr, y_ptr, s_ptr, stride_xm, blocks_per_row, BLOCK_SIZE: tl.constexpr, PADDED_BLOCK: tl.constexpr,
+    x_ptr,
+    y_ptr,
+    s_ptr,
+    stride_xm,
+    blocks_per_row,
+    BLOCK_SIZE: tl.constexpr,
+    PADDED_BLOCK: tl.constexpr,
     AMAX_UPPER_BOUND: tl.constexpr = None,
     PDL: tl.constexpr = False,
 ):
@@ -1289,8 +1418,7 @@ def tensor_wide_act_operands(
         return A, As, As.stride(0), 0
     As = As.reshape(-1).float()
     assert As.numel() in (1, num_experts), (
-        f"a calibrated activation scale is one value, or one per expert where the op routes; "
-        f"got {As.numel()}"
+        f"a calibrated activation scale is one value, or one per expert where the op routes; got {As.numel()}"
     )
     if As.numel() == 1:
         return quantize_rows_static(A, As), As, 0, 0
@@ -1314,9 +1442,19 @@ def _static_row_scale(S, ExpertStart, row, stride_s, NUM_EXPERTS: tl.constexpr, 
 
 @triton.jit
 def _fp8_quant_static_kernel(
-    X, Y, S, GatherIdx, ExpertStart, stride_x_m, stride_y_m, stride_s, K,
-    NUM_EXPERTS: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
-    GATHER: tl.constexpr, PER_EXPERT: tl.constexpr,
+    X,
+    Y,
+    S,
+    GatherIdx,
+    ExpertStart,
+    stride_x_m,
+    stride_y_m,
+    stride_s,
+    K,
+    NUM_EXPERTS: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GATHER: tl.constexpr,
+    PER_EXPERT: tl.constexpr,
 ):
     """One row tile against a PROVIDED scale: gather, divide in fp32, store E4M3. The fp32
     divide is the in-register static arm's arithmetic, so both forms of ``A`` round alike.
@@ -1342,10 +1480,19 @@ def quantize_rows_static(A, scales, gather_idx=None, expert_start=None, num_expe
     block_k = min(triton.next_power_of_2(K), 1024)
     with device_context(A.device):
         compile_time_only_triton_wrap(_fp8_quant_static_kernel)[(rows, triton.cdiv(K, block_k))](
-            A, y, scales, gather_idx, expert_start,
-            A.stride(0), y.stride(0), 0 if scales.numel() == 1 else scales.stride(0), K,
-            NUM_EXPERTS=num_experts or 1, BLOCK_SIZE_K=block_k,
-            GATHER=gather_idx is not None, PER_EXPERT=expert_start is not None,
+            A,
+            y,
+            scales,
+            gather_idx,
+            expert_start,
+            A.stride(0),
+            y.stride(0),
+            0 if scales.numel() == 1 else scales.stride(0),
+            K,
+            NUM_EXPERTS=num_experts or 1,
+            BLOCK_SIZE_K=block_k,
+            GATHER=gather_idx is not None,
+            PER_EXPERT=expert_start is not None,
         )
     return y
 
@@ -1443,9 +1590,7 @@ def _repack_int4_kernel(
         q = (src >> (4 * (src_k % 8))[:, None]) & 0xF
     # the kernels' interleaved word (interleave_int_words): K offset j of the word in nibble j // 2 + 4 * (j % 2)
     j = tl.arange(0, 8)
-    words = tl.sum(
-        q.reshape(BLOCK_SIZE_K // 8, 8, BLOCK_SIZE_N) << (4 * (j // 2 + 4 * (j % 2)))[None, :, None], axis=1
-    )
+    words = tl.sum(q.reshape(BLOCK_SIZE_K // 8, 8, BLOCK_SIZE_N) << (4 * (j // 2 + 4 * (j % 2)))[None, :, None], axis=1)
     offs_w = pid_k * (BLOCK_SIZE_K // 8) + tl.arange(0, BLOCK_SIZE_K // 8)
     K_WORDS = tl.num_programs(1) * (BLOCK_SIZE_K // 8)
     tl.store(W + offs_n[None, :] * K_WORDS + offs_w[:, None], words, mask=n_mask)
@@ -1473,12 +1618,25 @@ def _repack_int4(qweight, qzeros, scales, K, awq, zeros_offset, symmetric, perm=
     grid = (triton.cdiv(N, 64), K // block_k)
     with device_context(qweight.device):
         _repack_int4_kernel[grid](
-            qweight, None if symmetric else qzeros, scales, perm, W, Ws, Wz, N,
-            qweight.stride(0), qweight.stride(1),
+            qweight,
+            None if symmetric else qzeros,
+            scales,
+            perm,
+            W,
+            Ws,
+            Wz,
+            N,
+            qweight.stride(0),
+            qweight.stride(1),
             *((0, 0) if symmetric else qzeros.stride()),
-            scales.stride(0), scales.stride(1),
-            ZEROS_OFFSET=zeros_offset, AWQ=awq, SYMMETRIC=symmetric,
-            BLOCK_SIZE_N=64, BLOCK_SIZE_K=block_k, GROUPS=block_k // group,
+            scales.stride(0),
+            scales.stride(1),
+            ZEROS_OFFSET=zeros_offset,
+            AWQ=awq,
+            SYMMETRIC=symmetric,
+            BLOCK_SIZE_N=64,
+            BLOCK_SIZE_K=block_k,
+            GROUPS=block_k // group,
         )
     return W, Ws, Wz
 
@@ -1488,11 +1646,27 @@ def _store_unit_scales(UnitScale, K, BLOCK_K: tl.constexpr, UNIT_GROUP: tl.const
     """Row-0 programs write their column span's unit group scales (UE8M0 127, else 1.0)."""
     if tl.program_id(0) == 0:
         group = tl.program_id(1) * (BLOCK_K // UNIT_GROUP) + tl.arange(0, BLOCK_K // UNIT_GROUP)
-        tl.store(UnitScale + group, 127 if UnitScale.dtype.element_ty == tl.uint8 else 1.0, mask=group < K // UNIT_GROUP)
+        tl.store(
+            UnitScale + group, 127 if UnitScale.dtype.element_ty == tl.uint8 else 1.0, mask=group < K // UNIT_GROUP
+        )
 
 
 @triton.jit
-def _permute_cols_kernel(X, Perm, Scale, QuantScale, UnitScale, Out, M, K, stride_x_m, stride_o_m, BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr, UNIT_GROUP: tl.constexpr):
+def _permute_cols_kernel(
+    X,
+    Perm,
+    Scale,
+    QuantScale,
+    UnitScale,
+    Out,
+    M,
+    K,
+    stride_x_m,
+    stride_o_m,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    UNIT_GROUP: tl.constexpr,
+):
     """Gather original input columns and optionally apply their AWQ scales in the same pass."""
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -1520,7 +1694,9 @@ def _check_pre_quant_scale(pre_quant_scale: torch.Tensor, x: torch.Tensor, shape
 
 
 def permute_act_cols(
-    x: torch.Tensor, perm: torch.Tensor | None, pre_quant_scale: torch.Tensor | None = None,
+    x: torch.Tensor,
+    perm: torch.Tensor | None,
+    pre_quant_scale: torch.Tensor | None = None,
     quant_scale: torch.Tensor | None = None,
     quant_dtype: torch.dtype = FP8_DTYPE,
     unit_scale: torch.Tensor | None = None,
@@ -1541,16 +1717,43 @@ def permute_act_cols(
     block_k = min(512 if M <= 64 else 4096, triton.next_power_of_2(K))
     with device_context(x.device):
         compile_time_only_triton_wrap(_permute_cols_kernel)[(M, triton.cdiv(K, block_k))](
-            x2, perm, pre_quant_scale, quant_scale, unit_scale, out, M, K, x2.stride(0), out.stride(0),
-            BLOCK_M=1, BLOCK_K=block_k, UNIT_GROUP=unit_group, num_warps=4,
+            x2,
+            perm,
+            pre_quant_scale,
+            quant_scale,
+            unit_scale,
+            out,
+            M,
+            K,
+            x2.stride(0),
+            out.stride(0),
+            BLOCK_M=1,
+            BLOCK_K=block_k,
+            UNIT_GROUP=unit_group,
+            num_warps=4,
         )
     return out.view(x.shape)
 
 
 @triton.jit
 def _permute_routed_rows_kernel(
-    X, Perm, Scale, QuantScale, UnitScale, GatherIdx, ExpertStart, ExpertIds, Out, K, stride_x_m, stride_perm_e, stride_scale_e, stride_quant_e, num_experts,
-    NUM_EXPERTS_POW2: tl.constexpr, BLOCK_K: tl.constexpr,
+    X,
+    Perm,
+    Scale,
+    QuantScale,
+    UnitScale,
+    GatherIdx,
+    ExpertStart,
+    ExpertIds,
+    Out,
+    K,
+    stride_x_m,
+    stride_perm_e,
+    stride_scale_e,
+    stride_quant_e,
+    num_experts,
+    NUM_EXPERTS_POW2: tl.constexpr,
+    BLOCK_K: tl.constexpr,
     UNIT_GROUP: tl.constexpr,
 ):
     """``Out[s, j] = X[src(s), Perm[e(s), j]]`` over one ``BLOCK_K`` column span of routed row ``s``: ``src`` from
@@ -1562,7 +1765,11 @@ def _permute_routed_rows_kernel(
     if ExpertIds is not None:
         e = tl.load(ExpertIds + s)
     else:
-        ends = tl.load(ExpertStart + 1 + tl.arange(0, NUM_EXPERTS_POW2), mask=tl.arange(0, NUM_EXPERTS_POW2) < num_experts, other=2**31 - 1)
+        ends = tl.load(
+            ExpertStart + 1 + tl.arange(0, NUM_EXPERTS_POW2),
+            mask=tl.arange(0, NUM_EXPERTS_POW2) < num_experts,
+            other=2**31 - 1,
+        )
         e = tl.sum((ends <= s).to(tl.int32))
     if (e >= 0) & (e < num_experts):
         src = s if GatherIdx is None else tl.load(GatherIdx + s)
@@ -1580,9 +1787,14 @@ def _permute_routed_rows_kernel(
 
 
 def permute_routed_rows(
-    x: torch.Tensor, perm: torch.Tensor | None, num_rows: int, gather_idx: torch.Tensor | None = None,
-    expert_start: torch.Tensor | None = None, expert_ids: torch.Tensor | None = None,
-    pre_quant_scale: torch.Tensor | None = None, num_experts: int | None = None,
+    x: torch.Tensor,
+    perm: torch.Tensor | None,
+    num_rows: int,
+    gather_idx: torch.Tensor | None = None,
+    expert_start: torch.Tensor | None = None,
+    expert_ids: torch.Tensor | None = None,
+    pre_quant_scale: torch.Tensor | None = None,
+    num_experts: int | None = None,
     quant_scale: torch.Tensor | None = None,
     quant_dtype: torch.dtype = FP8_DTYPE,
     unit_scale: torch.Tensor | None = None,
@@ -1609,16 +1821,41 @@ def permute_routed_rows(
         num_warps = 2 if block_k > 2048 else 1
     with device_context(x.device):
         compile_time_only_triton_wrap(_permute_routed_rows_kernel)[(num_rows, triton.cdiv(K, block_k))](
-            x, perm, pre_quant_scale, quant_scale, unit_scale, gather_idx, expert_start, expert_ids, out, K, x.stride(0),
-            perm.stride(0) if perm is not None else 0, stride_scale_e, global_scale_stride(quant_scale), num_experts,
-            NUM_EXPERTS_POW2=triton.next_power_of_2(num_experts), BLOCK_K=block_k, UNIT_GROUP=unit_group, num_warps=num_warps,
+            x,
+            perm,
+            pre_quant_scale,
+            quant_scale,
+            unit_scale,
+            gather_idx,
+            expert_start,
+            expert_ids,
+            out,
+            K,
+            x.stride(0),
+            perm.stride(0) if perm is not None else 0,
+            stride_scale_e,
+            global_scale_stride(quant_scale),
+            num_experts,
+            NUM_EXPERTS_POW2=triton.next_power_of_2(num_experts),
+            BLOCK_K=block_k,
+            UNIT_GROUP=unit_group,
+            num_warps=num_warps,
         )
     return out
 
 
 def prepare_fp8_mx_inputs(
-    A, input_scale, scale_dtype, group, num_experts=1, num_rows=None,
-    gather_idx=None, expert_start=None, expert_ids=None, pre_quant_scale=None, storage_dtype=FP8_DTYPE,
+    A,
+    input_scale,
+    scale_dtype,
+    group,
+    num_experts=1,
+    num_rows=None,
+    gather_idx=None,
+    expert_start=None,
+    expert_ids=None,
+    pre_quant_scale=None,
+    storage_dtype=FP8_DTYPE,
 ):
     """Calibrated tensor-FP8 inputs for FP4/MX loops: quantized rows, unit group scales, and calibration.
 
@@ -1635,11 +1872,29 @@ def prepare_fp8_mx_inputs(
     K = A.shape[-1]
     unit = None if storage_dtype == torch.bfloat16 else torch.empty((1, K // group), device=A.device, dtype=scale_dtype)
     if num_rows is None:
-        values = permute_act_cols(A.reshape(-1, K), None, pre_quant_scale, quant_scale=calibration, unit_scale=unit, unit_group=group, storage_dtype=storage_dtype)
+        values = permute_act_cols(
+            A.reshape(-1, K),
+            None,
+            pre_quant_scale,
+            quant_scale=calibration,
+            unit_scale=unit,
+            unit_group=group,
+            storage_dtype=storage_dtype,
+        )
     else:
         values = permute_routed_rows(
-            A, None, num_rows, gather_idx, expert_start, expert_ids,
-            num_experts=num_experts, quant_scale=calibration, unit_scale=unit, unit_group=group, pre_quant_scale=pre_quant_scale, storage_dtype=storage_dtype,
+            A,
+            None,
+            num_rows,
+            gather_idx,
+            expert_start,
+            expert_ids,
+            num_experts=num_experts,
+            quant_scale=calibration,
+            unit_scale=unit,
+            unit_group=group,
+            pre_quant_scale=pre_quant_scale,
+            storage_dtype=storage_dtype,
         )
     # One row, written by the preparation pass, broadcasts across tokens without a full scale grid.
     scales = None if storage_dtype == torch.bfloat16 else unit.expand(values.shape[0], K // group)
@@ -1653,7 +1908,9 @@ def interleave_int_words(words: torch.Tensor, bits: int) -> torch.Tensor:
     ``j // 2 + (j % 2) * VPW // 2``, so one shift and one mask yield K-adjacent value pairs in a lane's two 16-bit
     halves (``int_word_pairs``). A loader-time conversion, done once per weight (the GPTQ / AWQ repacks emit this
     layout directly)."""
-    assert words.dtype == torch.int32 and bits in (2, 4, 8), f"int32 words of 2/4/8-bit values, got {words.dtype}/{bits}"
+    assert words.dtype == torch.int32 and bits in (2, 4, 8), (
+        f"int32 words of 2/4/8-bit values, got {words.dtype}/{bits}"
+    )
     vpw = 32 // bits
     mask = (1 << bits) - 1
     j = torch.arange(vpw, device=words.device, dtype=torch.int32)
@@ -1728,8 +1985,16 @@ def _pack_interleaved_int_tile(q, BITS: tl.constexpr):
 
 @triton.jit
 def _repack_modelopt_int_kernel(
-    QWeight, W, N, K, stride_e, stride_n, stride_k,
-    BITS: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_W: tl.constexpr,
+    QWeight,
+    W,
+    N,
+    K,
+    stride_e,
+    stride_n,
+    stride_k,
+    BITS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_W: tl.constexpr,
 ):
     """Signed ModelOpt values to offset-binary, K-interleaved words without an unpacked weight bank."""
     VPW: tl.constexpr = 32 // BITS
@@ -1742,9 +2007,12 @@ def _repack_modelopt_int_kernel(
     else:
         src_n = n
     raw = tl.load(
-        QWeight + tl.program_id(2).to(tl.int64) * stride_e
-        + src_n[:, None, None].to(tl.int64) * stride_n + k[None, :, :] * stride_k,
-        mask=(n < N)[:, None, None] & (k < K)[None, :, :], other=0,
+        QWeight
+        + tl.program_id(2).to(tl.int64) * stride_e
+        + src_n[:, None, None].to(tl.int64) * stride_n
+        + k[None, :, :] * stride_k,
+        mask=(n < N)[:, None, None] & (k < K)[None, :, :],
+        other=0,
     ).to(tl.uint32)
     if BITS == 4:
         raw >>= (4 * (n % 2))[:, None, None]
@@ -1752,7 +2020,8 @@ def _repack_modelopt_int_kernel(
     packed = _pack_interleaved_int_tile(q, BITS)
     tl.store(
         W + (tl.program_id(2).to(tl.int64) * N + n[:, None]) * (K // VPW) + w[None, :],
-        packed, mask=(n < N)[:, None] & (w < K // VPW)[None, :],
+        packed,
+        mask=(n < N)[:, None] & (w < K // VPW)[None, :],
     )
 
 
@@ -1782,15 +2051,21 @@ def _repack_modelopt_int(qweight, scales, bits):
     experts = qweight.shape[0] if qweight.ndim == 3 else 1
     with device_context(qweight.device):
         _repack_modelopt_int_kernel[(triton.cdiv(N, 16), triton.cdiv(K // vpw, 16), experts)](
-            qweight, W, N, K, qweight.stride(0) if leading else 0, *qweight.stride()[-2:],
-            BITS=bits, BLOCK_N=16, BLOCK_W=16, num_warps=4,
+            qweight,
+            W,
+            N,
+            K,
+            qweight.stride(0) if leading else 0,
+            *qweight.stride()[-2:],
+            BITS=bits,
+            BLOCK_N=16,
+            BLOCK_W=16,
+            num_warps=4,
         )
     return W, scales.contiguous(), None
 
 
-def repack_modelopt_int4(
-    qweight: torch.Tensor, scales: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, None]:
+def repack_modelopt_int4(qweight: torch.Tensor, scales: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
     """ModelOpt ``INT4_AWQ`` / blockwise weight-only export to ``(weight, scale, None)`` for the integer GEMMs.
 
     ``qweight`` is uint8 ``(..., N // 2, K)``: output row ``2n`` is the low signed two's-complement nibble,
@@ -1804,9 +2079,7 @@ def repack_modelopt_int4(
     return _repack_modelopt_int(qweight, scales, 4)
 
 
-def repack_modelopt_int8(
-    qweight: torch.Tensor, scales: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, None]:
+def repack_modelopt_int8(qweight: torch.Tensor, scales: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, None]:
     """ModelOpt ``INT8_WEIGHT_ONLY`` signed int8 ``(..., N, K)`` to the integer GEMMs' K-interleaved uint32
     words, implicit zero point 128. Per-channel ``scales`` is ``(..., N)`` or ``(..., N, 1)``; returned as
     ``(..., N, 1)`` without changing its dtype or values. This is W8A16, not INT8 SmoothQuant W8A8.
@@ -1816,7 +2089,14 @@ def repack_modelopt_int8(
 
 @triton.jit
 def _repack_ggml_int_kernel(
-    Blocks, W, Scales, ROWS, GROUPS, BITS: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_W: tl.constexpr,
+    Blocks,
+    W,
+    Scales,
+    ROWS,
+    GROUPS,
+    BITS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_W: tl.constexpr,
 ):
     VPW: tl.constexpr = 32 // BITS
     BLOCK_BYTES: tl.constexpr = 2 + 32 * BITS // 8
@@ -1827,23 +2107,26 @@ def _repack_ggml_int_kernel(
     qoffset = k % 16 if BITS == 4 else k % 32
     raw = tl.load(
         Blocks + block * BLOCK_BYTES + 2 + qoffset[None, :, :],
-        mask=(r < ROWS)[:, None, None] & (k < GROUPS * 32)[None, :, :], other=0,
+        mask=(r < ROWS)[:, None, None] & (k < GROUPS * 32)[None, :, :],
+        other=0,
     ).to(tl.uint32)
     if BITS == 4:
         q = (raw >> (4 * ((k % 32) // 16))[None, :, :]) & 15
     else:
         q = raw ^ 128  # signed byte to offset-binary
     words = _pack_interleaved_int_tile(q, BITS)
-    tl.store(W + r[:, None].to(tl.int64) * (GROUPS * 32 // VPW) + w[None, :], words,
-             mask=(r < ROWS)[:, None] & (w < GROUPS * 32 // VPW)[None, :])
+    tl.store(
+        W + r[:, None].to(tl.int64) * (GROUPS * 32 // VPW) + w[None, :],
+        words,
+        mask=(r < ROWS)[:, None] & (w < GROUPS * 32 // VPW)[None, :],
+    )
     group = w // (32 // VPW)
     scale_ptr = Blocks + (r[:, None].to(tl.int64) * GROUPS + group[None, :]) * BLOCK_BYTES
     mask = (r < ROWS)[:, None] & (group < GROUPS)[None, :]
     lo = tl.load(scale_ptr, mask=mask, other=0).to(tl.uint16)
     hi = tl.load(scale_ptr + 1, mask=mask, other=0).to(tl.uint16)
     d = (lo | (hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
-    tl.store(Scales + r[:, None].to(tl.int64) * GROUPS + group[None, :], d,
-             mask=mask & (w % (32 // VPW) == 0)[None, :])
+    tl.store(Scales + r[:, None].to(tl.int64) * GROUPS + group[None, :], d, mask=mask & (w % (32 // VPW) == 0)[None, :])
 
 
 def repack_ggml_int(packed: torch.Tensor, quant_type: str) -> tuple[torch.Tensor, torch.Tensor, None]:
@@ -1870,6 +2153,14 @@ def repack_ggml_int(packed: torch.Tensor, quant_type: str) -> tuple[torch.Tensor
     scales = torch.empty(*shape, groups, device=packed.device, dtype=torch.float32)
     with device_context(packed.device):
         _repack_ggml_int_kernel[(triton.cdiv(rows, 16), triton.cdiv(groups * bits, 16))](
-            packed.contiguous(), W, scales, rows, groups, BITS=bits, BLOCK_R=16, BLOCK_W=16, num_warps=4,
+            packed.contiguous(),
+            W,
+            scales,
+            rows,
+            groups,
+            BITS=bits,
+            BLOCK_R=16,
+            BLOCK_W=16,
+            num_warps=4,
         )
     return W, scales, None

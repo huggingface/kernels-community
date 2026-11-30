@@ -125,18 +125,14 @@ def acc_init(
 
 
 @triton.jit
-def acc_finalize(
-    acc, COMPUTE_MODE: tl.constexpr, ROWS: tl.constexpr, SWAP_AB: tl.constexpr
-):
+def acc_finalize(acc, COMPUTE_MODE: tl.constexpr, ROWS: tl.constexpr, SWAP_AB: tl.constexpr):
     """Bookend to ``acc_init``: when the acc was built as the persistent ``[ROWS, MMA_N_ATOM]`` MMA
     tile (any swapped non-scalar mode), collapse the padded token dim to column 0 → ``[1, ROWS]``.
     Swapped scalar (already ``[1, ROWS]``) and no-swap pass through unchanged. ``COMPUTE_MODE``
     matches ``acc_init``'s (fp8 ``tl.dot`` kernels, which have no mode axis, pass ``"dot"``)."""
     if SWAP_AB and COMPUTE_MODE != "scalar":
         # take column 0: the padded token dim collapses back to the single real token
-        acc = tl.reshape(
-            tl.sum(acc * (tl.arange(0, MMA_N_ATOM)[None, :] == 0), axis=1), (1, ROWS)
-        )
+        acc = tl.reshape(tl.sum(acc * (tl.arange(0, MMA_N_ATOM)[None, :] == 0), axis=1), (1, ROWS))
     return acc
 
 
@@ -152,9 +148,17 @@ def bias_strides(bias: torch.Tensor | None) -> tuple[int, int]:
 
 
 @triton.jit
-def add_bias(acc, Bias, stride_bias_e, stride_bias_n, bias_row, pid_n,
-             BLOCK_SIZE_N: tl.constexpr, N_COLS: tl.constexpr = 0,
-             SWAP_AB: tl.constexpr = False):
+def add_bias(
+    acc,
+    Bias,
+    stride_bias_e,
+    stride_bias_n,
+    bias_row,
+    pid_n,
+    BLOCK_SIZE_N: tl.constexpr,
+    N_COLS: tl.constexpr = 0,
+    SWAP_AB: tl.constexpr = False,
+):
     """Add this expert's slice of a per-expert output bias to an output tile. Gated callers pass
     the doubled extent — an interleaved gate|up tile is an ungated tile of width ``2*BN``.
     ``None`` folds out at trace time.
@@ -203,7 +207,8 @@ def glu(
     """Gated linear unit on the gate/up matmul accumulators. ``SWIGLU_LIMIT`` clamps gate above and up
     to ``[-LIMIT, LIMIT]``; ``SWIGLU_ALPHA`` gives the clamped/scaled SwiGLU ``(up + 1) * gate * sigmoid(ALPHA *
     gate)`` (GPT-OSS / MiniMax), else ``ACT_FN(gate) * up`` (``ACT_FN`` in {silu, gelu, relu}, gelu exact
-    via erf). ``SIMULATE_UNFUSED`` rounds each materialized value through ``INTERMEDIATE_DTYPE`` (the dtype the unfused path lands intermediates in) to match the
+    via erf). ``SIMULATE_UNFUSED`` rounds each materialized value through ``INTERMEDIATE_DTYPE`` (the dtype the
+    unfused path lands intermediates in) to match the
     unfused (separate-kernel) path, where every intermediate lands in that dtype."""
     g = gate
     u = up
@@ -248,9 +253,7 @@ def glu(
     elif ACT_FN == "relu":
         act = tl.maximum(g, 0.0)
     else:
-        tl.static_assert(
-            False, "unsupported ACT_FN; expected 'silu', 'gelu', or 'relu'"
-        )
+        tl.static_assert(False, "unsupported ACT_FN; expected 'silu', 'gelu', or 'relu'")
 
     if SIMULATE_UNFUSED:
         act = act.to(INTERMEDIATE_DTYPE).to(tl.float32)
@@ -296,8 +299,7 @@ def _glu_kernel(
     # GLU in fp32 and round ONCE at the store — the gated epilogue's math. Narrow inputs
     # keep the torch-chain per-op rounding (bit-identical to apply_glu).
     FUSED_ORDER: tl.constexpr = GateUp.dtype.element_ty == tl.float32
-    dt = tl.float32 if FUSED_ORDER else (
-        tl.bfloat16 if QuantScales is not None else Out.dtype.element_ty)
+    dt = tl.float32 if FUSED_ORDER else (tl.bfloat16 if QuantScales is not None else Out.dtype.element_ty)
     g = tl.load(GateUp + base, mask=mask).to(tl.float32)
     u = tl.load(GateUp + base + 1, mask=mask).to(tl.float32)
     if SWIGLU_LIMIT is not None:
@@ -360,14 +362,23 @@ def fused_glu(
         if act_fn == "silu" and swiglu_alpha is None and swiglu_limit is None and gate_up.is_contiguous():
             S = gate_up.shape[0]
             q = torch.empty(S, inter_dim, dtype=torch.float8_e4m3fn, device=gate_up.device)
-            sc = torch.empty(S, inter_dim // quant_group,
-                             dtype=torch.uint8 if use_ue8m0 else torch.float32,
-                             device=gate_up.device)
+            sc = torch.empty(
+                S, inter_dim // quant_group, dtype=torch.uint8 if use_ue8m0 else torch.float32, device=gate_up.device
+            )
             n = q.numel()
             with device_context(gate_up.device):
                 compile_time_only_triton_wrap(_glu_kernel)[(triton.cdiv(n, 1024),)](
-                    gate_up, q, sc, n, inter_dim, "silu", None, None, BLOCK=1024,
-                    QUANT_GROUP=quant_group, UE8M0=use_ue8m0,
+                    gate_up,
+                    q,
+                    sc,
+                    n,
+                    inter_dim,
+                    "silu",
+                    None,
+                    None,
+                    BLOCK=1024,
+                    QUANT_GROUP=quant_group,
+                    UE8M0=use_ue8m0,
                     **pdl_launch_kwargs(),
                 )
             return q, sc
@@ -376,14 +387,22 @@ def fused_glu(
         inter = fused_glu(gate_up, act_fn, swiglu_alpha, swiglu_limit)
         return fp8_act_quant_block_dynamic(inter, quant_group, use_ue8m0=use_ue8m0)
     if gate_up.is_contiguous() and act_fn in ("silu", "gelu", "relu"):
-        out = torch.empty(*gate_up.shape[:-1], inter_dim,
-                          dtype=out_dtype or gate_up.dtype, device=gate_up.device)
+        out = torch.empty(*gate_up.shape[:-1], inter_dim, dtype=out_dtype or gate_up.dtype, device=gate_up.device)
         n = out.numel()
         with device_context(gate_up.device):
             # Explicit defaults keep torch.compile's Triton argument analysis consistent.
             compile_time_only_triton_wrap(_glu_kernel)[(triton.cdiv(n, 1024),)](
-                gate_up, out, None, n, inter_dim, act_fn, swiglu_alpha, swiglu_limit, BLOCK=1024,
-                QUANT_GROUP=128, UE8M0=False,
+                gate_up,
+                out,
+                None,
+                n,
+                inter_dim,
+                act_fn,
+                swiglu_alpha,
+                swiglu_limit,
+                BLOCK=1024,
+                QUANT_GROUP=128,
+                UE8M0=False,
                 **pdl_launch_kwargs(),
             )
         return out
@@ -414,9 +433,7 @@ def apply_glu(
     elif act_fn == "relu":
         act = gate.clamp(min=0.0)
     else:
-        raise ValueError(
-            f"unsupported act_fn {act_fn!r}; expected 'silu', 'gelu', or 'relu'"
-        )
+        raise ValueError(f"unsupported act_fn {act_fn!r}; expected 'silu', 'gelu', or 'relu'")
     return act * up
 
 
@@ -452,8 +469,16 @@ def split_gate_up_glu(
 
 @triton.jit
 def _store_out(
-    C, acc, out_row, pid_n, row_mask, stride_c_m, stride_c_n,
-    BLOCK_SIZE_M: tl.constexpr, WIDTH: tl.constexpr, FAKE_BATCH: tl.constexpr,
+    C,
+    acc,
+    out_row,
+    pid_n,
+    row_mask,
+    stride_c_m,
+    stride_c_n,
+    BLOCK_SIZE_M: tl.constexpr,
+    WIDTH: tl.constexpr,
+    FAKE_BATCH: tl.constexpr,
     N_COLS: tl.constexpr = 0,
 ):
     """Cast + store one output tile of N-width ``WIDTH`` (halved when the format packs nibble
@@ -477,8 +502,19 @@ def _store_out(
 
 @triton.jit
 def _epilogue_requant_fp8(
-    C, Cs, out, out_row, pid_n, row_mask, stride_c_m, stride_c_n, stride_cs_m, stride_cs_n,
-    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, FAKE_BATCH: tl.constexpr,
+    C,
+    Cs,
+    out,
+    out_row,
+    pid_n,
+    row_mask,
+    stride_c_m,
+    stride_c_n,
+    stride_cs_m,
+    stride_cs_n,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    FAKE_BATCH: tl.constexpr,
     N_COLS: tl.constexpr,
 ):
     """Requantize the SwiGLU intermediate to fp8 with a per-(row, N-tile) scalar scale. UE8M0
@@ -496,11 +532,28 @@ def _epilogue_requant_fp8(
 
 @triton.jit
 def _epilogue_requant_mx(
-    C, Cs, out, out_row, pid_n, pid_m, row_mask, stride_c_m, stride_c_n, stride_cs_m, stride_cs_n,
-    CSDescriptor, CsGlobal, cs_global_row,
-    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, SCALE_GROUP_K: tl.constexpr,
-    OUTPUT_FORMAT: tl.constexpr, SWIZZLED_OUT: tl.constexpr, FAKE_BATCH: tl.constexpr,
-    N_COLS: tl.constexpr, scale_rows=None,
+    C,
+    Cs,
+    out,
+    out_row,
+    pid_n,
+    pid_m,
+    row_mask,
+    stride_c_m,
+    stride_c_n,
+    stride_cs_m,
+    stride_cs_n,
+    CSDescriptor,
+    CsGlobal,
+    cs_global_row,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
+    OUTPUT_FORMAT: tl.constexpr,
+    SWIZZLED_OUT: tl.constexpr,
+    FAKE_BATCH: tl.constexpr,
+    N_COLS: tl.constexpr,
+    scale_rows=None,
 ):
     """Requantize the SwiGLU intermediate to MX group-``SCALE_GROUP_K`` (mxfp8 UE8M0 / mxfp4 / nvfp4
     E4M3 — the fp4 formats pack nibble pairs so ``C`` halves). ``SWIZZLED_OUT`` writes ``Cs`` straight
@@ -515,8 +568,19 @@ def _epilogue_requant_mx(
         out = out / tl.load(CsGlobal + cs_global_row).to(tl.float32)
     q, q_s = mx_act_quant_inline(out, BLOCK_SIZE_M, BLOCK_SIZE_N, SCALE_GROUP_K, OUTPUT_FORMAT)
     width: tl.constexpr = BLOCK_SIZE_N if OUTPUT_FORMAT == "mxfp8" else BLOCK_SIZE_N // 2
-    _store_out(C, q, out_row, pid_n, row_mask, stride_c_m, stride_c_n, BLOCK_SIZE_M, width, FAKE_BATCH,
-               N_COLS if OUTPUT_FORMAT == "mxfp8" else N_COLS // 2)
+    _store_out(
+        C,
+        q,
+        out_row,
+        pid_n,
+        row_mask,
+        stride_c_m,
+        stride_c_n,
+        BLOCK_SIZE_M,
+        width,
+        FAKE_BATCH,
+        N_COLS if OUTPUT_FORMAT == "mxfp8" else N_COLS // 2,
+    )
     if SWIZZLED_OUT and BLOCK_SIZE_M < 128:
         # a swapped token tile scatters its rows' scales into the swizzled slab by byte address (the
         # load_swizzled_rows_scale map): ``scale_rows`` are its rows inside their expert's 128-padded slab
@@ -527,11 +591,7 @@ def _epilogue_requant_mx(
         # group scales straight into the down proj's SWIZZLE_32_4_4 layout (inverse of
         # load_swizzled_scale) at block (pid_m, pid_n) — BM/BN pinned 128.
         REP_K_CS: tl.constexpr = (BLOCK_SIZE_N // SCALE_GROUP_K) // 4
-        sw = (
-            q_s.reshape(1, 4, 32, REP_K_CS, 4)
-            .trans(0, 3, 2, 1, 4)
-            .reshape(1, 1, REP_K_CS, 2, 256)
-        )
+        sw = q_s.reshape(1, 4, 32, REP_K_CS, 4).trans(0, 3, 2, 1, 4).reshape(1, 1, REP_K_CS, 2, 256)
         CSDescriptor.store([0, pid_m, pid_n * REP_K_CS, 0, 0], sw)
     else:
         offs_sc = pid_n * (BLOCK_SIZE_N // SCALE_GROUP_K) + tl.arange(0, BLOCK_SIZE_N // SCALE_GROUP_K)
@@ -552,10 +612,23 @@ def _epilogue_requant_mx(
 
 @triton.jit
 def add_low_rank(
-    acc, LoraInput, LoraWeight, out_row, row_mask, pid_n,
-    stride_li_m, stride_li_r, stride_lw_n, stride_lw_r,
-    BLOCK_SIZE_M: tl.constexpr, WIDTH: tl.constexpr, RANK: tl.constexpr, SPLIT_K: tl.constexpr,
-    GATE: tl.constexpr, N_COLS: tl.constexpr, SIMULATE_UNFUSED: tl.constexpr,
+    acc,
+    LoraInput,
+    LoraWeight,
+    out_row,
+    row_mask,
+    pid_n,
+    stride_li_m,
+    stride_li_r,
+    stride_lw_n,
+    stride_lw_r,
+    BLOCK_SIZE_M: tl.constexpr,
+    WIDTH: tl.constexpr,
+    RANK: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    GATE: tl.constexpr,
+    N_COLS: tl.constexpr,
+    SIMULATE_UNFUSED: tl.constexpr,
     INTERMEDIATE_DTYPE: tl.constexpr,
 ):
     """SVDQuant's BF16 correction, after dequantization/bias and before GLU/requant."""
@@ -563,18 +636,27 @@ def add_low_rank(
         cols = pid_n * WIDTH + tl.arange(0, WIDTH)
         col_mask = cols < (2 * N_COLS if GATE else N_COLS)
         rank = tl.arange(0, triton.next_power_of_2(RANK))
-        w = tl.load(LoraWeight + cols[:, None] * stride_lw_n + rank[None, :] * stride_lw_r,
-                    mask=col_mask[:, None] & (rank[None, :] < RANK), other=0)
+        w = tl.load(
+            LoraWeight + cols[:, None] * stride_lw_n + rank[None, :] * stride_lw_r,
+            mask=col_mask[:, None] & (rank[None, :] < RANK),
+            other=0,
+        )
         if SPLIT_K > 1:
             # Decode has one row: finish the split reduction here, without a launch.
             splits = tl.arange(0, triton.next_power_of_2(SPLIT_K))
-            parts = tl.load(LoraInput + splits[:, None] * RANK + rank[None, :],
-                            mask=(splits[:, None] < SPLIT_K) & (rank[None, :] < RANK), other=0)
+            parts = tl.load(
+                LoraInput + splits[:, None] * RANK + rank[None, :],
+                mask=(splits[:, None] < SPLIT_K) & (rank[None, :] < RANK),
+                other=0,
+            )
             x = tl.sum(parts, 0).to(LoraWeight.dtype.element_ty)
             correction = tl.sum(w.to(tl.float32) * x.to(tl.float32)[None, :], 1)[None, :]
         else:
-            x = tl.load(LoraInput + out_row[:, None] * stride_li_m + rank[None, :] * stride_li_r,
-                        mask=row_mask[:, None] & (rank[None, :] < RANK), other=0)
+            x = tl.load(
+                LoraInput + out_row[:, None] * stride_li_m + rank[None, :] * stride_li_r,
+                mask=row_mask[:, None] & (rank[None, :] < RANK),
+                other=0,
+            )
             if BLOCK_SIZE_M < 16:
                 correction = tl.sum(x.to(tl.float32)[:, None, :] * w.to(tl.float32)[None, :, :], 2)
             else:
@@ -592,7 +674,9 @@ def add_low_rank(
 @triton.jit
 def gemm_epilogue(
     C,
-    Cs,  # row-major requant-scale pointer; under SWIZZLED_OUT the swizzled buffer itself (BM < 128 tiles scatter into it, 128-row tiles store via CSDescriptor)
+    # row-major requant-scale pointer; under SWIZZLED_OUT the swizzled buffer itself (BM < 128 tiles scatter into
+    # it, 128-row tiles store via CSDescriptor)
+    Cs,
     acc,
     out_row,
     pid_n,
@@ -618,13 +702,17 @@ def gemm_epilogue(
     FAKE_BATCH: tl.constexpr = False,
     N_COLS: tl.constexpr = 0,  # >0 masks the column tail (2D dense N isn't BN-aligned); 0 = no mask
     CSDescriptor=0,  # SWIZZLE_32_4_4 requant-scale descriptor; read only under SWIZZLED_OUT (else dummy)
-    scale_rows=None,  # a swapped (BM < 128) tile's rows inside their expert's 128-padded slab; SWIZZLED_OUT scatters there
-    CsGlobal=None,  # fp32 NVFP4 output global (the NEXT proj's provided input_scale), per tensor or per expert; normalizes the requant, None folds out
+    # a swapped (BM < 128) tile's rows inside their expert's 128-padded slab; SWIZZLED_OUT scatters there
+    scale_rows=None,
+    # fp32 NVFP4 output global (the NEXT proj's provided input_scale), per tensor or per expert; normalizes the
+    # requant, None folds out
+    CsGlobal=None,
     stride_cs_global=0,  # expert stride of CsGlobal (0 broadcasts a scalar)
     GlobalScale=None,  # weight global or per-channel pointer tile; applied before bias/GLU, None folds out
     stride_global_e=0,  # expert stride of GlobalScale (global_scale_stride; 0 broadcasts a scalar)
     global_row=0,  # expert id indexing the globals and the bias (0 for the 2D case)
-    GlobalScaleA=None,  # fp32 NVFP4 activation global g_a, per tensor or per expert; multiplied in-register with GlobalScale
+    # fp32 NVFP4 activation global g_a, per tensor or per expert; multiplied in-register with GlobalScale
+    GlobalScaleA=None,
     stride_global_a=0,  # expert stride of GlobalScaleA (0 broadcasts a scalar)
     PreAct=None,  # (M, 2N) pre-activation buffer; written iff not None — the GLU backward's Z
     stride_pa_m=0,
@@ -664,65 +752,177 @@ def gemm_epilogue(
         flat = add_bias(
             apply_global_scale(
                 acc_finalize(acc, COMPUTE_MODE, 2 * BLOCK_SIZE_N, COLLAPSE),
-                GlobalScale, stride_global_e, GlobalScaleA, stride_global_a, global_row,
+                GlobalScale,
+                stride_global_e,
+                GlobalScaleA,
+                stride_global_a,
+                global_row,
             ),
-            Bias, stride_bias_e, stride_bias_n, global_row, pid_n,
-            2 * BLOCK_SIZE_N, 2 * N_COLS if N_COLS > 0 else 0,
+            Bias,
+            stride_bias_e,
+            stride_bias_n,
+            global_row,
+            pid_n,
+            2 * BLOCK_SIZE_N,
+            2 * N_COLS if N_COLS > 0 else 0,
         )
         flat = add_low_rank(
-            flat, LoraInput, LoraWeight, out_row, row_mask, pid_n,
-            stride_li_m, stride_li_r, stride_lw_n, stride_lw_r,
-            BLOCK_SIZE_M, 2 * BLOCK_SIZE_N, LORA_RANK, LORA_SPLIT_K, True, N_COLS,
-            SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
+            flat,
+            LoraInput,
+            LoraWeight,
+            out_row,
+            row_mask,
+            pid_n,
+            stride_li_m,
+            stride_li_r,
+            stride_lw_n,
+            stride_lw_r,
+            BLOCK_SIZE_M,
+            2 * BLOCK_SIZE_N,
+            LORA_RANK,
+            LORA_SPLIT_K,
+            True,
+            N_COLS,
+            SIMULATE_UNFUSED,
+            INTERMEDIATE_DTYPE,
         )
         # SAVE_PREACT: the GLU backward needs Z, the 2*BN-wide pre-activation. Interleaved, that
         # tile IS an ungated output tile at doubled width (pid_n * 2BN == 2 * pid_n * BN), so the
         # ordinary store serves it — no separate path, no gated store arm.
         if PreAct is not None:
             _store_out(
-                PreAct, flat,
-                out_row, pid_n, row_mask, stride_pa_m, stride_pa_n,
-                BLOCK_SIZE_M, 2 * BLOCK_SIZE_N, FAKE_BATCH,
+                PreAct,
+                flat,
+                out_row,
+                pid_n,
+                row_mask,
+                stride_pa_m,
+                stride_pa_n,
+                BLOCK_SIZE_M,
+                2 * BLOCK_SIZE_N,
+                FAKE_BATCH,
                 2 * N_COLS if N_COLS > 0 else 0,
             )
         if ACT_FN is None:  # the raw gate|up tile, activation left to the caller: stored like PreAct
             _store_out(
-                C, flat,
-                out_row, pid_n, row_mask, stride_c_m, stride_c_n,
-                BLOCK_SIZE_M, 2 * BLOCK_SIZE_N, FAKE_BATCH,
+                C,
+                flat,
+                out_row,
+                pid_n,
+                row_mask,
+                stride_c_m,
+                stride_c_n,
+                BLOCK_SIZE_M,
+                2 * BLOCK_SIZE_N,
+                FAKE_BATCH,
                 2 * N_COLS if N_COLS > 0 else 0,
             )
         else:
             out = split_gate_up_glu(
-                flat, BLOCK_SIZE_M, BLOCK_SIZE_N, COLLAPSE,
-                ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
+                flat,
+                BLOCK_SIZE_M,
+                BLOCK_SIZE_N,
+                COLLAPSE,
+                ACT_FN,
+                SWIGLU_ALPHA,
+                SWIGLU_LIMIT,
+                SIMULATE_UNFUSED,
+                INTERMEDIATE_DTYPE,
             )
             if OUTPUT_FORMAT == "fp8":
                 _epilogue_requant_fp8(
-                    C, Cs, out, out_row, pid_n, row_mask, stride_c_m, stride_c_n, stride_cs_m, stride_cs_n,
-                    BLOCK_SIZE_M, BLOCK_SIZE_N, FAKE_BATCH, N_COLS,
+                    C,
+                    Cs,
+                    out,
+                    out_row,
+                    pid_n,
+                    row_mask,
+                    stride_c_m,
+                    stride_c_n,
+                    stride_cs_m,
+                    stride_cs_n,
+                    BLOCK_SIZE_M,
+                    BLOCK_SIZE_N,
+                    FAKE_BATCH,
+                    N_COLS,
                 )
             elif OUTPUT_FORMAT is not None:  # "mxfp8" | "mxfp4" | "nvfp4"
                 _epilogue_requant_mx(
-                    C, Cs, out, out_row, pid_n, pid_m, row_mask, stride_c_m, stride_c_n, stride_cs_m,
-                    stride_cs_n, CSDescriptor, CsGlobal, global_row * stride_cs_global,
-                    BLOCK_SIZE_M, BLOCK_SIZE_N, SCALE_GROUP_K, OUTPUT_FORMAT, SWIZZLED_OUT, FAKE_BATCH, N_COLS,
+                    C,
+                    Cs,
+                    out,
+                    out_row,
+                    pid_n,
+                    pid_m,
+                    row_mask,
+                    stride_c_m,
+                    stride_c_n,
+                    stride_cs_m,
+                    stride_cs_n,
+                    CSDescriptor,
+                    CsGlobal,
+                    global_row * stride_cs_global,
+                    BLOCK_SIZE_M,
+                    BLOCK_SIZE_N,
+                    SCALE_GROUP_K,
+                    OUTPUT_FORMAT,
+                    SWIZZLED_OUT,
+                    FAKE_BATCH,
+                    N_COLS,
                     scale_rows=scale_rows,
                 )
             else:  # bf16 (unquantized) SwiGLU output
-                _store_out(C, out, out_row, pid_n, row_mask, stride_c_m, stride_c_n, BLOCK_SIZE_M, BLOCK_SIZE_N, FAKE_BATCH, N_COLS)
+                _store_out(
+                    C,
+                    out,
+                    out_row,
+                    pid_n,
+                    row_mask,
+                    stride_c_m,
+                    stride_c_n,
+                    BLOCK_SIZE_M,
+                    BLOCK_SIZE_N,
+                    FAKE_BATCH,
+                    N_COLS,
+                )
     else:  # plain GEMM: cast + store the accumulator (no fused requant on the non-gate path)
         acc = add_bias(
             apply_global_scale(
                 acc_finalize(acc, COMPUTE_MODE, BLOCK_SIZE_N, COLLAPSE),
-                GlobalScale, stride_global_e, GlobalScaleA, stride_global_a, global_row,
+                GlobalScale,
+                stride_global_e,
+                GlobalScaleA,
+                stride_global_a,
+                global_row,
             ),
-            Bias, stride_bias_e, stride_bias_n, global_row, pid_n, BLOCK_SIZE_N, N_COLS,
+            Bias,
+            stride_bias_e,
+            stride_bias_n,
+            global_row,
+            pid_n,
+            BLOCK_SIZE_N,
+            N_COLS,
         )
         acc = add_low_rank(
-            acc, LoraInput, LoraWeight, out_row, row_mask, pid_n,
-            stride_li_m, stride_li_r, stride_lw_n, stride_lw_r,
-            BLOCK_SIZE_M, BLOCK_SIZE_N, LORA_RANK, LORA_SPLIT_K, False, N_COLS,
-            SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
+            acc,
+            LoraInput,
+            LoraWeight,
+            out_row,
+            row_mask,
+            pid_n,
+            stride_li_m,
+            stride_li_r,
+            stride_lw_n,
+            stride_lw_r,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_N,
+            LORA_RANK,
+            LORA_SPLIT_K,
+            False,
+            N_COLS,
+            SIMULATE_UNFUSED,
+            INTERMEDIATE_DTYPE,
         )
-        _store_out(C, acc, out_row, pid_n, row_mask, stride_c_m, stride_c_n, BLOCK_SIZE_M, BLOCK_SIZE_N, FAKE_BATCH, N_COLS)
+        _store_out(
+            C, acc, out_row, pid_n, row_mask, stride_c_m, stride_c_n, BLOCK_SIZE_M, BLOCK_SIZE_N, FAKE_BATCH, N_COLS
+        )

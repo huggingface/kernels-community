@@ -60,22 +60,35 @@ from .compat import (
     is_sm10x,
     pdl_launch_kwargs,
 )
-from .formats import get_supported_act_fns, is_mx, is_mxfp4, is_per_expert_global, is_rowwise, mx_scale_family, normalize_global_scale, per_token_activations, ue8m0_as_uint8, weight_block_size, weight_format, INT_WEIGHT_DTYPES, int_weight_bits
+from .formats import (
+    get_supported_act_fns,
+    is_mx,
+    is_mxfp4,
+    is_per_expert_global,
+    is_rowwise,
+    mx_scale_family,
+    normalize_global_scale,
+    per_token_activations,
+    ue8m0_as_uint8,
+    weight_block_size,
+    weight_format,
+    INT_WEIGHT_DTYPES,
+    int_weight_bits,
+)
 from .norm import norm_column_factor, rms_inv_rows, rms_norm_rows
 from .loading.scales import csf_weight_scales
 from .quant import _launch_act_quant, MX_ACT_QUANT, mx_act_quant_routed_scales
 from .scheduling import compute_grouped_scheduling, expand_regime, is_off_rank, off_rank, routed_expert_start
 from .epilogue import fused_glu
-from .gluon import (mx_weight_only_matmul_grouped_gluon, w8a8_block_dynamic_fp8_matmul_grouped_gluon,
-                    w8a8_tensor_dynamic_fp8_matmul_grouped_gluon)
+from .gluon import (
+    mx_weight_only_matmul_grouped_gluon,
+    w8a8_block_dynamic_fp8_matmul_grouped_gluon,
+    w8a8_tensor_dynamic_fp8_matmul_grouped_gluon,
+)
 
 
 @bayesian_autotune(
-    [
-        triton.Config({"BLOCK_H": block_h}, num_warps=warps)
-        for block_h in (256, 512, 1024, 2048)
-        for warps in (4, 8)
-    ],
+    [triton.Config({"BLOCK_H": block_h}, num_warps=warps) for block_h in (256, 512, 1024, 2048) for warps in (4, 8)],
     # the H tile width trades off against grid occupancy: at few groups (decode) narrow
     # tiles spread more H-blocks across SMs, at many groups (prefill) wide tiles amortize
     # the per-row weight load — so key on H and the group-count bucket.
@@ -201,8 +214,13 @@ def weighted_reduce(
 
 
 def _validate_moe(
-    gate_up_proj, gate_up_proj_scale, down_proj, down_proj_scale, gate,
-    gate_up_zero, down_zero,
+    gate_up_proj,
+    gate_up_proj_scale,
+    down_proj,
+    down_proj_scale,
+    gate,
+    gate_up_zero,
+    down_zero,
 ):
     """Both projections share a weight format, scale grouping and integer zero-point recipe."""
     gate_up_int = gate_up_proj.dtype in INT_WEIGHT_DTYPES
@@ -217,20 +235,13 @@ def _validate_moe(
         down_bits = int_weight_bits(intermediate, down_proj)
         gate_up_groups, down_groups = gate_up_proj_scale.shape[-1], down_proj_scale.shape[-1]
         # Per-channel recipes span each projection's own K; H and I need not match.
-        same_groups = (
-            gate_up_groups == down_groups == 1
-            or hidden // gate_up_groups == intermediate // down_groups
-        )
+        same_groups = gate_up_groups == down_groups == 1 or hidden // gate_up_groups == intermediate // down_groups
         if gate_up_bits != down_bits or not same_groups or (gate_up_zero is None) != (down_zero is None):
             raise ValueError(error)
         return
     gate_up_is_mx = is_mx(gate_up_proj, gate_up_proj_scale)
     if gate_up_proj_scale is None or down_proj_scale is None:
-        matching = (
-            gate_up_proj_scale is None
-            and down_proj_scale is None
-            and gate_up_proj.dtype == down_proj.dtype
-        )
+        matching = gate_up_proj_scale is None and down_proj_scale is None and gate_up_proj.dtype == down_proj.dtype
     else:
         matching = weight_format(gate_up_proj, gate_up_proj_scale) == weight_format(down_proj, down_proj_scale)
         if matching and not gate_up_is_mx:
@@ -241,13 +252,10 @@ def _validate_moe(
             )
     if not matching:
         raise ValueError(
-            "gate_up_proj and down_proj must use the same quantization recipe "
-            "(weight format and scale granularity)."
+            "gate_up_proj and down_proj must use the same quantization recipe (weight format and scale granularity)."
         )
     if gate_up_is_mx:
-        if (
-            mx_scale_family(gate_up_proj_scale, hidden) != mx_scale_family(down_proj_scale, intermediate)
-        ):
+        if mx_scale_family(gate_up_proj_scale, hidden) != mx_scale_family(down_proj_scale, intermediate):
             raise ValueError("gate_up_proj and down_proj must use the same MX format and scale group.")
 
 
@@ -268,14 +276,21 @@ def _torch_weighted_reduce(down_out, top_k_index, top_k_weights, num_experts):
 
 
 def _csf_weight_scales(
-    gate_up_proj_scale_inv, gate_up_proj_scale_exceptions, gate_up_proj_scale_exception_offsets,
-    down_proj_scale_inv, down_proj_scale_exceptions, down_proj_scale_exception_offsets, expert_start,
+    gate_up_proj_scale_inv,
+    gate_up_proj_scale_exceptions,
+    gate_up_proj_scale_exception_offsets,
+    down_proj_scale_inv,
+    down_proj_scale_exceptions,
+    down_proj_scale_exception_offsets,
+    expert_start,
 ):
     """Both projections' weight scales for the GEMMs: a CSF fixed stream (given its exceptions)
     decodes, only the experts with routed rows in ``expert_start``; dense scales pass through."""
     return (
         csf_weight_scales(
-            gate_up_proj_scale_inv, gate_up_proj_scale_exceptions, gate_up_proj_scale_exception_offsets,
+            gate_up_proj_scale_inv,
+            gate_up_proj_scale_exceptions,
+            gate_up_proj_scale_exception_offsets,
             expert_start,
         ),
         csf_weight_scales(
@@ -320,8 +335,14 @@ _BLOCK_FORMATS: dict = {}
 
 
 def _block_format(
-    gate_up_proj, gate_up_proj_scale, down_proj, down_proj_scale, activation_format,
-    gate, gate_up_zero, down_zero,
+    gate_up_proj,
+    gate_up_proj_scale,
+    down_proj,
+    down_proj_scale,
+    activation_format,
+    gate,
+    gate_up_zero,
+    down_zero,
 ):
     """The MoE block's activation format, resolved to a name: validates the weight pairing; an
     explicit ``activation_format`` (``"bf16"`` weight-only, or a format) is respected as-is,
@@ -332,31 +353,64 @@ def _block_format(
     MoE forward asks, and the detection and validation cost ~20us of an eager decode's host time."""
     if torch.compiler.is_compiling():
         return _resolve_block_format(
-            gate_up_proj, gate_up_proj_scale, down_proj, down_proj_scale, activation_format,
-            gate, gate_up_zero, down_zero,
+            gate_up_proj,
+            gate_up_proj_scale,
+            down_proj,
+            down_proj_scale,
+            activation_format,
+            gate,
+            gate_up_zero,
+            down_zero,
         )
     key = (
-        activation_format, gate,
-        *(None if t is None else (t.dtype, t.shape) for t in (
-            gate_up_proj, gate_up_proj_scale, down_proj, down_proj_scale, gate_up_zero, down_zero,
-        )),
+        activation_format,
+        gate,
+        *(
+            None if t is None else (t.dtype, t.shape)
+            for t in (
+                gate_up_proj,
+                gate_up_proj_scale,
+                down_proj,
+                down_proj_scale,
+                gate_up_zero,
+                down_zero,
+            )
+        ),
     )
     fmt = _BLOCK_FORMATS.get(key)
     if fmt is None:
         fmt = _BLOCK_FORMATS[key] = _resolve_block_format(
-            gate_up_proj, gate_up_proj_scale, down_proj, down_proj_scale, activation_format,
-            gate, gate_up_zero, down_zero,
+            gate_up_proj,
+            gate_up_proj_scale,
+            down_proj,
+            down_proj_scale,
+            activation_format,
+            gate,
+            gate_up_zero,
+            down_zero,
         )
     return fmt
 
 
 def _resolve_block_format(
-    gate_up_proj, gate_up_proj_scale, down_proj, down_proj_scale, activation_format,
-    gate, gate_up_zero, down_zero,
+    gate_up_proj,
+    gate_up_proj_scale,
+    down_proj,
+    down_proj_scale,
+    activation_format,
+    gate,
+    gate_up_zero,
+    down_zero,
 ):
     """``_block_format`` without the memo."""
     _validate_moe(
-        gate_up_proj, gate_up_proj_scale, down_proj, down_proj_scale, gate, gate_up_zero, down_zero,
+        gate_up_proj,
+        gate_up_proj_scale,
+        down_proj,
+        down_proj_scale,
+        gate,
+        gate_up_zero,
+        down_zero,
     )
     if activation_format is not None:
         return activation_format
@@ -390,7 +444,9 @@ def _fused_post_expert_norm(down_out, post_expert_norm, weight, eps):
     return _post_expert_norm(down_out, post_expert_norm, weight, eps), {}
 
 
-def _gate_up_activations(hidden, fmt, gate_up_scale, global_scale, activation_scale, scatter_idx, expert_start, pre_quant_scale=None):
+def _gate_up_activations(
+    hidden, fmt, gate_up_scale, global_scale, activation_scale, scatter_idx, expert_start, pre_quant_scale=None
+):
     """``(A, As)`` for the grouped gate_up. Under a shared global on swizzled MX weights, ``hidden``
     is quantized once with its scales stored straight into each routed row's expert tile, which
     the op reads as is while gathering the values; anywhere else, and in the expand regime (where
@@ -409,22 +465,37 @@ def _gate_up_activations(hidden, fmt, gate_up_scale, global_scale, activation_sc
     if K % (4 * scale_group) != 0:  # a partial 4-column scale block takes the op's padding pass
         return hidden, activation_scale
     return mx_act_quant_routed_scales(
-        hidden, fmt, scale_group, ue8m0_as_uint8(gate_up_scale).dtype, scatter_idx, expert_start,
+        hidden,
+        fmt,
+        scale_group,
+        ue8m0_as_uint8(gate_up_scale).dtype,
+        scatter_idx,
+        expert_start,
         normalize_global_scale(global_scale, expert_start.numel() - 1),
     )
 
 
 # moe_fused_grouped arguments the Gluon grouped kernels have no arm for: any one set keeps the block on Triton
 _GLUON_UNSUPPORTED = (
-    "gate_up_proj_scale_exceptions", "down_proj_scale_exceptions", "gate_up_proj_weight_global_scale",
-    "down_proj_weight_global_scale", "gate_up_proj_input_global_scale", "down_proj_input_global_scale",
-    "activation_scale_ub", "gate_up_proj_weight_zero_point", "down_proj_weight_zero_point", "gate_up_proj_weight_perm",
-    "down_proj_weight_perm", "gate_up_proj_pre_quant_scale", "down_proj_pre_quant_scale",
+    "gate_up_proj_scale_exceptions",
+    "down_proj_scale_exceptions",
+    "gate_up_proj_weight_global_scale",
+    "down_proj_weight_global_scale",
+    "gate_up_proj_input_global_scale",
+    "down_proj_input_global_scale",
+    "activation_scale_ub",
+    "gate_up_proj_weight_zero_point",
+    "down_proj_weight_zero_point",
+    "gate_up_proj_weight_perm",
+    "down_proj_weight_perm",
+    "gate_up_proj_pre_quant_scale",
+    "down_proj_pre_quant_scale",
 )
 
 
 def _gluon_grouped_offered(params: dict) -> bool:
-    """Whether the persistent Gluon grouped GEMMs (``gluon/``) can run the block, on sm_10x under Triton >= 3.9, with the
+    """Whether the persistent Gluon grouped GEMMs (``gluon/``) can run the block, on sm_10x under Triton >= 3.9,
+    with the
     gate|up GLU fused: 128x128 block-dynamic FP8 without bias (``grouped_block_fp8.py``), tensor-scale FP8 with
     per-token or calibrated activation scales (``grouped_tensor_fp8.py``), or MXFP4 weight-only with affine scales
     (``grouped_mx_w4a16.py``)."""
@@ -435,8 +506,10 @@ def _gluon_grouped_offered(params: dict) -> bool:
         return False
     if any(params[k] is not None for k in _GLUON_UNSUPPORTED):
         return False
-    pairs = ((params["gate_up_proj"], params["gate_up_proj_scale_inv"]),
-             (params["down_proj"], params["down_proj_scale_inv"]))
+    pairs = (
+        (params["gate_up_proj"], params["gate_up_proj_scale_inv"]),
+        (params["down_proj"], params["down_proj_scale_inv"]),
+    )
     static = params["gate_up_proj_activation_scale"] is not None or params["down_proj_activation_scale"] is not None
     if params["activation_format"] == "bf16":
         return not static and all(s is not None and s.ndim == 3 and is_mxfp4(w, s) for w, s in pairs)
@@ -450,9 +523,25 @@ def _gluon_grouped_offered(params: dict) -> bool:
     return not static and no_bias and all(weight_block_size(w, s) == [128, 128] for w, s in pairs)
 
 
-def _gluon_matmul_grouped(A, B, As=None, Bs=None, expert_start=None, gate=False, act_fn=None, swiglu_alpha=None,
-                          swiglu_limit=None, simulate_unfused=False, quantize_output=False, output_dtype=None,
-                          gather_idx=None, scatter_idx=None, activation_format=None, bias=None, **unset):
+def _gluon_matmul_grouped(
+    A,
+    B,
+    As=None,
+    Bs=None,
+    expert_start=None,
+    gate=False,
+    act_fn=None,
+    swiglu_alpha=None,
+    swiglu_limit=None,
+    simulate_unfused=False,
+    quantize_output=False,
+    output_dtype=None,
+    gather_idx=None,
+    scatter_idx=None,
+    activation_format=None,
+    bias=None,
+    **unset,
+):
     """``matmul_grouped``'s call on the Gluon kernels: MXFP4 weight-only under a ``"bf16"`` activation format, else
     tensor-scale or block-dynamic FP8 by the weight scales. ``_gluon_grouped_offered`` admitted the block, so the
     remaining arguments are all unset."""
@@ -460,20 +549,55 @@ def _gluon_matmul_grouped(A, B, As=None, Bs=None, expert_start=None, gate=False,
     if activation_format == "bf16":
         assert As is None and not quantize_output
         out = mx_weight_only_matmul_grouped_gluon(
-            A, B, Bs, expert_start, gate, act_fn, swiglu_alpha, swiglu_limit, simulate_unfused, output_dtype,
-            gather_idx, scatter_idx, bias,
+            A,
+            B,
+            Bs,
+            expert_start,
+            gate,
+            act_fn,
+            swiglu_alpha,
+            swiglu_limit,
+            simulate_unfused,
+            output_dtype,
+            gather_idx,
+            scatter_idx,
+            bias,
         )
     elif weight_block_size(B, Bs) is None:
         assert not quantize_output
         out = w8a8_tensor_dynamic_fp8_matmul_grouped_gluon(
-            A, B, As, Bs, expert_start, gate, act_fn, swiglu_alpha, swiglu_limit, simulate_unfused, output_dtype,
-            gather_idx, scatter_idx, bias,
+            A,
+            B,
+            As,
+            Bs,
+            expert_start,
+            gate,
+            act_fn,
+            swiglu_alpha,
+            swiglu_limit,
+            simulate_unfused,
+            output_dtype,
+            gather_idx,
+            scatter_idx,
+            bias,
         )
     else:
         assert bias is None
         out = w8a8_block_dynamic_fp8_matmul_grouped_gluon(
-            A, B, As, Bs, expert_start, gate, act_fn, swiglu_alpha, swiglu_limit, simulate_unfused, quantize_output,
-            output_dtype, gather_idx, scatter_idx,
+            A,
+            B,
+            As,
+            Bs,
+            expert_start,
+            gate,
+            act_fn,
+            swiglu_alpha,
+            swiglu_limit,
+            simulate_unfused,
+            quantize_output,
+            output_dtype,
+            gather_idx,
+            scatter_idx,
         )
     return out[0] if len(out) == 1 else tuple(out)
 
@@ -555,24 +679,38 @@ def moe_fused_grouped(
         # the grouped chain on the persistent Gluon GEMMs (64-token batches): its epilogue rounds as the grouped one
         offered += ("gluon",)
     key = (
-        num_experts, rows.bit_length(), tuple(gate_up_proj.shape[1:]), str(gate_up_proj.dtype),
-        str(getattr(gate_up_proj_scale_inv, "dtype", None)), activation_format, str(hidden_states.dtype),
+        num_experts,
+        rows.bit_length(),
+        tuple(gate_up_proj.shape[1:]),
+        str(gate_up_proj.dtype),
+        str(getattr(gate_up_proj_scale_inv, "dtype", None)),
+        activation_format,
+        str(hidden_states.dtype),
     )
     path = moe_fused_grouped.paths.choose(key, offered)
     if path == "batched":
         return moe_fused_batched(**params)
     gemm = _gluon_matmul_grouped if path == "gluon" else matmul_grouped
     num_top_k = top_k_index.size(-1)
-    expert_start, gather_idx, scatter_idx = compute_grouped_scheduling(
-        top_k_index, num_experts, num_top_k
-    )
+    expert_start, gather_idx, scatter_idx = compute_grouped_scheduling(top_k_index, num_experts, num_top_k)
     gate_up_proj_scale_inv, down_proj_scale_inv = _csf_weight_scales(
-        gate_up_proj_scale_inv, gate_up_proj_scale_exceptions, gate_up_proj_scale_exception_offsets,
-        down_proj_scale_inv, down_proj_scale_exceptions, down_proj_scale_exception_offsets, expert_start,
+        gate_up_proj_scale_inv,
+        gate_up_proj_scale_exceptions,
+        gate_up_proj_scale_exception_offsets,
+        down_proj_scale_inv,
+        down_proj_scale_exceptions,
+        down_proj_scale_exception_offsets,
+        expert_start,
     )
     fmt = _block_format(
-        gate_up_proj, gate_up_proj_scale_inv, down_proj, down_proj_scale_inv, activation_format,
-        gate, gate_up_proj_weight_zero_point, down_proj_weight_zero_point,
+        gate_up_proj,
+        gate_up_proj_scale_inv,
+        down_proj,
+        down_proj_scale_inv,
+        activation_format,
+        gate,
+        gate_up_proj_weight_zero_point,
+        down_proj_weight_zero_point,
     )
     glu = _fused_glu(act_fn, swiglu_alpha, swiglu_limit, simulate_unfused, gate)
     fused = glu["act_fn"] is not None
@@ -585,8 +723,14 @@ def moe_fused_grouped(
     # gate_up epilogue's tiles never see: the down quantizes the bf16 intermediate instead
     per_token = per_token_activations(gate_up_proj, gate_up_proj_scale_inv)
     gate_up_in, gate_up_in_scale = _gate_up_activations(
-        hidden_states, fmt, gate_up_proj_scale_inv, gate_up_proj_input_global_scale,
-        gate_up_proj_activation_scale, scatter_idx, expert_start, gate_up_proj_pre_quant_scale,
+        hidden_states,
+        fmt,
+        gate_up_proj_scale_inv,
+        gate_up_proj_input_global_scale,
+        gate_up_proj_activation_scale,
+        scatter_idx,
+        expert_start,
+        gate_up_proj_pre_quant_scale,
     )
     gate_up_out = gemm(
         gate_up_in,
@@ -608,13 +752,13 @@ def moe_fused_grouped(
         # no requant. So does static, whose epilogue has no calibrated scale to requant against.
         activation_format=fmt,
         activation_scale_ub=activation_scale_ub,
-        quantize_output=fused and fmt != "bf16" and not static_act and not per_token and down_proj_pre_quant_scale is None,
+        quantize_output=(
+            fused and fmt != "bf16" and not static_act and not per_token and down_proj_pre_quant_scale is None
+        ),
         output_dtype=hidden_states.dtype,
         gather_idx=gather_idx,
     )
-    inter, inter_scale = (
-        gate_up_out if isinstance(gate_up_out, tuple) else (gate_up_out, None)
-    )
+    inter, inter_scale = gate_up_out if isinstance(gate_up_out, tuple) else (gate_up_out, None)
     if not fused:
         inter = _host_glu(inter, act_fn, swiglu_alpha, swiglu_limit, gate)
     # Phase 2: grouped down over the expert-ordered pre-quantized intermediate (its dtypes
@@ -646,9 +790,7 @@ def moe_fused_grouped(
     rows, norm_kwargs = _fused_post_expert_norm(
         down_out, post_expert_norm, post_expert_norm_weight, post_expert_norm_eps
     )
-    return weighted_reduce(
-        rows, top_k_index, top_k_weights, num_experts, simulate_unfused, **norm_kwargs
-    )
+    return weighted_reduce(rows, top_k_index, top_k_weights, num_experts, simulate_unfused, **norm_kwargs)
 
 
 def moe_fused_batched(
@@ -702,7 +844,8 @@ def moe_fused_batched(
     requants the intermediate against the down's, and the down consumes that as its activation
     global. ``None`` is dynamic quant everywhere else. Tensor-wide / row-wise FP8 hand the
     down a bf16 intermediate it quantizes per token (a whole-row scale no epilogue tile sees).
-    ``simulate_unfused`` (testing) rounds each step through the activation dtype so the output matches the unfused reference to
+    ``simulate_unfused`` (testing) rounds each step through the activation dtype so the output matches the unfused
+    reference to
     reduce order. ``act_fn`` is a
     ``get_supported_act_fns()`` name (fused into the gate_up epilogue where the forward fuses) or any
     callable applied on the host to the raw gate_up output; ``gate=False`` runs an ungated
@@ -716,13 +859,23 @@ def moe_fused_batched(
     expert_ids = top_k_index.reshape(-1)
     if gate_up_proj_scale_exceptions is not None or down_proj_scale_exceptions is not None:
         gate_up_proj_scale_inv, down_proj_scale_inv = _csf_weight_scales(
-            gate_up_proj_scale_inv, gate_up_proj_scale_exceptions, gate_up_proj_scale_exception_offsets,
-            down_proj_scale_inv, down_proj_scale_exceptions, down_proj_scale_exception_offsets,
+            gate_up_proj_scale_inv,
+            gate_up_proj_scale_exceptions,
+            gate_up_proj_scale_exception_offsets,
+            down_proj_scale_inv,
+            down_proj_scale_exceptions,
+            down_proj_scale_exception_offsets,
             routed_expert_start(expert_ids, NUM_EXPERTS),  # decode only the routed experts
         )
     fmt = _block_format(
-        gate_up_proj, gate_up_proj_scale_inv, down_proj, down_proj_scale_inv, activation_format,
-        gate, gate_up_proj_weight_zero_point, down_proj_weight_zero_point,
+        gate_up_proj,
+        gate_up_proj_scale_inv,
+        down_proj,
+        down_proj_scale_inv,
+        activation_format,
+        gate,
+        gate_up_proj_weight_zero_point,
+        down_proj_weight_zero_point,
     )
     glu = _fused_glu(act_fn, swiglu_alpha, swiglu_limit, simulate_unfused, gate)
     fused = glu["act_fn"] is not None
@@ -767,9 +920,7 @@ def moe_fused_batched(
         ),
         output_dtype=hidden_states.dtype,
     )
-    inter, inter_scale = (
-        gate_up_out if isinstance(gate_up_out, tuple) else (gate_up_out, None)
-    )
+    inter, inter_scale = gate_up_out if isinstance(gate_up_out, tuple) else (gate_up_out, None)
     if not fused:
         inter = _host_glu(inter, act_fn, swiglu_alpha, swiglu_limit, gate)
     # Phase 2: batched down over the intermediate (its dtypes carry the format; already
@@ -800,9 +951,7 @@ def moe_fused_batched(
     rows, norm_kwargs = _fused_post_expert_norm(
         down_out, post_expert_norm, post_expert_norm_weight, post_expert_norm_eps
     )
-    return weighted_reduce(
-        rows, top_k_index, top_k_weights, NUM_EXPERTS, simulate_unfused, **norm_kwargs
-    )
+    return weighted_reduce(rows, top_k_index, top_k_weights, NUM_EXPERTS, simulate_unfused, **norm_kwargs)
 
 
 # ── Unfused (plain GEMMs + host GLU) ──────────────────────────────────────────
@@ -864,22 +1013,37 @@ def moe_unfused_grouped(
     the block decodes it, only the routed experts, before its GEMMs."""
     num_top_k = top_k_index.size(-1)
     NUM_EXPERTS = gate_up_proj.size(0)
-    expert_start, gather_idx, scatter_idx = compute_grouped_scheduling(
-        top_k_index, NUM_EXPERTS, num_top_k
-    )
+    expert_start, gather_idx, scatter_idx = compute_grouped_scheduling(top_k_index, NUM_EXPERTS, num_top_k)
     gate_up_proj_scale_inv, down_proj_scale_inv = _csf_weight_scales(
-        gate_up_proj_scale_inv, gate_up_proj_scale_exceptions, gate_up_proj_scale_exception_offsets,
-        down_proj_scale_inv, down_proj_scale_exceptions, down_proj_scale_exception_offsets, expert_start,
+        gate_up_proj_scale_inv,
+        gate_up_proj_scale_exceptions,
+        gate_up_proj_scale_exception_offsets,
+        down_proj_scale_inv,
+        down_proj_scale_exceptions,
+        down_proj_scale_exception_offsets,
+        expert_start,
     )
     fmt = _block_format(
-        gate_up_proj, gate_up_proj_scale_inv, down_proj, down_proj_scale_inv, activation_format,
-        gate, gate_up_proj_weight_zero_point, down_proj_weight_zero_point,
+        gate_up_proj,
+        gate_up_proj_scale_inv,
+        down_proj,
+        down_proj_scale_inv,
+        activation_format,
+        gate,
+        gate_up_proj_weight_zero_point,
+        down_proj_weight_zero_point,
     )
 
     # gate_up as a plain GEMM (no gate epilogue) over gathered hidden -> expert-ordered (S, 2I).
     gate_up_in, gate_up_in_scale = _gate_up_activations(
-        hidden_states, fmt, gate_up_proj_scale_inv, gate_up_proj_input_global_scale,
-        gate_up_proj_activation_scale, scatter_idx, expert_start, gate_up_proj_pre_quant_scale,
+        hidden_states,
+        fmt,
+        gate_up_proj_scale_inv,
+        gate_up_proj_input_global_scale,
+        gate_up_proj_activation_scale,
+        scatter_idx,
+        expert_start,
+        gate_up_proj_pre_quant_scale,
     )
     gate_up_out = matmul_grouped(
         gate_up_in,
@@ -922,7 +1086,9 @@ def moe_unfused_grouped(
     )
     return _torch_weighted_reduce(
         _post_expert_norm(down_out, post_expert_norm, post_expert_norm_weight, post_expert_norm_eps),
-        top_k_index, top_k_weights, NUM_EXPERTS,
+        top_k_index,
+        top_k_weights,
+        NUM_EXPERTS,
     )
 
 
@@ -932,7 +1098,8 @@ def moe_torch_grouped(
     top_k_weights: torch.Tensor,  # (T, K)
     gate_up_proj: torch.Tensor,  # (E, 2I, H) E4M3
     down_proj: torch.Tensor,  # (E, H, I) E4M3
-    gate_up_proj_scale_inv: torch.Tensor,  # gate_up scale through torchao's triton_mx_block_rearrange_per_group_3d (NOT swizzle_mx_scales)
+    # gate_up scale through torchao's triton_mx_block_rearrange_per_group_3d (NOT swizzle_mx_scales)
+    gate_up_proj_scale_inv: torch.Tensor,
     down_proj_scale_inv: torch.Tensor,  # down scale through the same torchao rearrange
     gate_up_proj_weight_global_scale: torch.Tensor | None = None,
     down_proj_weight_global_scale: torch.Tensor | None = None,
@@ -1003,9 +1170,7 @@ def moe_torch_grouped(
     family = "nvfp4" if nvfp4 else "mxfp4" if packed else "mxfp8"
     act_format = family if activation_format is None else activation_format
     scale_group = NVFP4_SCALE_GROUP_K if nvfp4 else MX_SCALE_GROUP_K
-    scale_dtype = (
-        torch.float8_e4m3fn if nvfp4 else torch.uint8
-    )  # our act-quant/swizzle carry uint8
+    scale_dtype = torch.float8_e4m3fn if nvfp4 else torch.uint8  # our act-quant/swizzle carry uint8
     # scaled_grouped_mm dispatches on the scale dtype — view the uint8 MX scales as e8m0 for it
     f_dtype = torch.float8_e4m3fn if nvfp4 else torch.float8_e8m0fnu
     SWZ = SwizzleType.SWIZZLE_32_4_4
@@ -1048,9 +1213,7 @@ def moe_torch_grouped(
         return t.view(FP4) if packed else t
 
     def aswz(a_s):  # (S, K//G) -> per-group blocked layout, one launch
-        return triton_mx_block_rearrange_2d_M_groups(a_s.view(torch.uint8), offs).view(
-            f_dtype
-        )
+        return triton_mx_block_rearrange_2d_M_groups(a_s.view(torch.uint8), offs).view(f_dtype)
 
     def wswz(
         w_s,
@@ -1064,9 +1227,7 @@ def moe_torch_grouped(
             "per tensor; per-expert activation globals are a Triton-op path"
         )
         # our Triton MX act-quant (format-taking launcher) — torch is timed on the same fast quant
-        aq, a_s = _launch_act_quant(
-            a, act_format, scale_group, scale_dtype, global_scale=a_g
-        )
+        aq, a_s = _launch_act_quant(a, act_format, scale_group, scale_dtype, global_scale=a_g)
         sa, ra = aswz(a_s), BW
         sb, rb = wswz(w_s), BW
         if nvfp4:  # two-level: block e4m3 + the per-tensor/per-expert fp32 globals
@@ -1098,8 +1259,11 @@ def moe_torch_grouped(
         gate_up = gate_up + gate_up_proj_bias[slot_e]
     inter = fused_glu(gate_up, act_fn, swiglu_alpha, swiglu_limit)
     down_out = grouped_mm(
-        inter, down_proj, down_proj_scale_inv,
-        down_proj_weight_global_scale, down_proj_input_global_scale,
+        inter,
+        down_proj,
+        down_proj_scale_inv,
+        down_proj_weight_global_scale,
+        down_proj_input_global_scale,
     )
 
     # One weighted scatter-reduce: down_out is expert-sorted, so index_add_ over the source-token
@@ -1108,9 +1272,7 @@ def moe_torch_grouped(
     w = top_k_weights.reshape(-1)[order].unsqueeze(-1).to(out.dtype)
     if down_proj_bias is not None:
         down_out = down_out + down_proj_bias[slot_e]
-    down_out = _post_expert_norm(
-        down_out, post_expert_norm, post_expert_norm_weight, post_expert_norm_eps
-    )
+    down_out = _post_expert_norm(down_out, post_expert_norm, post_expert_norm_weight, post_expert_norm_eps)
     return out.index_add_(0, tok, (down_out * w).masked_fill_(dropped, 0))
 
 
@@ -1171,13 +1333,23 @@ def moe_unfused_batched(
     expert_ids = top_k_index.reshape(-1)
     if gate_up_proj_scale_exceptions is not None or down_proj_scale_exceptions is not None:
         gate_up_proj_scale_inv, down_proj_scale_inv = _csf_weight_scales(
-            gate_up_proj_scale_inv, gate_up_proj_scale_exceptions, gate_up_proj_scale_exception_offsets,
-            down_proj_scale_inv, down_proj_scale_exceptions, down_proj_scale_exception_offsets,
+            gate_up_proj_scale_inv,
+            gate_up_proj_scale_exceptions,
+            gate_up_proj_scale_exception_offsets,
+            down_proj_scale_inv,
+            down_proj_scale_exceptions,
+            down_proj_scale_exception_offsets,
             routed_expert_start(expert_ids, NUM_EXPERTS),  # decode only the routed experts
         )
     fmt = _block_format(
-        gate_up_proj, gate_up_proj_scale_inv, down_proj, down_proj_scale_inv, activation_format,
-        gate, gate_up_proj_weight_zero_point, down_proj_weight_zero_point,
+        gate_up_proj,
+        gate_up_proj_scale_inv,
+        down_proj,
+        down_proj_scale_inv,
+        activation_format,
+        gate,
+        gate_up_proj_weight_zero_point,
+        down_proj_weight_zero_point,
     )
     # gate_up as a plain GEMM (no gate epilogue) over gathered hidden -> (S, 2I).
     gate_up_out = matmul_batched(
@@ -1218,5 +1390,7 @@ def moe_unfused_batched(
     )
     return _torch_weighted_reduce(
         _post_expert_norm(down_out, post_expert_norm, post_expert_norm_weight, post_expert_norm_eps),
-        top_k_index, top_k_weights, NUM_EXPERTS,
+        top_k_index,
+        top_k_weights,
+        NUM_EXPERTS,
     )

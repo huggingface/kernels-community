@@ -1,6 +1,7 @@
 """Gluon kernels: paths stock Triton cannot express (explicit warp roles, per-partition register budgets, partial
 accumulators in tensor memory). They are written to Triton 3.9's Gluon API and Blackwell (sm_10x); older Triton
 exports ``None``."""
+
 from ..compat import is_triton_greater_or_equal
 
 if is_triton_greater_or_equal("3.9"):

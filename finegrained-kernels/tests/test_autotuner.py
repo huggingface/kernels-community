@@ -62,9 +62,7 @@ def test_block_within_dim_pruner_vetoes_and_raises():
         prune(cfgs, {"N": 48})
     # the mx N-stage gate: veto only the AFFINE (SWIZZLED_SCALES=False) arm — kernels
     # without the axis (weight-only) mask their N tail and keep every BN
-    gated = block_within_dim_pruner(
-        "N", "BLOCK_SIZE_N", when=lambda args: not args.get("SWIZZLED_SCALES", True)
-    )
+    gated = block_within_dim_pruner("N", "BLOCK_SIZE_N", when=lambda args: not args.get("SWIZZLED_SCALES", True))
     assert len(gated(cfgs, {"N": 128})) == 3  # axis absent -> tail-masked kernel, no veto
     assert len(gated(cfgs, {"N": 128, "SWIZZLED_SCALES": True})) == 3
     assert [c.kwargs["BLOCK_SIZE_N"] for c in gated(cfgs, {"N": 128, "SWIZZLED_SCALES": False})] == [64, 128]
@@ -254,9 +252,7 @@ def test_failed_configs_do_not_consume_trial_budget(full_search):
     y = torch.empty_like(x)
     _budget_kernel[(1,)](x, y, 32)
     torch.accelerator.synchronize()
-    measured = [
-        ms for ms in _budget_kernel.configs_timings.values() if ms != float("inf")
-    ]
+    measured = [ms for ms in _budget_kernel.configs_timings.values() if ms != float("inf")]
     assert len(measured) == 3, _budget_kernel.configs_timings
 
 
@@ -275,7 +271,8 @@ def test_routed_banks_read_disjoint_experts():
         assert len(routed) == 3 and not routed & seen
         assert bank_ids[0] == bank_ids[2]  # rows sharing an expert still share one
         seen |= routed
-    assert len(routed_banks({"ExpertIds": ids}, *active_experts(ids, None, experts), 6)) == 5  # the stack holds 5 blocks of 3
+    # the stack holds 5 blocks of 3
+    assert len(routed_banks({"ExpertIds": ids}, *active_experts(ids, None, experts), 6)) == 5
 
     start = torch.tensor([0, 0, 4, 4, 9, 9, 9, 9, 10] + [10] * 8, device=TEST_DEVICE, dtype=torch.int32)
     counts = (start[1:] - start[:-1]).tolist()
@@ -362,7 +359,8 @@ def test_act_quant_arms_are_bit_equal():
     # each arm pinned through the op's path tuner (affine scales: no cuBLAS route, so the Triton kernel runs)
     op = internals.matmul.mx_dynamic_matmul
     inline_out, offline_out = (
-        op.paths._run(arm, (A, B, None, Bs), {"output_dtype": torch.bfloat16})[0] for arm in ("inline_quant", "offline_quant")
+        op.paths._run(arm, (A, B, None, Bs), {"output_dtype": torch.bfloat16})[0]
+        for arm in ("inline_quant", "offline_quant")
     )
     assert torch.equal(inline_out, offline_out)
 
@@ -388,9 +386,7 @@ def test_cross_process_determinism_block_dynamic_grouped():
         "print(out.double().sum().item())\n"
     )
     sums = {
-        subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, check=True
-        ).stdout.strip()
+        subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True).stdout.strip()
         for _ in range(3)
     }
     assert len(sums) == 1, f"cross-process outputs diverged: {sums}"
@@ -436,9 +432,7 @@ def test_compile_failures_are_memoized_across_keys(caplog, full_search):
             y = torch.empty_like(x)
             _memo_kernel[(1,)](x, y, n)
             torch.accelerator.synchronize()
-    msgs = [
-        r.getMessage() for r in caplog.records if "failed to compile" in r.getMessage()
-    ]
+    msgs = [r.getMessage() for r in caplog.records if "failed to compile" in r.getMessage()]
     assert len(msgs) == 2, msgs
     assert "[memoized]" not in msgs[0] or "[memoized]" in msgs[1]
     assert "[memoized]" in msgs[1], msgs[1]
@@ -449,13 +443,12 @@ def test_basin_anchors_cover_interior_and_wide_output_tiles():
     """Each swap basin gets an interior anchor and a wide output tile, both with
     middle K, warp, and stage settings rather than lexicographic extremes.
     """
-    grid = itertools.product(
-        (False, True), (16, 64, 128), (64, 128, 256), (64, 128, 256), (4, 8, 16), (2, 4, 6)
-    )
+    grid = itertools.product((False, True), (16, 64, 128), (64, 128, 256), (64, 128, 256), (4, 8, 16), (2, 4, 6))
     configs = [
         triton.Config(
             {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk, "SWAP_AB": swap},
-            num_warps=warps, num_stages=stages,
+            num_warps=warps,
+            num_stages=stages,
         )
         for swap, bm, bn, bk, warps, stages in grid
     ]
@@ -463,8 +456,10 @@ def test_basin_anchors_cover_interior_and_wide_output_tiles():
     @bayesian_autotune(configs, [], path_anchor_axes=("SWAP_AB",))
     @triton.jit
     def kernel(
-        BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
-        BLOCK_SIZE_K: tl.constexpr, SWAP_AB: tl.constexpr,
+        BLOCK_SIZE_M: tl.constexpr,
+        BLOCK_SIZE_N: tl.constexpr,
+        BLOCK_SIZE_K: tl.constexpr,
+        SWAP_AB: tl.constexpr,
     ):
         pass
 
@@ -474,7 +469,10 @@ def test_basin_anchors_cover_interior_and_wide_output_tiles():
         assert c.kwargs["BLOCK_SIZE_K"] == 128
         assert c.num_warps == 8 and c.num_stages == 4
     assert [(c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"]) for c in anchors] == [
-        (64, 128), (128, 256), (64, 128), (128, 256),
+        (64, 128),
+        (128, 256),
+        (64, 128),
+        (128, 256),
     ]
 
 
@@ -491,8 +489,7 @@ def test_runoff_winner_uses_remeasured_candidates(monkeypatch):
     # Exercise runoff even when the surrounding correctness run limits tuning to one trial.
     monkeypatch.setattr(kernel, "n_trials", len(configs))
     monkeypatch.setattr(kernel, "runoff", True)
-    samples = {16: iter((1.0, 6.0)), 32: iter((2.0, 5.0)),
-               64: iter((3.0, 7.0)), 128: iter((4.0,))}
+    samples = {16: iter((1.0, 6.0)), 32: iter((2.0, 5.0)), 64: iter((3.0, 7.0)), 128: iter((4.0,))}
     monkeypatch.setattr(kernel, "_bench", lambda *args, config, **kwargs: next(samples[config.kwargs["BLOCK"]]))
     winner = kernel._bayesian_search(configs, (), {}, ())
     assert winner.kwargs["BLOCK"] == 32
@@ -502,13 +499,11 @@ def test_runoff_winner_uses_remeasured_candidates(monkeypatch):
 def test_coupled_axes_cross_refinement_valley(monkeypatch):
     """K and pipeline stages must change together when either change alone is slower: a declared coupling or the
     pair step (two-axis neighbors of the converged winner) crosses the valley, plain coordinate descent does not."""
-    configs = [
-        triton.Config({"BLOCK_SIZE_K": bk}, num_stages=stages)
-        for bk in (128, 256) for stages in (2, 3)
-    ]
+    configs = [triton.Config({"BLOCK_SIZE_K": bk}, num_stages=stages) for bk in (128, 256) for stages in (2, 3)]
     scores = {(128, 2): 10.0, (128, 3): 12.0, (256, 2): 12.0, (256, 3): 1.0}
     winners = []
     for coupled_axes, max_pair_trials in (((), 0), ((("BLOCK_SIZE_K", "num_stages"),), 0), ((), 24)):
+
         @bayesian_autotune(configs, [], coupled_axes=coupled_axes, cache_results=False)
         @triton.jit
         def kernel(BLOCK_SIZE_K: tl.constexpr):

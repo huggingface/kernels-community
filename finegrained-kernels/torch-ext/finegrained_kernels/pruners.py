@@ -15,7 +15,16 @@
 import torch
 import triton
 
-from .compat import FP8_DTYPE, is_nvidia, get_active_device_type, is_sm10x, is_triton_greater_or_equal, is_sm90, sm_count, sm_shared_memory_limit
+from .compat import (
+    FP8_DTYPE,
+    is_nvidia,
+    get_active_device_type,
+    is_sm10x,
+    is_triton_greater_or_equal,
+    is_sm90,
+    sm_count,
+    sm_shared_memory_limit,
+)
 from .mma import MMA_N_ATOM_WIDTH
 
 # ── config pruners ────────────────────────────────────────────────────────────
@@ -128,9 +137,7 @@ def config_dim(c, all_args, name):
     bug, and a made-up value would silently mis-prune."""
     v = c.kwargs.get(name, all_args.get(name))
     if v is None:
-        raise ValueError(
-            f"pruner needs {name} (autotune config meta or launch arg); none found"
-        )
+        raise ValueError(f"pruner needs {name} (autotune config meta or launch arg); none found")
     return v
 
 
@@ -215,8 +222,11 @@ def int_scale_group_tile_pruner(divides_k: bool = True):
     def ok(c, args):
         # The packed scalar decode helpers support bf16/fp16 and INT8; FP8 operands only against INT4 weights
         # (int4_e4m3_scalar, the table lookup), on NVIDIA.
-        if (activation_dtype(args) == torch.float8_e4m3fn and c.kwargs.get("COMPUTE_MODE") == "scalar"
-                and not (args.get("INT_BITS") == 4 and is_nvidia())):
+        if (
+            activation_dtype(args) == torch.float8_e4m3fn
+            and c.kwargs.get("COMPUTE_MODE") == "scalar"
+            and not (args.get("INT_BITS") == 4 and is_nvidia())
+        ):
             return False
         # INT32 partials must stay integral through the final K sum; the split-K workspace is FP32.
         if activation_dtype(args) == torch.int8 and c.kwargs.get("SPLIT_K", 1) != 1:
@@ -224,8 +234,10 @@ def int_scale_group_tile_pruner(divides_k: bool = True):
         bk, group = c.kwargs["BLOCK_SIZE_K"], args["SCALE_GROUP_K"]
         if c.kwargs.get("SCALE_MODE", "tile") == "acc" and not (
             # the scale on the step's fp32 partial: one group over the tile, a float MMA, no second-level scale
-            bk <= group and activation_dtype(args) in (torch.bfloat16, torch.float16)
-            and c.kwargs.get("COMPUTE_MODE", "dot") == "dot" and args.get("BsGlobal") is None
+            bk <= group
+            and activation_dtype(args) in (torch.bfloat16, torch.float16)
+            and c.kwargs.get("COMPUTE_MODE", "dot") == "dot"
+            and args.get("BsGlobal") is None
         ):
             return False
         if group > bk:
@@ -363,7 +375,8 @@ def nvfp4_requant_warps_pruner():
 
     return config_filter(
         ok,
-        when=lambda args: args.get("GATE") and args.get("OUTPUT_FORMAT") == "nvfp4"
+        when=lambda args: args.get("GATE")
+        and args.get("OUTPUT_FORMAT") == "nvfp4"
         and not is_triton_greater_or_equal("3.7"),
     )
 
@@ -398,8 +411,15 @@ def dgrad_grouped_warps_pruner():
     config, 2 warps / 3 stages with a BM=128 BN=128 BK=256 pointer-dY / descriptor-W tile, returns WRONG values (B200,
     MXFP8 W, relative error 1.39 in 3/3 processes). Every other admitted config is correct on 3.6, and this one at
     4 warps or on 3.7.1 / 3.9 is too. Applies below Triton 3.7 only."""
-    bad = {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 256, "A_MEMORY_MODE": "pointer",
-           "B_MEMORY_MODE": "host_descriptor", "num_warps": 2, "num_stages": 3}
+    bad = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 256,
+        "A_MEMORY_MODE": "pointer",
+        "B_MEMORY_MODE": "host_descriptor",
+        "num_warps": 2,
+        "num_stages": 3,
+    }
 
     def ok(c, args):
         kw = c.all_kwargs()
@@ -444,9 +464,7 @@ def gated_pointer_weight_warp_spec_pruner():
             or config_dim(c, args, "BLOCK_SIZE_M") < 128
         )
 
-    return config_filter(
-        ok, when=lambda args: args.get("GATE", False) and get_active_device_type() == "cuda"
-    )
+    return config_filter(ok, when=lambda args: args.get("GATE", False) and get_active_device_type() == "cuda")
 
 
 def fp4_act_gate_warp_spec_pruner():
@@ -508,9 +526,7 @@ def gate_tile_cap_pruner(max_bn: int = 32):
     def ok(c, args):
         return config_dim(c, args, "BLOCK_SIZE_N") <= max_bn
 
-    return config_filter(
-        ok, when=lambda args: args.get("GATE", False) and get_active_device_type() == "xpu"
-    )
+    return config_filter(ok, when=lambda args: args.get("GATE", False) and get_active_device_type() == "xpu")
 
 
 def affine_scale_warp_spec_pruner():
@@ -692,11 +708,7 @@ def mx_config_pruner(k_arg: str, n_arg: str | None = None, block_within_k: bool 
         # contraction dim (e.g. gpt-oss K=2880). "The BK>=128 basin owns the shape" is a
         # basin claim, not an A/B — the fence only trims trial-budget dilution, so lifting
         # it costs tune time, not results.
-        if (
-            not c.kwargs.get("SWAP_AB")
-            and config_dim(c, args, "BLOCK_SIZE_K") < 128
-            and args[k_arg] % 128 == 0
-        ):
+        if not c.kwargs.get("SWAP_AB") and config_dim(c, args, "BLOCK_SIZE_K") < 128 and args[k_arg] % 128 == 0:
             return False
         # swapped rows < 128 run the bf16-upcast fallback (the native microscaled MMA
         # gates on the M operand being exactly 128) — correct, never wins, TPE poison
@@ -772,9 +784,7 @@ def mx_config_pruner(k_arg: str, n_arg: str | None = None, block_within_k: bool 
         # SWIZZLED_SCALES axis) clamp their scale pointers in-bounds and mask the tail in the
         # epilogue (N_COLS), so both keep non-dividing BN.
         stages.append(
-            block_within_dim_pruner(
-                n_arg, "BLOCK_SIZE_N", when=lambda args: not args.get("SWIZZLED_SCALES", True)
-            )
+            block_within_dim_pruner(n_arg, "BLOCK_SIZE_N", when=lambda args: not args.get("SWIZZLED_SCALES", True))
         )
     # trap gates run FIRST (on the full grid, raising when empty); the poison fences after
     # them are advisory, so an emptying poison fence falls back to trap-clean survivors —
@@ -784,9 +794,7 @@ def mx_config_pruner(k_arg: str, n_arg: str | None = None, block_within_k: bool 
         *stages,
         config_filter(dot_scaled_act_dtype_ok),
         config_filter(nvfp4_native_ok, when=scales_are_e4m3),
-        config_filter(
-            mma_trap_ok, when=lambda args: is_sm10x(), on_empty=raise_all_mma_trapped
-        ),
+        config_filter(mma_trap_ok, when=lambda args: is_sm10x(), on_empty=raise_all_mma_trapped),
         config_filter(
             dot_arm_ok,
             when=lambda args: is_sm10x()
@@ -890,8 +898,7 @@ def block_dynamic_mma_width_pruner():
 
     return config_filter(
         ok,
-        when=lambda args: is_sm10x()
-        and getattr(args.get("As"), "dtype", None) == torch.uint8,
+        when=lambda args: is_sm10x() and getattr(args.get("As"), "dtype", None) == torch.uint8,
         on_empty=raise_all_too_wide,
     )
 
@@ -976,9 +983,7 @@ def scale_subblock_pruner(min_ctas_per_sm: int = 4):
         if block_n is None:
             return True
         bn = config_dim(c, args, "BLOCK_SIZE_N")
-        starved = args["S"] * triton.cdiv(args["N"], block_n) < min_ctas_per_sm * sm_count(
-            args["B"].device.index
-        )
+        starved = args["S"] * triton.cdiv(args["N"], block_n) < min_ctas_per_sm * sm_count(args["B"].device.index)
         if args.get("OUTPUT_FORMAT") is not None or not starved:
             return bn == block_n
         return bn <= block_n and args["N"] % bn == 0
@@ -1083,13 +1088,17 @@ def _ws_w8_prefill_tile(c, args) -> bool:
     a, b = c.kwargs.get("A_MEMORY_MODE"), c.kwargs.get("B_MEMORY_MODE")
     return (
         c.kwargs.get("COMPUTE_MODE") == "dot"
-        and a == b == "host_descriptor" and args.get("GatherIdx") is None
+        and a == b == "host_descriptor"
+        and args.get("GatherIdx") is None
         and not c.kwargs.get("PACKED_SCHEDULE")
         and c.kwargs.get("PIPELINE", "k_loop") == "k_loop"
         and not (
-            c.kwargs.get("SWAP_AB") and not args.get("GATE", False) and (
+            c.kwargs.get("SWAP_AB")
+            and not args.get("GATE", False)
+            and (
                 args.get("WEIGHT_VALUES_PER_BYTE") == 1
-                or "WEIGHT_VALUES_PER_BYTE" in args and not is_triton_greater_or_equal("3.9")
+                or "WEIGHT_VALUES_PER_BYTE" in args
+                and not is_triton_greater_or_equal("3.9")
             )
         )
         and config_dim(c, args, "BLOCK_SIZE_N") == 128
@@ -1106,19 +1115,25 @@ def _ws_w8_pipeline_tile(c, args) -> bool:
     return (
         c.kwargs.get("PIPELINE") in ("tile_loop", "flattened")
         and c.kwargs.get("SWAP_AB")
-        and a == b == "host_descriptor" and args.get("GatherIdx") is None
+        and a == b == "host_descriptor"
+        and args.get("GatherIdx") is None
         and c.num_stages == 2
         and (
-            config_dim(c, args, "BLOCK_SIZE_K") == 256 and (
-                args.get("GATE", False) and config_dim(c, args, "BLOCK_SIZE_N") == 64
+            config_dim(c, args, "BLOCK_SIZE_K") == 256
+            and (
+                args.get("GATE", False)
+                and config_dim(c, args, "BLOCK_SIZE_N") == 64
                 or (
-                    args.get("INT_BITS") in (2, 4, 8) and not args.get("GATE", False)
+                    args.get("INT_BITS") in (2, 4, 8)
+                    and not args.get("GATE", False)
                     and config_dim(c, args, "BLOCK_SIZE_N") == 128
-                    and c.kwargs.get("PACKED_SCHEDULE") and c.kwargs.get("PIPELINE") == "flattened"
+                    and c.kwargs.get("PACKED_SCHEDULE")
+                    and c.kwargs.get("PIPELINE") == "flattened"
                 )
             )
             or (
-                "WEIGHT_VALUES_PER_BYTE" in args and not args.get("GATE", False)
+                "WEIGHT_VALUES_PER_BYTE" in args
+                and not args.get("GATE", False)
                 and config_dim(c, args, "BLOCK_SIZE_N") == 128
                 and config_dim(c, args, "BLOCK_SIZE_K") == 128
             )
@@ -1148,7 +1163,11 @@ def warp_spec_scatter_epilogue_pruner(max_tile_bytes: int = 64 * 1024):
     are correct. ``ACT_FN`` is not a tune key, so a gated tile counts as 2*BN wide."""
 
     def ok(c, args):
-        if not c.kwargs.get("WARP_SPEC") or c.kwargs.get("PIPELINE", "k_loop") != "k_loop" or args.get("ScatterIdx") is None:
+        if (
+            not c.kwargs.get("WARP_SPEC")
+            or c.kwargs.get("PIPELINE", "k_loop") != "k_loop"
+            or args.get("ScatterIdx") is None
+        ):
             return True
         knobs = {**args, **c.all_kwargs()}  # block-scaled kernels fix BLOCK_SIZE_N to the scale block as an argument
         cols = (2 if knobs.get("GATE") else 1) * knobs["BLOCK_SIZE_N"]
@@ -1192,9 +1211,7 @@ def warp_spec_memory_mode_pruner(weight_only: bool = False, gather_only: bool = 
     width law and belongs wherever gather width is decided."""
 
     def ok(c, args):
-        if gather_only and (
-            args.get("GatherIdx") is None or c.kwargs.get("A_MEMORY_MODE", "pointer") == "pointer"
-        ):
+        if gather_only and (args.get("GatherIdx") is None or c.kwargs.get("A_MEMORY_MODE", "pointer") == "pointer"):
             return True
         if not c.kwargs.get("WARP_SPEC"):
             return True
@@ -1204,12 +1221,13 @@ def warp_spec_memory_mode_pruner(weight_only: bool = False, gather_only: bool = 
         descriptor = a != "pointer" or b != "pointer"
         if _warp_spec_needs_descriptor_tile():
             w8_tile = (
-                weight_only and (_ws_w8_prefill_tile(c, args) or _ws_w8_pipeline_tile(c, args))
-                or not weight_only and _ws_w8_fp8_tile(c, args)
+                weight_only
+                and (_ws_w8_prefill_tile(c, args) or _ws_w8_pipeline_tile(c, args))
+                or not weight_only
+                and _ws_w8_fp8_tile(c, args)
             )
             return not descriptor or (
-                config_dim(c, args, "BLOCK_SIZE_M") == 128
-                and (c.num_warps == 4 or (w8_tile and c.num_warps == 8))
+                config_dim(c, args, "BLOCK_SIZE_M") == 128 and (c.num_warps == 4 or (w8_tile and c.num_warps == 8))
             )
         if descriptor:
             return True
@@ -1229,7 +1247,10 @@ def int_2d_warp_spec_pruner():
     tune (decode 5-10x off), so the exact boundary (tile bytes, width, warps) buys nothing. CUDA-only."""
 
     def ok(c, args):
-        mixed = c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer" and c.kwargs.get("B_MEMORY_MODE", "pointer") == "pointer"
+        mixed = (
+            c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
+            and c.kwargs.get("B_MEMORY_MODE", "pointer") == "pointer"
+        )
         return not (c.kwargs.get("WARP_SPEC") and mixed)
 
     return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
@@ -1352,9 +1373,13 @@ def mx_2d_swap_scope_pruner(max_m: int = 16):
             # Triton 3.9's ptxas-blackwell aborts (C7907 internal compiler error) on the 2-warp swapped dot_scaled tile
             # at BK >= 256 up to BN x BK = 128 x 512: 42 of 46 such configs at M=1, B200, NVFP4 5120x5120 and
             # SVDQuant 5376x21504; every 4-warp config and 2-warp BN=256 x BK=512 compile.
-            and not (is_triton_greater_or_equal("3.9") and c.kwargs.get("COMPUTE_MODE") == "dot_scaled"
-                     and c.num_warps == 2 and c.kwargs["BLOCK_SIZE_K"] >= 256
-                     and c.kwargs["BLOCK_SIZE_N"] * c.kwargs["BLOCK_SIZE_K"] <= 128 * 512)
+            and not (
+                is_triton_greater_or_equal("3.9")
+                and c.kwargs.get("COMPUTE_MODE") == "dot_scaled"
+                and c.num_warps == 2
+                and c.kwargs["BLOCK_SIZE_K"] >= 256
+                and c.kwargs["BLOCK_SIZE_N"] * c.kwargs["BLOCK_SIZE_K"] <= 128 * 512
+            )
         )
 
     return config_filter(ok)
@@ -1380,10 +1405,9 @@ def swizzled_out_bm_pruner():
     def ok(c, args):
         # a swapped token tile (grouped MX) scatters its scales by row instead of the 128-row block store: only BN
         # is pinned
-        return (
-            (c.kwargs.get("SWAP_AB") or config_dim(c, args, "BLOCK_SIZE_M") == 128)
-            and config_dim(c, args, "BLOCK_SIZE_N") == 128
-        )
+        return (c.kwargs.get("SWAP_AB") or config_dim(c, args, "BLOCK_SIZE_M") == 128) and config_dim(
+            c, args, "BLOCK_SIZE_N"
+        ) == 128
 
     return config_filter(ok, when=lambda args: args.get("SWIZZLED_OUT"))
 
@@ -1422,7 +1446,8 @@ def grouped_swap_scope_pruner(max_rows_per_expert: int = 128):
 
     def ok(c, args):
         # tokens_per_expert_bucket: bit_length(ceil(S / E)) + 4 from one row per expert up
-        return not c.kwargs.get("SWAP_AB") or args["tokens_per_expert_bit_length"] <= (max_rows_per_expert - 1).bit_length() + 4
+        max_bucket = (max_rows_per_expert - 1).bit_length() + 4
+        return not c.kwargs.get("SWAP_AB") or args["tokens_per_expert_bit_length"] <= max_bucket
 
     return config_filter(ok)
 
@@ -1444,10 +1469,9 @@ def swizzled_scales_bm_pruner():
 
     def ok(c, args):
         # a swapped token tile gathers its act scales by row (grouped_mx_swap_scope_pruner): only BN is pinned
-        return (
-            (c.kwargs.get("SWAP_AB") or config_dim(c, args, "BLOCK_SIZE_M") == 128)
-            and config_dim(c, args, "BLOCK_SIZE_N") % 128 == 0
-        )
+        return (c.kwargs.get("SWAP_AB") or config_dim(c, args, "BLOCK_SIZE_M") == 128) and config_dim(
+            c, args, "BLOCK_SIZE_N"
+        ) % 128 == 0
 
     return config_filter(ok, when=lambda args: args.get("SWIZZLED_SCALES"))
 
@@ -1484,7 +1508,8 @@ def swizzled_scale_config_pruner(allow_gate_subblock=False):
         bn = config_dim(c, args, "BLOCK_SIZE_N")
         # A sub-128 BN gathers its scale slice with async copies; under WARP_SPEC, a slice of under one byte per
         # thread trips Triton's 4/8/16-byte cp.async assert (MXFP8 2D BN=32 BK=128 at 8 warps; 4 warps or BK=256 fit).
-        if c.kwargs.get("WARP_SPEC") and bn < 128 and bn * (config_dim(c, args, "BLOCK_SIZE_K") // args["SCALE_GROUP_K"]) < 32 * c.num_warps:
+        scale_cols = config_dim(c, args, "BLOCK_SIZE_K") // args["SCALE_GROUP_K"]
+        if c.kwargs.get("WARP_SPEC") and bn < 128 and bn * scale_cols < 32 * c.num_warps:
             return False
         if args.get("GATE"):
             return bn == 128 or (allow_gate_subblock and bn in (32, 64))
@@ -1513,9 +1538,7 @@ def swizzled_scale_config_pruner(allow_gate_subblock=False):
             "which dim is short rather than guessing: pass affine (row-major) scales for it."
         )
 
-    return config_filter(
-        ok, when=lambda args: args.get("SWIZZLED_SCALES"), on_empty=raise_no_swizzled_tile
-    )
+    return config_filter(ok, when=lambda args: args.get("SWIZZLED_SCALES"), on_empty=raise_no_swizzled_tile)
 
 
 def block_static_grouped_matmul_pruner():
@@ -1526,7 +1549,8 @@ def block_static_grouped_matmul_pruner():
 
     def ok(c, args):
         return not (
-            args.get("GATE") and c.kwargs.get("WARP_SPEC")
+            args.get("GATE")
+            and c.kwargs.get("WARP_SPEC")
             and config_dim(c, args, "BLOCK_SIZE_M") == 128
             and c.kwargs.get("A_MEMORY_MODE", "pointer") == "pointer"
             and c.kwargs.get("B_MEMORY_MODE", "pointer") != "pointer"
@@ -1635,9 +1659,14 @@ def k_slices_pruner(max_bm: int = 32, max_bn: int = 64):
         if s == 1:
             return True
         bk = config_dim(c, args, "BLOCK_SIZE_K")
-        return (c.kwargs.get("COMPUTE_MODE", "dot") == "dot" and not c.kwargs.get("SWAP_AB") and not c.kwargs.get("WARP_SPEC")
-                and c.kwargs.get("BLOCK_SIZE_M", 16) <= max_bm and config_dim(c, args, "BLOCK_SIZE_N") <= max_bn
-                and bk // s >= 16)
+        return (
+            c.kwargs.get("COMPUTE_MODE", "dot") == "dot"
+            and not c.kwargs.get("SWAP_AB")
+            and not c.kwargs.get("WARP_SPEC")
+            and c.kwargs.get("BLOCK_SIZE_M", 16) <= max_bm
+            and config_dim(c, args, "BLOCK_SIZE_N") <= max_bn
+            and bk // s >= 16
+        )
 
     return config_filter(ok)
 
@@ -1676,7 +1705,9 @@ def scalar_block_m_pruner(m_arg: str):
     the dot configs stay."""
 
     def ok(c, args):
-        return c.kwargs.get("COMPUTE_MODE") != "scalar" or c.kwargs["BLOCK_SIZE_M"] == triton.next_power_of_2(args[m_arg])
+        return c.kwargs.get("COMPUTE_MODE") != "scalar" or c.kwargs["BLOCK_SIZE_M"] == triton.next_power_of_2(
+            args[m_arg]
+        )
 
     return config_filter(ok)
 
@@ -1710,10 +1741,11 @@ def mx_auxiliary_pruner():
         if c.kwargs["COMPUTE_MODE"] != "scalar" and not lora:
             return False
         return (
-            args["M"] == 1 and args["K"] // c.kwargs["BLOCK_SIZE_K"] >= 2 * split
-            and (lora
-                 or triton.cdiv(args["N"], c.kwargs["BLOCK_SIZE_N"]) < sm_count(args["A"].device.index))
+            args["M"] == 1
+            and args["K"] // c.kwargs["BLOCK_SIZE_K"] >= 2 * split
+            and (lora or triton.cdiv(args["N"], c.kwargs["BLOCK_SIZE_N"]) < sm_count(args["A"].device.index))
         )
+
     return config_filter(ok)
 
 
@@ -1767,9 +1799,7 @@ def descriptor_needs_prequant_pruner():
             and c.kwargs.get("B_MEMORY_MODE", "pointer") == "pointer"
         )
 
-    return config_filter(
-        ok, when=lambda args: args["A"].dtype not in (torch.float8_e4m3fn, torch.int8, torch.uint8)
-    )
+    return config_filter(ok, when=lambda args: args["A"].dtype not in (torch.float8_e4m3fn, torch.int8, torch.uint8))
 
 
 def descriptor_support_pruner():
@@ -1806,7 +1836,8 @@ def descriptor_support_pruner():
 def persistent_tmem_pruner():
     """``early_config_prune`` for the persistent output-tile pipelines (``PIPELINE`` ``"tile_loop"`` / ``"flattened"``)
     on sm_10x: they double-buffer the accumulator in tensor memory so the epilogue overlaps the next tile, two sets of
-    ``BLOCK_SIZE_N`` fp32 columns (``2 * BLOCK_SIZE_N`` under GATE) against ``TMEM_COLUMNS``. Above that the compile fails cleanly
+    ``BLOCK_SIZE_N`` fp32 columns (``2 * BLOCK_SIZE_N`` under GATE) against ``TMEM_COLUMNS``. Above that the compile
+    fails cleanly
     (``OutOfResources: tensor memory, Required: 1024``, the dense block-dynamic GATE BM128 BN256 warp-specialized
     tile loop) in every tune that samples it; this drops them before the compile."""
 
@@ -1864,8 +1895,11 @@ def gate_stacked_tmem_trap_pruner():
 
 
 def smem_pruner(
-    k_dim="BLOCK_SIZE_K", full_stages: bool = False, pointer_ws_extra_stage: bool = False,
-    ws_full_stages: bool = False, raw_a_staged: bool = False,
+    k_dim="BLOCK_SIZE_K",
+    full_stages: bool = False,
+    pointer_ws_extra_stage: bool = False,
+    ws_full_stages: bool = False,
+    raw_a_staged: bool = False,
 ):
     """``early_config_prune`` dropping configs whose shared memory certainly cannot fit: lower bounds on the TTGIR
     ``local_alloc`` buffers (checked against ``metadata.shared``), so omitted storage only keeps borderline configs for
@@ -1910,8 +1944,10 @@ def smem_pruner(
         # OutOfResources, 2026-11-24). Older Triton buffers all num_stages.
         full_unquantized = unquantized and not is_triton_greater_or_equal("3.9")
         stages = c.num_stages if full_unquantized or all_live else c.num_stages - 1
-        if pointer_ws_extra_stage and c.kwargs.get("WARP_SPEC") and (
-            c.kwargs.get("A_MEMORY_MODE", "pointer") == c.kwargs.get("B_MEMORY_MODE", "pointer") == "pointer"
+        if (
+            pointer_ws_extra_stage
+            and c.kwargs.get("WARP_SPEC")
+            and (c.kwargs.get("A_MEMORY_MODE", "pointer") == c.kwargs.get("B_MEMORY_MODE", "pointer") == "pointer")
         ):
             stages += 1
         packed = 2 if b.dtype == torch.uint8 else 1
@@ -2135,8 +2171,11 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
     if two_d and not tc and int_words and bm < 64:
         # the 2D INT mma.sync loop stages the decoded tile for INT8 up to 64 values a thread, for INT4/INT2 only when
         # K is split and each thread holds one weight row
-        staged = rows * bk <= 64 * 32 * warps if args.get("INT_BITS") == 8 else (
-            (k.get("K_SLICES") or 1) > 1 and rows >= 32 * warps)
+        staged = (
+            rows * bk <= 64 * 32 * warps
+            if args.get("INT_BITS") == 8
+            else ((k.get("K_SLICES") or 1) > 1 and rows >= 32 * warps)
+        )
     elif not tc and int_words and k.get("SCALE_MODE", "tile") == "tile":
         if args.get("Bz") is None:
             staged = bm >= 64 or rows * bk <= 64 * 32 * warps
@@ -2289,8 +2328,11 @@ def _int_group_tiles(c, args, rows: int) -> int:
     pipelined under ``_affine_scales_stream`` when a row's groups span >= 4 bytes (one asynchronous copy)."""
     groups = config_dim(c, args, "BLOCK_SIZE_K") // args["SCALE_GROUP_K"]
     tiles = (t for t in (args["Bs"], args.get("Bz")) if t is not None)
-    return sum(rows * groups * t.element_size() for t in tiles
-               if groups * t.element_size() >= 4 and _affine_scales_stream(t, rows, groups * t.element_size(), c.num_warps))
+    return sum(
+        rows * groups * t.element_size()
+        for t in tiles
+        if groups * t.element_size() >= 4 and _affine_scales_stream(t, rows, groups * t.element_size(), c.num_warps)
+    )
 
 
 def weight_only_2d_smem(c, args) -> int:

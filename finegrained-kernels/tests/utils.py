@@ -29,15 +29,9 @@ NVFP4_SCALE_GROUP_K = internals.compat.NVFP4_SCALE_GROUP_K
 is_sm10x = internals.compat.is_sm10x
 prepare_nvfp4_csf_scales = internals.scales.prepare_nvfp4_csf_scales
 
-TEST_DEVICE = (
-    torch.accelerator.current_accelerator().type
-    if torch.accelerator.is_available()
-    else None
-)
+TEST_DEVICE = torch.accelerator.current_accelerator().type if torch.accelerator.is_available() else None
 # FP8 kernels require Ada (SM89) or newer on CUDA, the first with FP8 tensor cores.
-SUPPORTS_FP8 = TEST_DEVICE == "xpu" or (
-    TEST_DEVICE == "cuda" and torch.cuda.get_device_capability() >= (8, 9)
-)
+SUPPORTS_FP8 = TEST_DEVICE == "xpu" or (TEST_DEVICE == "cuda" and torch.cuda.get_device_capability() >= (8, 9))
 # The MX paths (MXFP4/MXFP8) need no extra gate: ``tl.dot_scaled`` runs natively on
 # Blackwell (SM100+) and via software emulation (the DecomposeScaledBlocked pass —
 # upcast to bf16/fp16, then a standard MMA) everywhere else. Their only real
@@ -73,6 +67,7 @@ SWEEP_COLLAPSED_AXES = ("GROUP_SIZE_M", "PROGRAMS_PER_SM", "maxnreg")
 def sweep_configs(configs):
     """``configs`` with ``SWEEP_COLLAPSED_AXES`` collapsed, keeping the value furthest from the default (the deepest
     group, the most programs per SM, the register cap), so the remapped, looped and capped paths are the ones run."""
+
     def collapsed(config):
         return tuple(-1 if (v := config.all_kwargs().get(axis)) is None else v for axis in SWEEP_COLLAPSED_AXES)
 
@@ -153,17 +148,11 @@ def make_weights(
 
     if is_fp4:
         block_n, block_k = block_size
-        assert block_n == 1, (
-            f"E2M1 scales are per-row; block_n must be 1, got {block_n}"
-        )
-        assert in_features % block_k == 0, (
-            f"K ({in_features}) must be divisible by block_k ({block_k})"
-        )
+        assert block_n == 1, f"E2M1 scales are per-row; block_n must be 1, got {block_n}"
+        assert in_features % block_k == 0, f"K ({in_features}) must be divisible by block_k ({block_k})"
         scale_dtype, scale_layout, qmax = torch.float8_e8m0fnu, "block", E2M1_MAX
     else:
-        block_n, block_k = (
-            block_size if block_size is not None else (out_features, in_features)
-        )
+        block_n, block_k = block_size if block_size is not None else (out_features, in_features)
         qmax = FP8_MAX
 
     W = torch.randn(E, out_features, in_features, dtype=torch.float32, device=device)
@@ -307,9 +296,7 @@ def dq_grouped(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
 def dq_block_fp8(B, Bs, block_n: int, block_k: int) -> torch.Tensor:
     """(E, N, K) E4M3 + (E, ceil(N/bn), ceil(K/bk)) block inv-scales -> fp32. The scale grid tiles
     with ceil, so a non-aligned N/K leaves a partial last block — trim the expanded scale to B."""
-    s = torch.repeat_interleave(
-        torch.repeat_interleave(dq_scale(Bs), block_n, dim=-2), block_k, dim=-1
-    )
+    s = torch.repeat_interleave(torch.repeat_interleave(dq_scale(Bs), block_n, dim=-2), block_k, dim=-1)
     return B.float() * s[..., : B.shape[-2], : B.shape[-1]]
 
 
@@ -437,9 +424,10 @@ WEIGHTS = {
     # Block-FP8 W8A8 with UE8M0 (power-of-two) block scales — the DeepSeek-V4 attn / B200
     # deployment format that routes through the kernel's tcgen05 dot_scaled arm.
     "fp8_128x128_ue8m0": dict(
-        make=lambda N, K, E: (*make_weights(
-            N, K, TEST_DEVICE, [128, 128], scale_dtype=torch.float8_e8m0fnu, num_experts=E
-        ), None),
+        make=lambda N, K, E: (
+            *make_weights(N, K, TEST_DEVICE, [128, 128], scale_dtype=torch.float8_e8m0fnu, num_experts=E),
+            None,
+        ),
         dequant=lambda B, Bs, g=None: dq_block_fp8(B, Bs, 128, 128),
         activation_formats=("fp8", "bf16"),
         requant_formats=("fp8",),
@@ -451,9 +439,10 @@ WEIGHTS = {
         dq_act=lambda q, s: q.float() * torch.repeat_interleave(dq_scale(s), 128, dim=-1),
     ),
     "fp8_tensor": dict(
-        make=lambda N, K, E: (*make_weights(
-            N, K, TEST_DEVICE, None, scale_layout="per_tensor_3d", num_experts=E
-        ), None),
+        make=lambda N, K, E: (
+            *make_weights(N, K, TEST_DEVICE, None, scale_layout="per_tensor_3d", num_experts=E),
+            None,
+        ),
         dequant=lambda B, Bs, g=None: B.float() * Bs.float().reshape(-1, 1, 1),
         activation_formats=("fp8", "bf16"),
         requant_formats=(),
@@ -562,9 +551,7 @@ def _scale_to_fp32(s: torch.Tensor) -> torch.Tensor:
     return s.float()
 
 
-def dequantize_weight(
-    B: torch.Tensor, Bs: torch.Tensor, *, global_scale: torch.Tensor | None = None
-) -> torch.Tensor:
+def dequantize_weight(B: torch.Tensor, Bs: torch.Tensor, *, global_scale: torch.Tensor | None = None) -> torch.Tensor:
     """A quantized weight back to fp32, for any format the ops accept: E4M3 or packed-E2M1
     values, per-tensor / block / per-row-group scales, with the optional NVFP4 second-level
     global folded in. Host-side torch — the correctness path, not the fast one."""
@@ -583,9 +570,12 @@ def dequantize_weight(
         out = values * s.reshape(1)
     else:
         rows, cols = values.shape[-2], values.shape[-1]
-        out = values * s.repeat_interleave(rows // s.shape[-2], dim=-2).repeat_interleave(
-            cols // s.shape[-1], dim=-1
-        )[..., :rows, :cols]
+        out = (
+            values
+            * s.repeat_interleave(rows // s.shape[-2], dim=-2).repeat_interleave(cols // s.shape[-1], dim=-1)[
+                ..., :rows, :cols
+            ]
+        )
     if global_scale is not None:
         out = out * global_scale.float().reshape(-1)[0]
     return out
@@ -631,23 +621,15 @@ def encode_csf_scales(scales):
     )
     streams = []
     for expert in range(experts):
-        positions = (
-            ((delta[expert] < 0) | (delta[expert] > 15)).flatten().nonzero().flatten()
-        )
-        streams.append(
-            (positions | (values[expert].flatten()[positions].long() << 24)).to(
-                torch.uint32
-            )
-        )
+        positions = ((delta[expert] < 0) | (delta[expert] > 15)).flatten().nonzero().flatten()
+        streams.append((positions | (values[expert].flatten()[positions].long() << 24)).to(torch.uint32))
     return fixed, streams
 
 
 def prepare_csf(scales):
     """Encode dense NVFP4 scales to the prepared CSF streams ``(fixed, exceptions, expert_offsets)``."""
     fixed, exceptions = encode_csf_scales(scales)
-    return prepare_nvfp4_csf_scales(
-        fixed.to(scales.device), [stream.to(scales.device) for stream in exceptions]
-    )
+    return prepare_nvfp4_csf_scales(fixed.to(scales.device), [stream.to(scales.device) for stream in exceptions])
 
 
 def prepare_weight_scales(scales, csf_encoding, fn, compiled=False):
@@ -659,8 +641,13 @@ def prepare_weight_scales(scales, csf_encoding, fn, compiled=False):
 
     def run(A, B, As, Bs, **kwargs):
         return fn(
-            A, B, As, fixed, b_scale_exceptions=exceptions,
-            b_scale_exception_offsets=expert_offsets, **kwargs,
+            A,
+            B,
+            As,
+            fixed,
+            b_scale_exceptions=exceptions,
+            b_scale_exception_offsets=expert_offsets,
+            **kwargs,
         )
 
     return maybe_compile(run, compiled)
@@ -698,6 +685,4 @@ def dequant_gate_up(row: dict, B, Bs, Bs_global=None) -> torch.Tensor:
     """fp32 of a ``make_gate_up`` weight, each projection dequantized against its own scales."""
     if not _row_scaled(Bs, Bs_global):
         return row["dequant"](B, Bs, Bs_global)
-    return interleave_rows(*(
-        row["dequant"](B[..., p::2, :], None if Bs is None else Bs[..., p::2, :]) for p in (0, 1)
-    ))
+    return interleave_rows(*(row["dequant"](B[..., p::2, :], None if Bs is None else Bs[..., p::2, :]) for p in (0, 1)))

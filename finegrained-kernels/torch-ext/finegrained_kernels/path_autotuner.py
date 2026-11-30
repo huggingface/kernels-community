@@ -42,13 +42,17 @@ def _cold_banks(args, kwargs, min_bytes=1 << 20):
     that one pass over them reads more than twice L2 (``rotation_count``), within half the free memory: a path is
     timed reading its operands from memory, as a model step does, not from the L2 a replayed single call leaves
     warm. A call whose operands already exceed that (a MoE weight stack) is timed as it is."""
-    tensors = {id(t): t for t in (*args, *kwargs.values())
-               if isinstance(t, torch.Tensor) and t.is_cuda and t.untyped_storage().nbytes() >= min_bytes}
+    tensors = {
+        id(t): t
+        for t in (*args, *kwargs.values())
+        if isinstance(t, torch.Tensor) and t.is_cuda and t.untyped_storage().nbytes() >= min_bytes
+    }
     if not tensors:
         return [(args, kwargs)]
     nbytes = sum(t.untyped_storage().nbytes() for t in tensors.values())
     device = next(iter(tensors.values())).device
     count = min(rotation_count(nbytes, device), max(1, free_device_bytes(device) // 2 // nbytes + 1))
+
     def bank():
         copies = {key: t.clone() for key, t in tensors.items()}
 
@@ -133,10 +137,17 @@ class PathAutotuner:
 
     def _tune(self, key, offered):
         args, kwargs = self._call.get()
-        cache_key = hashlib.sha256("-".join([
-            triton_key(), self._source_hash, str(sorted(get_cache_invalidating_env_vars().items())),
-            torch.cuda.get_device_name(), str(key),
-        ]).encode("utf-8")).hexdigest()
+        cache_key = hashlib.sha256(
+            "-".join(
+                [
+                    triton_key(),
+                    self._source_hash,
+                    str(sorted(get_cache_invalidating_env_vars().items())),
+                    torch.cuda.get_device_name(),
+                    str(key),
+                ]
+            ).encode("utf-8")
+        ).hexdigest()
         cache = get_cache_manager(cache_key)
         file_name = f"{self.name[:150]}.path_autotune.json"
 
@@ -167,8 +178,9 @@ class PathAutotuner:
                     functools.partial(_run_banks, self._run, path, banks), quantiles=(0.5,), cudagraph=True, rep=100
                 ) / len(banks)
             best = min(timings, key=timings.get)
-            logger.info("[autotune] %s %s: %s -> %s", self.name, key,
-                        {p: f"{t * 1e3:.1f}us" for p, t in timings.items()}, best)
+            logger.info(
+                "[autotune] %s %s: %s -> %s", self.name, key, {p: f"{t * 1e3:.1f}us" for p, t in timings.items()}, best
+            )
             try:
                 cache.put(json.dumps({"best": best, "timings_ms": timings}), file_name, binary=False)
             except Exception as e:

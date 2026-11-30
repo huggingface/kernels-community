@@ -83,7 +83,9 @@ def rebind_bd_descriptors(nargs):
     """Per-config pre_hook: set the A and B host-TMA boxes to the tuned tile over the
     ``(rows, K)`` matrices — ``[BLOCK_SIZE_M, block_k]`` and ``[BLOCK_SIZE_N, block_k]``."""
     rebind_operand_box(nargs, "A_MEMORY_MODE", "ADescriptor", nargs["BLOCK_SIZE_M"], nargs["block_k"])
-    rebind_operand_box(nargs, "B_MEMORY_MODE", "BDescriptor", (2 if nargs.get("GATE") else 1) * nargs["BLOCK_SIZE_N"], nargs["block_k"])
+    rebind_operand_box(
+        nargs, "B_MEMORY_MODE", "BDescriptor", (2 if nargs.get("GATE") else 1) * nargs["BLOCK_SIZE_N"], nargs["block_k"]
+    )
 
 
 def weight_values_per_element(nargs) -> int:
@@ -109,7 +111,9 @@ def rebind_mx_descriptors(nargs):
     wvpb = 2 if nargs["B"].dtype == torch.uint8 else 1
     bk = nargs["BLOCK_SIZE_K"]
     rebind_operand_box(nargs, "A_MEMORY_MODE", "ADescriptor", nargs["BLOCK_SIZE_M"], bk // avpb)
-    rebind_operand_box(nargs, "B_MEMORY_MODE", "BDescriptor", (2 if nargs.get("GATE") else 1) * nargs["BLOCK_SIZE_N"], bk // wvpb)
+    rebind_operand_box(
+        nargs, "B_MEMORY_MODE", "BDescriptor", (2 if nargs.get("GATE") else 1) * nargs["BLOCK_SIZE_N"], bk // wvpb
+    )
     # SWIZZLE_32_4_4 scale boxes: [1, BLOCK//128, (BK // SCALE_GROUP_K) // 4, 2, 256]. Only where the
     # scale is actually swizzled — else the SA/SB descriptor is a dummy aliased to the operand
     # descriptor, and stamping a scale box would clobber its [BM, BK] operand box. The weight is
@@ -155,8 +159,11 @@ def rebind_batched_weight_descriptor(nargs):
     """Per-config pre_hook: the batched weight box ``[(2 if GATE else 1) * BLOCK_SIZE_N, BLOCK_SIZE_K //
     values_per_element]`` — packed fp4 bytes hold 2 values, integer words ``K // K_stored``."""
     rebind_operand_box(
-        nargs, "B_MEMORY_MODE", "BDescriptor",
-        (2 if nargs.get("GATE") else 1) * nargs["BLOCK_SIZE_N"], nargs["BLOCK_SIZE_K"] // weight_values_per_element(nargs),
+        nargs,
+        "B_MEMORY_MODE",
+        "BDescriptor",
+        (2 if nargs.get("GATE") else 1) * nargs["BLOCK_SIZE_N"],
+        nargs["BLOCK_SIZE_K"] // weight_values_per_element(nargs),
     )
 
 
@@ -165,12 +172,12 @@ def rebind_grouped_weight_descriptor(nargs):
     ``[1, (2 if GATE else 1) * BLOCK_SIZE_N, BLOCK_SIZE_K // values_per_byte]`` over the
     ``(E, 2N|N, K_bytes)`` weight view. MUST mutate ``block_shape`` in place — a rebind never reaches
     the launch. No-op for pointer configs (they never read the descriptor)."""
-    if nargs.get("B_MEMORY_MODE", "pointer") == "pointer" or isinstance(
-        nargs["BDescriptor"], int
-    ):
+    if nargs.get("B_MEMORY_MODE", "pointer") == "pointer" or isinstance(nargs["BDescriptor"], int):
         return
     nargs["BDescriptor"].block_shape = [
-        1, (2 if nargs.get("GATE") else 1) * nargs["BLOCK_SIZE_N"], nargs["BLOCK_SIZE_K"] // weight_values_per_element(nargs),
+        1,
+        (2 if nargs.get("GATE") else 1) * nargs["BLOCK_SIZE_N"],
+        nargs["BLOCK_SIZE_K"] // weight_values_per_element(nargs),
     ]
 
 
@@ -178,9 +185,7 @@ def rebind_grouped_act_descriptor(nargs):
     """Per-config pre_hook: set the activation descriptor box to the tuned
     ``[BLOCK_SIZE_M, BLOCK_SIZE_K // act_values_per_byte]`` over the ``(rows, K_bytes)``
     activation matrix. In-place mutate; no-op for pointer-A configs."""
-    if nargs.get("A_MEMORY_MODE", "pointer") == "pointer" or isinstance(
-        nargs["ADescriptor"], int
-    ):
+    if nargs.get("A_MEMORY_MODE", "pointer") == "pointer" or isinstance(nargs["ADescriptor"], int):
         return
     act_values_per_byte = 2 if nargs["A"].dtype == torch.uint8 else 1
     # tma gather4 loads N independent rows: descriptor_gather requires a 1-row box;
@@ -221,7 +226,8 @@ def rebind_grouped_mx_descriptors(nargs):
     # shape (a 0-block box traps the descriptor-encoding pass).
     rep_k = max((nargs["BLOCK_SIZE_K"] // nargs["SCALE_GROUP_K"]) // 4, 1)
     if nargs["ASDescriptor"] is not None:
-        # a swapped token tile (BM < 128) gathers its act scales by row and leaves this descriptor unread: keep one block
+        # a swapped token tile (BM < 128) gathers its act scales by row and leaves this descriptor unread:
+        # keep one block
         nargs["ASDescriptor"].block_shape = [1, max(nargs["BLOCK_SIZE_M"] // 128, 1), rep_k, 2, 256]
     if nargs["BSDescriptor"] is not None:
         # One bulk-load spans (2 if GATE) * BN//128 blocks: GATE reads the block-interleaved gate|up
@@ -245,12 +251,13 @@ def rebind_dgrad_descriptors(nargs):
     descriptor at all: a transposed view has no unit-stride innermost dim (see
     ``maybe_descriptor``). Scales stay affine on the pointer arm, as weight-only does."""
     wvpb = 2 if nargs["B"].dtype == torch.uint8 else 1
+    rebind_operand_box(nargs, "A_MEMORY_MODE", "ADescriptor", nargs["BLOCK_SIZE_M"], nargs["BLOCK_SIZE_N"])
     rebind_operand_box(
-        nargs, "A_MEMORY_MODE", "ADescriptor", nargs["BLOCK_SIZE_M"], nargs["BLOCK_SIZE_N"]
-    )
-    rebind_operand_box(
-        nargs, "B_MEMORY_MODE", "BDescriptor",
-        nargs["BLOCK_SIZE_N"], nargs["BLOCK_SIZE_K"] // wvpb,
+        nargs,
+        "B_MEMORY_MODE",
+        "BDescriptor",
+        nargs["BLOCK_SIZE_N"],
+        nargs["BLOCK_SIZE_K"] // wvpb,
     )
 
 
@@ -262,8 +269,11 @@ def rebind_dgrad_grouped_descriptors(nargs):
     wvpb = 2 if nargs["B"].dtype == torch.uint8 else 1
     gathering = nargs.get("ScatterIdx") is not None
     rebind_operand_box(
-        nargs, "A_MEMORY_MODE", "ADescriptor",
-        1 if gathering else nargs["BLOCK_SIZE_M"], nargs["BLOCK_SIZE_N"],
+        nargs,
+        "A_MEMORY_MODE",
+        "ADescriptor",
+        1 if gathering else nargs["BLOCK_SIZE_M"],
+        nargs["BLOCK_SIZE_N"],
     )
     desc = nargs["BDescriptor"]
     if nargs.get("B_MEMORY_MODE", "pointer") != "pointer" and not isinstance(desc, int) and desc is not None:

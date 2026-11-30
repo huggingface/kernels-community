@@ -29,9 +29,18 @@ ENV_VAR = "FINEGRAINED_AUTOTUNE_CONFIG"
 # Tuner kwargs by name, plus the debugging outputs (``key_log_path``, ``call_count_path``,
 # ``tracebacks``) and the cross-rank tune lock wait.
 KEYS = {
-    "n_trials": int, "strict": bool, "runoff": bool, "basin_probes": bool,
-    "max_refine_iters": int, "max_pair_trials": int, "log_path": str,
-    "key_log_path": str, "call_count_path": str, "tracebacks": bool, "lock_timeout": float, "compile_workers": int,
+    "n_trials": int,
+    "strict": bool,
+    "runoff": bool,
+    "basin_probes": bool,
+    "max_refine_iters": int,
+    "max_pair_trials": int,
+    "log_path": str,
+    "key_log_path": str,
+    "call_count_path": str,
+    "tracebacks": bool,
+    "lock_timeout": float,
+    "compile_workers": int,
     # restrict tuning to configs with these values: {"num_ctas": 2, "PIPELINE": "tile_loop"} for every kernel
     # (axes a kernel does not have are ignored), or {"<kernel name>": {...}} for one kernel
     # {"<function name>": "<path>"} pins a path_autotune choice (e.g. {"int_weight_only_matmul_2d": "offline_dequant"})
@@ -67,8 +76,5 @@ def load_autotune_config() -> dict:
         config = {**MODES[mode], **config}
     unknown = set(config) - set(KEYS)
     if unknown:
-        raise ValueError(
-            f"{ENV_VAR} has unknown keys {sorted(unknown)}; expected a subset of {sorted(KEYS)} or \"mode\""
-        )
+        raise ValueError(f'{ENV_VAR} has unknown keys {sorted(unknown)}; expected a subset of {sorted(KEYS)} or "mode"')
     return {key: KEYS[key](value) for key, value in config.items()}
-

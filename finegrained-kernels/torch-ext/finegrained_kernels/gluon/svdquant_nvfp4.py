@@ -12,6 +12,7 @@ SVDQuant arm (dense, no GLU or requant) on the paired-CTA ``tcgen05`` MMA that T
 
 Gemma-4-31B SVDQuant r32 prefill (8192 tokens), B200, CUDA graphs, op times with the activation prep (Triton kernel in
 brackets): up (N=21504, K=5376) 393 (474) us, down (N=5376, K=21504) 498 (556) us."""
+
 import itertools
 from typing import List
 
@@ -19,15 +20,29 @@ import torch
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language.nvidia.blackwell import (TensorMemoryLayout, TensorMemoryScalesLayout,
-                                                                 allocate_tensor_memory, mbarrier, tcgen05_commit,
-                                                                 tcgen05_copy, tcgen05_mma, tcgen05_mma_barrier_count,
-                                                                 tcgen05_mma_scaled, tma)
+from triton.experimental.gluon.language.nvidia.blackwell import (
+    TensorMemoryLayout,
+    TensorMemoryScalesLayout,
+    allocate_tensor_memory,
+    mbarrier,
+    tcgen05_commit,
+    tcgen05_copy,
+    tcgen05_mma,
+    tcgen05_mma_barrier_count,
+    tcgen05_mma_scaled,
+    tma,
+)
 from triton.experimental.gluon.nvidia.blackwell import TensorDescriptor
 
 from .._ops import add_op_namespace_prefix
 from ..bayesian_autotuner import bayesian_autotune
-from ..compat import compile_time_only_triton_op, compile_time_only_triton_wrap, device_context, launches_skipped, sm_count
+from ..compat import (
+    compile_time_only_triton_op,
+    compile_time_only_triton_wrap,
+    device_context,
+    launches_skipped,
+    sm_count,
+)
 from .common import GL_DTYPES, SMEM_BUDGET
 
 BLOCK_M = gl.constexpr(256)  # output rows per CTA pair (128 per CTA: the paired MMA's M)
@@ -66,20 +81,57 @@ def _scaled_mma(a_smem, b_smem, as_smem, bs_smem, acc, slot_free, use_acc):
     BK: gl.constexpr = a_smem.shape[1] * 2
     a_scale = _scales_tmem_view(as_smem, a_smem.shape[0], BK)
     b_scale = _scales_tmem_view(bs_smem, BN, BK)
-    a_scale_tmem = allocate_tensor_memory(a_scale.dtype, a_scale.type.shape, TensorMemoryScalesLayout(cga_layout=[[1, 0]]))
-    b_scale_tmem = allocate_tensor_memory(b_scale.dtype, b_scale.type.shape, TensorMemoryScalesLayout(cga_layout=[[0, 0]]))
+    a_scale_tmem = allocate_tensor_memory(
+        a_scale.dtype, a_scale.type.shape, TensorMemoryScalesLayout(cga_layout=[[1, 0]])
+    )
+    b_scale_tmem = allocate_tensor_memory(
+        b_scale.dtype, b_scale.type.shape, TensorMemoryScalesLayout(cga_layout=[[0, 0]])
+    )
     tcgen05_copy(a_scale, a_scale_tmem)
     tcgen05_copy(b_scale, b_scale_tmem)
-    tcgen05_mma_scaled(a_smem, b_smem.permute((1, 0)), acc, a_scale_tmem, b_scale_tmem, "e2m1", "e2m1",
-                       use_acc=use_acc, multicast=True, mbarriers=[slot_free])
+    tcgen05_mma_scaled(
+        a_smem,
+        b_smem.permute((1, 0)),
+        acc,
+        a_scale_tmem,
+        b_scale_tmem,
+        "e2m1",
+        "e2m1",
+        use_acc=use_acc,
+        multicast=True,
+        mbarriers=[slot_free],
+    )
 
 
 @gluon.jit
-def _loader(a_desc, b_desc, as_desc, bs_desc, d_desc, lb_desc, a_bufs, b_bufs, as_bufs, bs_bufs, d_buf, lb_bufs,
-            ready, slot_free, lora_ready, lora_free, m_tiles, n_tiles, K, BK: gl.constexpr, NS: gl.constexpr,
-            MINOR_DIM: gl.constexpr, TILE_WIDTH: gl.constexpr):
-    nbytes: gl.constexpr = (a_desc.nbytes_per_cta + b_desc.nbytes_per_cta + as_desc.nbytes_per_cta
-                            + bs_desc.nbytes_per_cta)
+def _loader(
+    a_desc,
+    b_desc,
+    as_desc,
+    bs_desc,
+    d_desc,
+    lb_desc,
+    a_bufs,
+    b_bufs,
+    as_bufs,
+    bs_bufs,
+    d_buf,
+    lb_bufs,
+    ready,
+    slot_free,
+    lora_ready,
+    lora_free,
+    m_tiles,
+    n_tiles,
+    K,
+    BK: gl.constexpr,
+    NS: gl.constexpr,
+    MINOR_DIM: gl.constexpr,
+    TILE_WIDTH: gl.constexpr,
+):
+    nbytes: gl.constexpr = (
+        a_desc.nbytes_per_cta + b_desc.nbytes_per_cta + as_desc.nbytes_per_cta + bs_desc.nbytes_per_cta
+    )
     c = 0
     t = 0
     for tile in range(gl.program_id(0), m_tiles * n_tiles, gl.num_programs(0)):
@@ -105,9 +157,29 @@ def _loader(a_desc, b_desc, as_desc, bs_desc, d_desc, lb_desc, a_bufs, b_bufs, a
 
 
 @gluon.jit
-def _mma(a_bufs, b_bufs, as_bufs, bs_bufs, d_buf, lb_bufs, acc, low_rank, ready, slot_free, acc_ready, acc_free,
-         lora_ready, lora_free, low_rank_ready, low_rank_free, m_tiles, n_tiles, K, BK: gl.constexpr,
-         NS: gl.constexpr):
+def _mma(
+    a_bufs,
+    b_bufs,
+    as_bufs,
+    bs_bufs,
+    d_buf,
+    lb_bufs,
+    acc,
+    low_rank,
+    ready,
+    slot_free,
+    acc_ready,
+    acc_free,
+    lora_ready,
+    lora_free,
+    low_rank_ready,
+    low_rank_free,
+    m_tiles,
+    n_tiles,
+    K,
+    BK: gl.constexpr,
+    NS: gl.constexpr,
+):
     c = 0
     t = 0
     for tile in range(gl.program_id(0), m_tiles * n_tiles, gl.num_programs(0)):
@@ -116,8 +188,9 @@ def _mma(a_bufs, b_bufs, as_bufs, bs_bufs, d_buf, lb_bufs, acc, low_rank, ready,
         for k in range(0, K, BK):
             s = c % NS
             mbarrier.wait(ready.index(s), (c // NS) & 1)
-            _scaled_mma(a_bufs.index(s), b_bufs.index(s), as_bufs.index(s), bs_bufs.index(s), acc, slot_free.index(s),
-                        use_acc)
+            _scaled_mma(
+                a_bufs.index(s), b_bufs.index(s), as_bufs.index(s), bs_bufs.index(s), acc, slot_free.index(s), use_acc
+            )
             use_acc = True
             c += 1
         tcgen05_commit(acc_ready.index(0))
@@ -125,17 +198,39 @@ def _mma(a_bufs, b_bufs, as_bufs, bs_bufs, d_buf, lb_bufs, acc, low_rank, ready,
         # own tensor memory (the epilogue frees it between the halves)
         mbarrier.wait(lora_ready.index(0), t & 1)
         mbarrier.wait(low_rank_free.index(0), ((2 * t) & 1) ^ 1)
-        tcgen05_mma(d_buf, lb_bufs.index(0).permute((1, 0)), low_rank.index(0), use_acc=False, multicast=True,
-                    mbarriers=[low_rank_ready.index(0)])
+        tcgen05_mma(
+            d_buf,
+            lb_bufs.index(0).permute((1, 0)),
+            low_rank.index(0),
+            use_acc=False,
+            multicast=True,
+            mbarriers=[low_rank_ready.index(0)],
+        )
         mbarrier.wait(low_rank_free.index(0), ((2 * t + 1) & 1) ^ 1)
-        tcgen05_mma(d_buf, lb_bufs.index(1).permute((1, 0)), low_rank.index(0), use_acc=False, multicast=True,
-                    mbarriers=[low_rank_ready.index(0), lora_free.index(0)])
+        tcgen05_mma(
+            d_buf,
+            lb_bufs.index(1).permute((1, 0)),
+            low_rank.index(0),
+            use_acc=False,
+            multicast=True,
+            mbarriers=[low_rank_ready.index(0), lora_free.index(0)],
+        )
         t += 1
 
 
 @gluon.jit
-def _subtile(acc, correction, s: gl.constexpr, off_n, Bias, N, AsGlobal, BsGlobal, SIMULATE_UNFUSED: gl.constexpr,
-             OUT_DTYPE: gl.constexpr):
+def _subtile(
+    acc,
+    correction,
+    s: gl.constexpr,
+    off_n,
+    Bias,
+    N,
+    AsGlobal,
+    BsGlobal,
+    SIMULATE_UNFUSED: gl.constexpr,
+    OUT_DTYPE: gl.constexpr,
+):
     """Output subtile ``s`` in registers: ``acc * g_b * g_a + bias``, plus its slice of the ``correction`` half (each
     rounded to the output dtype first under ``SIMULATE_UNFUSED``, as ``add_low_rank`` does)."""
     out = acc.slice(s * EPILOGUE_N, EPILOGUE_N).load()
@@ -173,8 +268,24 @@ def _correction_half(low_rank, low_rank_ready, h):
 
 
 @gluon.jit
-def _epilogue(c_desc, acc, low_rank, acc_ready, acc_free, low_rank_ready, low_rank_free, Bias, AsGlobal, BsGlobal, N,
-              m_tiles, n_tiles, MINOR_DIM: gl.constexpr, TILE_WIDTH: gl.constexpr, SIMULATE_UNFUSED: gl.constexpr):
+def _epilogue(
+    c_desc,
+    acc,
+    low_rank,
+    acc_ready,
+    acc_free,
+    low_rank_ready,
+    low_rank_free,
+    Bias,
+    AsGlobal,
+    BsGlobal,
+    N,
+    m_tiles,
+    n_tiles,
+    MINOR_DIM: gl.constexpr,
+    TILE_WIDTH: gl.constexpr,
+    SIMULATE_UNFUSED: gl.constexpr,
+):
     OUT_DTYPE: gl.constexpr = c_desc.dtype
     c_bufs = gl.allocate_shared_memory(OUT_DTYPE, [2, BLOCK_M, EPILOGUE_N], c_desc.layout)
     t = 0
@@ -203,7 +314,8 @@ def _epilogue(c_desc, acc, low_rank, acc_ready, acc_free, low_rank_ready, low_ra
 
 def _stage_bytes(bk):
     """One ring stage per CTA: half of the A and B boxes (packed E2M1), A's scale half, B's whole scale box."""
-    return (BLOCK_M.value // 2) * (bk // 2) + (BN.value // 2) * (bk // 2) + (bk // 64) * 512 + (BN.value // 128) * (bk // 64) * 512
+    values = (BLOCK_M.value // 2 + BN.value // 2) * (bk // 2)
+    return values + (1 + BN.value // 128) * (bk // 64) * 512
 
 
 def _fixed_bytes(rank):
@@ -228,26 +340,34 @@ def _pre_hook(nargs):
     laid out over the CTA pair (host-only, on the tuner's descriptor copies)."""
     bk = nargs["BK"]
     rank = nargs["d_desc"].base.shape[1]
-    boxes = {"a_desc": [BLOCK_M.value, bk // 2], "b_desc": [BN.value, bk // 2], "d_desc": [BLOCK_M.value, rank],
-             "lb_desc": [BN.value // 2, rank], "c_desc": [BLOCK_M.value, EPILOGUE_N.value]}
+    boxes = {
+        "a_desc": [BLOCK_M.value, bk // 2],
+        "b_desc": [BN.value, bk // 2],
+        "d_desc": [BLOCK_M.value, rank],
+        "lb_desc": [BN.value // 2, rank],
+        "c_desc": [BLOCK_M.value, EPILOGUE_N.value],
+    }
     for name, box in boxes.items():
         desc = nargs[name]
         desc.block_shape = box
         desc.layout = gl.NVMMASharedLayout.get_default_for(box, GL_DTYPES[desc.base.dtype], cga_layout=CGA.value)
     nargs["as_desc"].block_shape = [1, BLOCK_M.value // 128, bk // 64, 2, 256]
     nargs["bs_desc"].block_shape = [1, BN.value // 128, bk // 64, 2, 256]
-    nargs["as_desc"].layout = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=5,
-                                                   cga_layout=[[0, 1, 0, 0, 0]])
-    nargs["bs_desc"].layout = gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=5,
-                                                   cga_layout=[[0, 0, 0, 0, 0]])
+    nargs["as_desc"].layout = gl.NVMMASharedLayout(
+        swizzle_byte_width=0, element_bitwidth=8, rank=5, cga_layout=[[0, 1, 0, 0, 0]]
+    )
+    nargs["bs_desc"].layout = gl.NVMMASharedLayout(
+        swizzle_byte_width=0, element_bitwidth=8, rank=5, cga_layout=[[0, 0, 0, 0, 0]]
+    )
 
 
 def _configs():
     """K step x ring depth x tile order. Snake bands of 8-32 tiles along M or N keep a band's operand rows in L2 (up
     8192 tokens: 32 along M, 393 us; down: 8 along N, 384 us, against 421 us with the up's order)."""
-    return [triton.Config(dict(BK=bk, NS=ns, MINOR_DIM=minor, TILE_WIDTH=tw), num_warps=4, num_ctas=2,
-                          pre_hook=_pre_hook)
-            for bk, ns, minor, tw in itertools.product((256, 128), (3, 4, 5), (0, 1), (8, 16, 32))]
+    return [
+        triton.Config(dict(BK=bk, NS=ns, MINOR_DIM=minor, TILE_WIDTH=tw), num_warps=4, num_ctas=2, pre_hook=_pre_hook)
+        for bk, ns, minor, tw in itertools.product((256, 128), (3, 4, 5), (0, 1), (8, 16, 32))
+    ]
 
 
 @bayesian_autotune(
@@ -257,9 +377,27 @@ def _configs():
     prune_configs_by={"early_config_prune": _smem_fit},
 )
 @gluon.jit
-def svdquant_nvfp4_kernel(a_desc, b_desc, as_desc, bs_desc, d_desc, lb_desc, c_desc, Bias, AsGlobal, BsGlobal, M, N, K,
-                          m_bit_length, SIMULATE_UNFUSED: gl.constexpr, BK: gl.constexpr, NS: gl.constexpr,
-                          MINOR_DIM: gl.constexpr, TILE_WIDTH: gl.constexpr):
+def svdquant_nvfp4_kernel(
+    a_desc,
+    b_desc,
+    as_desc,
+    bs_desc,
+    d_desc,
+    lb_desc,
+    c_desc,
+    Bias,
+    AsGlobal,
+    BsGlobal,
+    M,
+    N,
+    K,
+    m_bit_length,
+    SIMULATE_UNFUSED: gl.constexpr,
+    BK: gl.constexpr,
+    NS: gl.constexpr,
+    MINOR_DIM: gl.constexpr,
+    TILE_WIDTH: gl.constexpr,
+):
     m_tiles = gl.cdiv(M, BLOCK_M)
     n_tiles = gl.cdiv(N, BN)
     a_bufs = gl.allocate_shared_memory(gl.uint8, [NS] + a_desc.block_shape, a_desc.layout)
@@ -269,13 +407,17 @@ def svdquant_nvfp4_kernel(a_desc, b_desc, as_desc, bs_desc, d_desc, lb_desc, c_d
     d_buf = gl.allocate_shared_memory(d_desc.dtype, d_desc.block_shape, d_desc.layout)
     lb_bufs = gl.allocate_shared_memory(lb_desc.dtype, [2] + lb_desc.block_shape, lb_desc.layout)  # the two halves
     # one accumulator and one correction half: with the scales they fill the tensor memory
-    acc = allocate_tensor_memory(gl.float32, [BLOCK_M, BN],
-                                 TensorMemoryLayout([BLOCK_M // 2, BN], col_stride=1, cga_layout=CGA, two_ctas=True))
-    low_rank = allocate_tensor_memory(gl.float32, [1, BLOCK_M, BN // 2],
-                                      TensorMemoryLayout([BLOCK_M // 2, BN // 2], col_stride=1, cga_layout=CGA,
-                                                         two_ctas=True))
-    mma_arrivals: gl.constexpr = tcgen05_mma_barrier_count([a_bufs.index(0), b_bufs.index(0), as_bufs.index(0),
-                                                            bs_bufs.index(0)], multicast=True, two_ctas=True)
+    acc = allocate_tensor_memory(
+        gl.float32, [BLOCK_M, BN], TensorMemoryLayout([BLOCK_M // 2, BN], col_stride=1, cga_layout=CGA, two_ctas=True)
+    )
+    low_rank = allocate_tensor_memory(
+        gl.float32,
+        [1, BLOCK_M, BN // 2],
+        TensorMemoryLayout([BLOCK_M // 2, BN // 2], col_stride=1, cga_layout=CGA, two_ctas=True),
+    )
+    mma_arrivals: gl.constexpr = tcgen05_mma_barrier_count(
+        [a_bufs.index(0), b_bufs.index(0), as_bufs.index(0), bs_bufs.index(0)], multicast=True, two_ctas=True
+    )
     lora_arrivals: gl.constexpr = tcgen05_mma_barrier_count([d_buf, lb_bufs.index(0)], multicast=True, two_ctas=True)
     ready = mbarrier.allocate_mbarrier(batch=NS, two_ctas=True)
     slot_free = mbarrier.allocate_mbarrier(batch=NS)
@@ -294,21 +436,97 @@ def svdquant_nvfp4_kernel(a_desc, b_desc, as_desc, bs_desc, d_desc, lb_desc, c_d
     mbarrier.init(acc_free.index(0), count=1)
     mbarrier.init(low_rank_ready.index(0), count=lora_arrivals)
     mbarrier.init(low_rank_free.index(0), count=1)
-    gl.warp_specialize([
-        (_epilogue, (c_desc, acc, low_rank, acc_ready, acc_free, low_rank_ready, low_rank_free, Bias, AsGlobal,
-                     BsGlobal, N, m_tiles, n_tiles, MINOR_DIM, TILE_WIDTH, SIMULATE_UNFUSED)),
-        (_mma, (a_bufs, b_bufs, as_bufs, bs_bufs, d_buf, lb_bufs, acc, low_rank, ready, slot_free, acc_ready, acc_free,
-                lora_ready, lora_free, low_rank_ready, low_rank_free, m_tiles, n_tiles, K, BK, NS)),
-        (_loader, (a_desc, b_desc, as_desc, bs_desc, d_desc, lb_desc, a_bufs, b_bufs, as_bufs, bs_bufs, d_buf, lb_bufs,
-                   ready, slot_free, lora_ready, lora_free, m_tiles, n_tiles, K, BK, NS, MINOR_DIM, TILE_WIDTH)),
-    ], [1, 1], [24, 24])
+    gl.warp_specialize(
+        [
+            (
+                _epilogue,
+                (
+                    c_desc,
+                    acc,
+                    low_rank,
+                    acc_ready,
+                    acc_free,
+                    low_rank_ready,
+                    low_rank_free,
+                    Bias,
+                    AsGlobal,
+                    BsGlobal,
+                    N,
+                    m_tiles,
+                    n_tiles,
+                    MINOR_DIM,
+                    TILE_WIDTH,
+                    SIMULATE_UNFUSED,
+                ),
+            ),
+            (
+                _mma,
+                (
+                    a_bufs,
+                    b_bufs,
+                    as_bufs,
+                    bs_bufs,
+                    d_buf,
+                    lb_bufs,
+                    acc,
+                    low_rank,
+                    ready,
+                    slot_free,
+                    acc_ready,
+                    acc_free,
+                    lora_ready,
+                    lora_free,
+                    low_rank_ready,
+                    low_rank_free,
+                    m_tiles,
+                    n_tiles,
+                    K,
+                    BK,
+                    NS,
+                ),
+            ),
+            (
+                _loader,
+                (
+                    a_desc,
+                    b_desc,
+                    as_desc,
+                    bs_desc,
+                    d_desc,
+                    lb_desc,
+                    a_bufs,
+                    b_bufs,
+                    as_bufs,
+                    bs_bufs,
+                    d_buf,
+                    lb_bufs,
+                    ready,
+                    slot_free,
+                    lora_ready,
+                    lora_free,
+                    m_tiles,
+                    n_tiles,
+                    K,
+                    BK,
+                    NS,
+                    MINOR_DIM,
+                    TILE_WIDTH,
+                ),
+            ),
+        ],
+        [1, 1],
+        [24, 24],
+    )
 
 
 def _placeholder_descriptor(t, box):
     """A descriptor over ``t`` whose box and layout ``_pre_hook`` rebinds per config. Byte-wide operands (packed E2M1
     values, E4M3 scales) take an unswizzled placeholder layout."""
-    layout = (gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=len(box)) if t.element_size() == 1
-              else gl.NVMMASharedLayout.get_default_for(box, GL_DTYPES[t.dtype]))
+    layout = (
+        gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=8, rank=len(box))
+        if t.element_size() == 1
+        else gl.NVMMASharedLayout.get_default_for(box, GL_DTYPES[t.dtype])
+    )
     return TensorDescriptor.from_tensor(t, box, layout)
 
 
@@ -345,7 +563,20 @@ def nvfp4_svdquant_matmul_gluon(
         compile_time_only_triton_wrap(svdquant_nvfp4_kernel)[
             (min(triton.cdiv(M, BLOCK_M.value) * triton.cdiv(N, BN.value), sm_count(A.device.index) // 2),)
         ](
-            a_desc, b_desc, as_desc, bs_desc, d_desc, lb_desc, c_desc, bias, a_global_scale, b_global_scale, M, N, K,
-            int(M).bit_length(), SIMULATE_UNFUSED=simulate_unfused,
+            a_desc,
+            b_desc,
+            as_desc,
+            bs_desc,
+            d_desc,
+            lb_desc,
+            c_desc,
+            bias,
+            a_global_scale,
+            b_global_scale,
+            M,
+            N,
+            K,
+            int(M).bit_length(),
+            SIMULATE_UNFUSED=simulate_unfused,
         )
     return [C]

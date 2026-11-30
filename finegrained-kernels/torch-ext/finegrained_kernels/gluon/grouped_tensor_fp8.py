@@ -11,6 +11,7 @@ down with scatter) in the warp roles of TRT-LLM's batched GEMM.
 
 64-token MoE batch, B200, CUDA graphs, op times (Triton grouped crown in brackets): Mistral-4 static per-tensor
 gate_up 287 (303), down 142 (155) us."""
+
 import itertools
 from typing import List
 
@@ -18,29 +19,72 @@ import torch
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language.nvidia.blackwell import (TensorMemoryLayout, allocate_tensor_memory,
-                                                                 tcgen05_commit, tcgen05_mma)
+from triton.experimental.gluon.language.nvidia.blackwell import (
+    TensorMemoryLayout,
+    allocate_tensor_memory,
+    tcgen05_commit,
+    tcgen05_mma,
+)
 from triton.experimental.gluon.language.nvidia.hopper import mbarrier
 
 from .._ops import add_op_namespace_prefix
-from ..compat import (FP8_DTYPE, compile_time_only_triton_op, compile_time_only_triton_wrap, device_context,
-                      launches_skipped, sm_count, tl_dtype)
+from ..compat import (
+    FP8_DTYPE,
+    compile_time_only_triton_op,
+    compile_time_only_triton_wrap,
+    device_context,
+    launches_skipped,
+    sm_count,
+    tl_dtype,
+)
 from ..epilogue import glu
-from ..formats import (expert_weight_shape, gate_out_cols, normalize_per_expert_scale, resolve_output_dtype,
-                       routed_rows, row_scale_stride, tokens_per_expert_bucket)
+from ..formats import (
+    expert_weight_shape,
+    gate_out_cols,
+    normalize_per_expert_scale,
+    resolve_output_dtype,
+    routed_rows,
+    row_scale_stride,
+    tokens_per_expert_bucket,
+)
 from ..quant import quantize_routed_rows_per_expert, tensor_wide_act_operands
 from ..bayesian_autotuner import bayesian_autotune
-from .common import (TOKEN_TILES, barriers, destination_rows, grouped_loader, grouped_pre_hook, schedule_item,
-                     smem_fit_pruner, token_tile_descriptor, token_tile_schedule, token_tile_schedules,
-                     weight_descriptor)
+from .common import (
+    TOKEN_TILES,
+    barriers,
+    destination_rows,
+    grouped_loader,
+    grouped_pre_hook,
+    schedule_item,
+    smem_fit_pruner,
+    token_tile_descriptor,
+    token_tile_schedule,
+    token_tile_schedules,
+    weight_descriptor,
+)
 
 BLOCK_N = 128  # weight rows per item
 BLOCK_K = 128  # the launch's K step; the tuned configs set their own (BK)
 
 
 @gluon.jit
-def _mma(w_bufs, u_bufs, a_bufs, acc_g, acc_u, ready, slot_free, acc_ready, acc_free, n_items, k_tiles,
-         BN: gl.constexpr, BK: gl.constexpr, NS: gl.constexpr, GATE: gl.constexpr):
+def _mma(
+    w_bufs,
+    u_bufs,
+    a_bufs,
+    acc_g,
+    acc_u,
+    ready,
+    slot_free,
+    acc_ready,
+    acc_free,
+    n_items,
+    k_tiles,
+    BN: gl.constexpr,
+    BK: gl.constexpr,
+    NS: gl.constexpr,
+    GATE: gl.constexpr,
+):
     c = 0
     i = 0
     for it in range(gl.program_id(0), n_items, gl.num_programs(0)):
@@ -52,22 +96,49 @@ def _mma(w_bufs, u_bufs, a_bufs, acc_g, acc_u, ready, slot_free, acc_ready, acc_
             x = a_bufs.index(s).permute((1, 0))
             if GATE:  # one barrier covers both: tcgen05 completions are ordered
                 tcgen05_mma(w_bufs.index(s).reshape([BN, BK]), x, acc_g.index(a), use_acc=k > 0)
-                tcgen05_mma(u_bufs.index(s).reshape([BN, BK]), x, acc_u.index(a), use_acc=k > 0,
-                            mbarriers=[slot_free.index(s)])
+                tcgen05_mma(
+                    u_bufs.index(s).reshape([BN, BK]), x, acc_u.index(a), use_acc=k > 0, mbarriers=[slot_free.index(s)]
+                )
             else:
-                tcgen05_mma(w_bufs.index(s).reshape([BN, BK]), x, acc_g.index(a), use_acc=k > 0,
-                            mbarriers=[slot_free.index(s)])
+                tcgen05_mma(
+                    w_bufs.index(s).reshape([BN, BK]), x, acc_g.index(a), use_acc=k > 0, mbarriers=[slot_free.index(s)]
+                )
             c += 1
         tcgen05_commit(acc_ready.index(a))
         i += 1
 
 
 @gluon.jit
-def _epilogue(acc_g, acc_u, acc_ready, acc_free, As, Bs, Y, Bias, GatherIdx, ScatterIdx, Schedule, n_items, N,
-              stride_as_m, stride_as_e, stride_bs_e, stride_bs_n, stride_y_t, stride_bias_e, NB: gl.constexpr,
-              BN: gl.constexpr,
-              BT: gl.constexpr, GATE: gl.constexpr, ACT_FN: gl.constexpr, SWIGLU_ALPHA: gl.constexpr,
-              SWIGLU_LIMIT: gl.constexpr, SIMULATE_UNFUSED: gl.constexpr, INTERMEDIATE_DTYPE: gl.constexpr):
+def _epilogue(
+    acc_g,
+    acc_u,
+    acc_ready,
+    acc_free,
+    As,
+    Bs,
+    Y,
+    Bias,
+    GatherIdx,
+    ScatterIdx,
+    Schedule,
+    n_items,
+    N,
+    stride_as_m,
+    stride_as_e,
+    stride_bs_e,
+    stride_bs_n,
+    stride_y_t,
+    stride_bias_e,
+    NB: gl.constexpr,
+    BN: gl.constexpr,
+    BT: gl.constexpr,
+    GATE: gl.constexpr,
+    ACT_FN: gl.constexpr,
+    SWIGLU_ALPHA: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
+    SIMULATE_UNFUSED: gl.constexpr,
+    INTERMEDIATE_DTYPE: gl.constexpr,
+):
     reg: gl.constexpr = acc_g.index(0).get_reg_layout()
     tok = gl.arange(0, BT, layout=gl.SliceLayout(0, reg))
     nn = gl.arange(0, BN, layout=gl.SliceLayout(1, reg))
@@ -106,16 +177,21 @@ def _epilogue(acc_g, acc_u, acc_ready, acc_free, As, Bs, Y, Bias, GatherIdx, Sca
         if GATE:
             out = glu(out, up, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE)
         dst = destination_rows(ScatterIdx, rows, valid)
-        gl.store(Y + dst.to(gl.int64)[None, :] * stride_y_t + n[:, None], out.to(Y.dtype.element_ty),
-                 mask=valid[None, :] & (n < N)[:, None])
+        gl.store(
+            Y + dst.to(gl.int64)[None, :] * stride_y_t + n[:, None],
+            out.to(Y.dtype.element_ty),
+            mask=valid[None, :] & (n < N)[:, None],
+        )
         i += 1
 
 
 def _configs():
     """Token tile x K step x TMA ring depth. A 256-wide K step streams each weight row in 256-byte pieces (Mistral-4
     T=64 gate|up, B200: 285 -> 272 us against 128)."""
-    return [triton.Config(dict(BT=bt, BK=bk, NS=ns), num_warps=4, pre_hook=grouped_pre_hook("a_desc", "w_desc"))
-            for bt, bk, ns in itertools.product(TOKEN_TILES, (128, 256), (2, 3, 4, 5, 6, 8))]
+    return [
+        triton.Config(dict(BT=bt, BK=bk, NS=ns), num_warps=4, pre_hook=grouped_pre_hook("a_desc", "w_desc"))
+        for bt, bk, ns in itertools.product(TOKEN_TILES, (128, 256), (2, 3, 4, 5, 6, 8))
+    ]
 
 
 def _stage_bytes(kwargs, gate):
@@ -130,13 +206,38 @@ def _stage_bytes(kwargs, gate):
     prune_configs_by={"early_config_prune": smem_fit_pruner(_stage_bytes)},
 )
 @gluon.jit
-def tensor_fp8_grouped_kernel(w_desc, a_desc, As, Bs, Y, Bias, GatherIdx, ScatterIdx, Schedules, schedule_stride, N, K,
-                              stride_as_m, stride_as_e, stride_bs_e, stride_bs_n, stride_y_t, stride_bias_e,
-                              tokens_per_expert_bit_length, BN: gl.constexpr,
-                              BT: gl.constexpr, BK: gl.constexpr, NS: gl.constexpr, GATE: gl.constexpr,
-                              ACT_FN: gl.constexpr, SWIGLU_ALPHA: gl.constexpr, SWIGLU_LIMIT: gl.constexpr,
-                              SIMULATE_UNFUSED: gl.constexpr, INTERMEDIATE_DTYPE: gl.constexpr,
-                              num_warps: gl.constexpr):
+def tensor_fp8_grouped_kernel(
+    w_desc,
+    a_desc,
+    As,
+    Bs,
+    Y,
+    Bias,
+    GatherIdx,
+    ScatterIdx,
+    Schedules,
+    schedule_stride,
+    N,
+    K,
+    stride_as_m,
+    stride_as_e,
+    stride_bs_e,
+    stride_bs_n,
+    stride_y_t,
+    stride_bias_e,
+    tokens_per_expert_bit_length,
+    BN: gl.constexpr,
+    BT: gl.constexpr,
+    BK: gl.constexpr,
+    NS: gl.constexpr,
+    GATE: gl.constexpr,
+    ACT_FN: gl.constexpr,
+    SWIGLU_ALPHA: gl.constexpr,
+    SWIGLU_LIMIT: gl.constexpr,
+    SIMULATE_UNFUSED: gl.constexpr,
+    INTERMEDIATE_DTYPE: gl.constexpr,
+    num_warps: gl.constexpr,
+):
     Schedule = token_tile_schedule(Schedules, schedule_stride, BT)
     NB = gl.cdiv(N, BN)
     n_items = gl.load(Schedule) * NB
@@ -151,19 +252,109 @@ def tensor_fp8_grouped_kernel(w_desc, a_desc, As, Bs, Y, Bias, GatherIdx, Scatte
     slot_free = barriers(NS)
     acc_ready = barriers(2)
     acc_free = barriers(2)
-    gl.warp_specialize([
-        (_epilogue, (acc_g, acc_u, acc_ready, acc_free, As, Bs, Y, Bias, GatherIdx, ScatterIdx, Schedule, n_items, N,
-                     stride_as_m, stride_as_e, stride_bs_e, stride_bs_n, stride_y_t, stride_bias_e, NB, BN, BT, GATE, ACT_FN,
-                     SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE)),
-        (grouped_loader, (w_desc, a_desc, w_bufs, u_bufs, a_bufs, ready, slot_free, GatherIdx, Schedule, n_items,
-                          k_tiles, NB, BN, BT, BK, BK, NS, GATE)),
-        (_mma, (w_bufs, u_bufs, a_bufs, acc_g, acc_u, ready, slot_free, acc_ready, acc_free, n_items, k_tiles, BN, BK,
-                NS, GATE)),
-    ], [1, 1], [24, 24])
+    gl.warp_specialize(
+        [
+            (
+                _epilogue,
+                (
+                    acc_g,
+                    acc_u,
+                    acc_ready,
+                    acc_free,
+                    As,
+                    Bs,
+                    Y,
+                    Bias,
+                    GatherIdx,
+                    ScatterIdx,
+                    Schedule,
+                    n_items,
+                    N,
+                    stride_as_m,
+                    stride_as_e,
+                    stride_bs_e,
+                    stride_bs_n,
+                    stride_y_t,
+                    stride_bias_e,
+                    NB,
+                    BN,
+                    BT,
+                    GATE,
+                    ACT_FN,
+                    SWIGLU_ALPHA,
+                    SWIGLU_LIMIT,
+                    SIMULATE_UNFUSED,
+                    INTERMEDIATE_DTYPE,
+                ),
+            ),
+            (
+                grouped_loader,
+                (
+                    w_desc,
+                    a_desc,
+                    w_bufs,
+                    u_bufs,
+                    a_bufs,
+                    ready,
+                    slot_free,
+                    GatherIdx,
+                    Schedule,
+                    n_items,
+                    k_tiles,
+                    NB,
+                    BN,
+                    BT,
+                    BK,
+                    BK,
+                    NS,
+                    GATE,
+                ),
+            ),
+            (
+                _mma,
+                (
+                    w_bufs,
+                    u_bufs,
+                    a_bufs,
+                    acc_g,
+                    acc_u,
+                    ready,
+                    slot_free,
+                    acc_ready,
+                    acc_free,
+                    n_items,
+                    k_tiles,
+                    BN,
+                    BK,
+                    NS,
+                    GATE,
+                ),
+            ),
+        ],
+        [1, 1],
+        [24, 24],
+    )
 
 
-def tensor_fp8_grouped_gluon(A, As, stride_as_m, stride_as_e, B, Bs, expert_start, Y, N, gate, act_fn, swiglu_alpha,
-                             swiglu_limit, bias, gather_idx, scatter_idx, simulate_unfused=False):
+def tensor_fp8_grouped_gluon(
+    A,
+    As,
+    stride_as_m,
+    stride_as_e,
+    B,
+    Bs,
+    expert_start,
+    Y,
+    N,
+    gate,
+    act_fn,
+    swiglu_alpha,
+    swiglu_limit,
+    bias,
+    gather_idx,
+    scatter_idx,
+    simulate_unfused=False,
+):
     """Launch over E4M3 ``A`` (rows, K), expert-sorted or read through ``gather_idx``, with its activation scales
     ``As`` (strides per row / per expert), the ``B`` (E, 2N|N, K) stack and its ``(E, rows, 1)`` weight scales.
     Writes ``Y`` at the sorted rows, or at ``scatter_idx`` when given."""
@@ -176,10 +367,31 @@ def tensor_fp8_grouped_gluon(A, As, stride_as_m, stride_as_e, B, Bs, expert_star
     schedules, schedule_stride = token_tile_schedules(expert_start, S)
     with device_context(A.device):
         compile_time_only_triton_wrap(tensor_fp8_grouped_kernel)[(sm_count(A.device.index),)](
-            w_desc, a_desc, As, Bs, Y, bias, gather_idx, scatter_idx, schedules, schedule_stride, N, K, stride_as_m,
-            stride_as_e, Bs.stride(0), row_scale_stride(Bs), Y.stride(0), bias.stride(0) if bias is not None else 0,
-            tokens_per_expert_bucket(S, E), BN=BLOCK_N, GATE=gate, ACT_FN=act_fn,
-            SWIGLU_ALPHA=swiglu_alpha, SWIGLU_LIMIT=swiglu_limit, SIMULATE_UNFUSED=simulate_unfused,
+            w_desc,
+            a_desc,
+            As,
+            Bs,
+            Y,
+            bias,
+            gather_idx,
+            scatter_idx,
+            schedules,
+            schedule_stride,
+            N,
+            K,
+            stride_as_m,
+            stride_as_e,
+            Bs.stride(0),
+            row_scale_stride(Bs),
+            Y.stride(0),
+            bias.stride(0) if bias is not None else 0,
+            tokens_per_expert_bucket(S, E),
+            BN=BLOCK_N,
+            GATE=gate,
+            ACT_FN=act_fn,
+            SWIGLU_ALPHA=swiglu_alpha,
+            SWIGLU_LIMIT=swiglu_limit,
+            SIMULATE_UNFUSED=simulate_unfused,
             INTERMEDIATE_DTYPE=tl_dtype(Y.dtype),
         )
 
@@ -213,6 +425,23 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_gluon(
         A = quantize_routed_rows_per_expert(A, As, gather_idx, expert_start, num_experts)
         gather_idx = None
     Y = A.new_empty(S, gate_out_cols(N, gate, act_fn), dtype=output_dtype)
-    tensor_fp8_grouped_gluon(A, As, stride_as_m, stride_as_e, B, Bs, expert_start, Y, N, gate, act_fn, swiglu_alpha,
-                             swiglu_limit, bias, gather_idx, scatter_idx, simulate_unfused)
+    tensor_fp8_grouped_gluon(
+        A,
+        As,
+        stride_as_m,
+        stride_as_e,
+        B,
+        Bs,
+        expert_start,
+        Y,
+        N,
+        gate,
+        act_fn,
+        swiglu_alpha,
+        swiglu_limit,
+        bias,
+        gather_idx,
+        scatter_idx,
+        simulate_unfused,
+    )
     return [Y]
