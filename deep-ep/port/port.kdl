@@ -6,7 +6,7 @@ vendor name="deepjit" repo="https://github.com/deepseek-ai/DeepJIT.git" commit="
 
 // Only the host extension is built; DeepJIT compiles the GPU kernels at runtime,
 // so of DeepJIT only the headers are needed.
-prune keep=".gitignore,LICENSE,README.md,csrc/**,deep_ep/**,tests/**,third-party/tilelang_ops/**,third-party/deep_jit/include/**,third-party/deep_jit/README.md"
+prune keep="LICENSE,README.md,csrc/**,deep_ep/**,tests/**,third-party/tilelang_ops/**,third-party/deep_jit/include/**,third-party/deep_jit/README.md"
 
 // The Python package, including `include/`, which the runtime JIT compiles against.
 move from="deep_ep" to="torch-ext/deep_ep"
