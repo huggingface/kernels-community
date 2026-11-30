@@ -112,8 +112,6 @@ activations. Per checkpoint recipe:
 | ModelOpt INT8 (signed `int8` `(N, K)`, one scale per output channel) | `repack_modelopt_int8` | raw | — | — |
 | ModelOpt `W4A8_AWQ` (symmetric INT4, original group scales) | `repack_modelopt_int4` | `"fp8"` | `input_scale` | `weight_scale_2` |
 | ModelOpt INT8 SmoothQuant (symmetric per-channel INT8) | `repack_modelopt_int8` | `"int8"` | `input_scale` | — |
-| ModelOpt `W4A8_MXFP4_FP8` (group-32 FP4) | — | `"fp8"` | `input_scale` | — |
-| ModelOpt `W4A8_NVFP4_FP8` (group-32 FP4, E4M3 block scales) | — | `"fp8"` | `input_scale` | `weight_scale_2` |
 | GGML `Q4_0` / `Q8_0` | `repack_ggml_int` | raw | — | — |
 
 Integer weights:
@@ -150,10 +148,6 @@ ModelOpt activation-quantized recipes:
   in FP32.
 - Both take raw activations and keep the intermediate unquantized between projections; the down's own
   calibration and optional input transform apply before its quantization.
-- `W4A8_MXFP4_FP8` / `W4A8_NVFP4_FP8` differ from group-16 NVFP4 W4A4 (NVFP4 here: E4M3 block scales plus a
-  separate `weight_scale_2`). The FP8 activations keep one calibrated scale per tensor/expert, not re-quantized
-  per block as MXFP8. The MX loops consume unit activation group scales; affine NVFP4 prefill reuses the
-  weight-upcast GEMM, storing FP8-rounded inputs exactly in BF16. Both restore calibration in the FP32 epilogue.
 
 ### Gate|up layout contract
 

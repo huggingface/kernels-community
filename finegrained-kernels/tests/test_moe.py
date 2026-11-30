@@ -45,7 +45,6 @@ from utils import (  # type: ignore
     make_gptq_act_order,
     maybe_compile,
     quant_dequant_a,
-    dq_grouped,
     dq_int,
 )
 
@@ -177,8 +176,6 @@ MOE_PROBLEMS = [
     MoEProblem(weights="nvfp4", input_globals=True),
     MoEProblem(weights="nvfp4", num_tokens=1, input_globals=True),
     MoEProblem(weights="nvfp4", input_globals=True, expert_globals=True, pre_quant_scale=True),
-    MoEProblem(weights="nvfp4", activation_format="fp8", static=True, num_top_k=2, pre_quant_scale=True),
-    MoEProblem(weights="mxfp4", activation_format="fp8", static=True, num_top_k=2, pre_quant_scale=True),
     # ── pre-swizzled weight scales (swizzle once at load — the deployment contract): the fused
     # grouped chain then runs scatter-free gate_up -> swizzled Cs -> down's 5D-As fast path, and
     # batched decode reads the descriptor scale load. Values unchanged, so parity holds as-is. ──
@@ -325,8 +322,6 @@ def _make_moe_weights(problem: MoEProblem):
         problem.num_experts,
         **({"group": int_group(problem, problem.intermediate_dim)} if problem.weights in INT_BITS else {}),
     )
-    if problem.weights == "nvfp4" and problem.activation_format == "fp8":
-        gate_up_s, down_s = gate_up_s[..., ::2].contiguous(), down_s[..., ::2].contiguous()
     if problem.weights in INT_BITS and problem.activation_format in ("fp8", "int8"):
         gate_up_s, down_s = gate_up_s.float(), down_s.float()
         if problem.activation_format == "fp8":
@@ -393,8 +388,6 @@ def _static_scales(problem: MoEProblem, hidden, gate_up, gate_up_s, top_k_index)
         return None, None
     if problem.weights in INT_BITS:
         weight = dq_int(gate_up, gate_up_s, group=int_group(problem, problem.hidden_dim))
-    elif problem.weights == "nvfp4" and problem.activation_format == "fp8":
-        weight = dq_grouped(gate_up, gate_up_s, 32)
     else:
         weight = dequant_gate_up(WEIGHTS[problem.weights], gate_up, gate_up_s).float()
     inter = fused_glu(

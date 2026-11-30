@@ -69,7 +69,6 @@ from .epilogue import fused_glu
 from .quant import (
     fp8_act_quant_block_dynamic,
     MX_ACT_QUANT,
-    prepare_fp8_mx_inputs,
     permute_routed_rows,
     static_expert_act_operands,
     tensor_wide_act_operands,
@@ -2346,7 +2345,7 @@ def mx_dynamic_matmul_batched(
     activation_format = resolve_activation_format(activation_format, B, Bs)
     output_format = activation_format if quantize_output else None
     requant = quantize_output
-    if a_pre_quant_scale is not None and activation_format != "fp8":
+    if a_pre_quant_scale is not None:
         assert As is None, "pre_quant_scale applies before activation quantization; pass raw inputs"
         A = permute_routed_rows(
             A,
@@ -2356,23 +2355,6 @@ def mx_dynamic_matmul_batched(
             expert_ids=expert_ids,
             pre_quant_scale=a_pre_quant_scale,
             num_experts=B.shape[0],
-        )
-    if activation_format == "fp8":
-        assert not quantize_output and a_global_scale is None, (
-            "ordinary FP8 inputs use As=input_scale and no fused requant"
-        )
-        output_dtype = resolve_output_dtype(output_dtype, A, None)
-        group = mx_scale_family(Bs, A.shape[-1])
-        A, As, a_global_scale = prepare_fp8_mx_inputs(
-            A,
-            As,
-            ue8m0_as_uint8(Bs).dtype,
-            group,
-            B.shape[0],
-            expert_ids.numel(),
-            routed_source_rows(A, expert_ids),
-            expert_ids=expert_ids,
-            pre_quant_scale=a_pre_quant_scale,
         )
     if As is not None:
         assert (As.dtype == torch.float8_e4m3fn) == (Bs.dtype == torch.float8_e4m3fn), (
