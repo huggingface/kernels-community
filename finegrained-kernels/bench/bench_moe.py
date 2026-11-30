@@ -51,6 +51,11 @@ Integer weight-only examples (synthetic tensors, actual checkpoint recipes/shape
   Normal runs tune FlashInfer tactics before timing; --smoke uses its default tactic.
   These are layer microbenchmarks, not downloaded-checkpoint accuracy or serving throughput.
 
+ModelOpt NVFP4_SVD dense examples use Gemma-4-31B MLP up/down shapes and rank-32
+BF16 corrections, compared against FlashInfer's complete SVDQuant linear. Smoothing,
+activation quantization and both correction projections are timed; checkpoint-only factor
+transforms are prepared offline. The tensors are synthetic, not loaded checkpoint weights.
+
 Every (row, problem, regime, impl) cell runs in THREE modes:
   eager      do_bench on the plain call
   cudagraph  do_bench_cudagraph (decode's deployment mode)
@@ -279,7 +284,8 @@ def _preswizzle_moe_scale(scale):
     return fgm.swizzle_mx_scales(scale)
 
 
-from utils import INT_BITS, WEIGHTS, dq_int, dq_nvfp4_two_level, make_weights  # noqa: E402
+from utils import INT_BITS, WEIGHTS, dq_grouped, dq_int, dq_nvfp4_two_level, make_weights  # noqa: E402
+from finegrained_kernels.quant import nvfp4_act_quant  # noqa: E402
 import transformers.utils.import_utils as _tf_import_utils  # noqa: E402
 
 # Bench-only: transformers 5.22 caps `kernels` below 0.18.0, which turns its hub-kernel arms (DeepGEMM, SonicMoE,
@@ -519,6 +525,12 @@ try:
     from flashinfer.fp4_quantization import block_scale_interleave as _fi_sf_interleave
 except (ImportError, OSError):
     trtllm_mxint4_block_scale_routed_moe = None
+
+try:
+    from flashinfer import autotune as flashinfer_autotune
+    from flashinfer.gemm import svdquant_linear as flashinfer_svdquant_linear
+except (ImportError, OSError):
+    flashinfer_svdquant_linear = None
 
 triton_kernels_hub = None
 
@@ -1177,6 +1189,26 @@ LINEAR_PROBLEMS = {
         baselines=("humming",),
         static=True,
     ),
+    # ModelOpt NVFP4_SVD checkpoint: actual MLP dimensions and BF16 rank-32 correction.
+    # https://huggingface.co/AEON-7/Gemma-4-31B-it-DECKARD-HERETIC-Uncensored-NVFP4-SVDQuant
+    "Gemma-4-31B ModelOpt SVDQuant up r32 (N=21504 K=5376)": dict(
+        N=21504,
+        K=5376,
+        weights="nvfp4",
+        activation_format="nvfp4",
+        svdquant_rank=32,
+        block=None,
+        baselines=("flashinfer_svdquant",),
+    ),
+    "Gemma-4-31B ModelOpt SVDQuant down r32 (N=5376 K=21504)": dict(
+        N=5376,
+        K=21504,
+        weights="nvfp4",
+        activation_format="nvfp4",
+        svdquant_rank=32,
+        block=None,
+        baselines=("flashinfer_svdquant",),
+    ),
 }
 MODES = ["eager", "cudagraph", "compile"]
 CACHE_POLICY = "rotating_gt_2l2" if DEVICE == "cuda" else "backend_default"
@@ -1208,6 +1240,7 @@ IMPL_COLORS = {
     "nvfp4_gemm": "#00aa99",
     "vllm_mm": "#dd8800",
     "flashinfer_mm": "#aa88ff",
+    "flashinfer_svdquant": "#aaddaa",
     "vllm_exllama": "#dd0000",
     "sonicmoe": "#dd0000",
     "transformers": "#ffaaff",
@@ -1238,6 +1271,7 @@ _IMPL_LABELS = {
     "trtllm": "FlashInfer TRT-LLM",
     "flashinfer_mm": "FlashInfer",
     "flashinfer_cutlass_moe": "FlashInfer CUTLASS",
+    "flashinfer_svdquant": "FlashInfer SVDQuant",
     "humming": "humming (vLLM)",
     "runtime_dequant": "runtime dequant + BF16 GEMM",
     "loadtime_dequant": "loadtime dequant + BF16 GEMM",
@@ -2959,6 +2993,103 @@ def _impl(arm_name):
     return arm_name.replace("_unfused", "").replace("_bf16", "")
 
 
+def _svdquant_arms(x, weights, act_global):
+    W, Ws, Wg, smooth, lora_a, lora_b = weights
+    Ws_local = fgm.swizzle_mx_scales(Ws) if PRESWIZZLE else Ws
+    _mark_static(*weights, Ws_local, act_global)
+    runs = {
+        "finegrained-kernels": lambda: fgm.matmul_2d(
+            x,
+            W,
+            Bs=Ws_local,
+            a_global_scale=act_global,
+            b_global_scale=Wg,
+            a_pre_quant_scale=smooth,
+            svdquant_lora_a=lora_a,
+            svdquant_lora_b=lora_b,
+            simulate_unfused=True,
+        )
+    }
+    # References (REFERENCE_ARMS) on our BF16 GEMM: y = (x * smooth) @ (W + B @ A).T. At load the smoothing and the
+    # low-rank branch fold into one BF16 weight; at runtime our NVFP4 dequant runs per call and the branch stays apart.
+    cfg = {"weights": "nvfp4"}
+    K = x.shape[1]
+    W_eff = (
+        (_fg_dequant(cfg, W, Ws, Wg, None, K, x.dtype).float() + lora_b.float() @ lora_a.float()) * smooth.float()
+    ).to(x.dtype)
+    _mark_static(W_eff)
+    runs["loadtime_dequant"] = lambda: fgm.matmul_2d(x, W_eff, None, None)
+
+    def runtime_dequant():
+        xs = x * smooth
+        return fgm.matmul_2d(xs, _fg_dequant(cfg, W, Ws, Wg, None, K, x.dtype), None, None) + (xs @ lora_a.T) @ lora_b.T
+
+    runs["runtime_dequant"] = runtime_dequant
+    if (
+        flashinfer_svdquant_linear is not None
+        and torch.version.cuda is not None
+        and torch.cuda.get_device_capability()[0] == 10
+    ):
+        # FlashInfer's public chain pre-folds these transforms once at load time.
+        alpha = act_global * Wg
+        fi_scales = fgm.swizzle_mx_scales(Ws).view(torch.uint8).flatten()
+        fi_down = (smooth[:, None] * lora_a.T).contiguous()
+        fi_up = (lora_b.float() / alpha).bfloat16()
+        fi_global = act_global.reciprocal()
+        _mark_static(alpha, fi_scales, fi_down, fi_up, fi_global)
+        runs["flashinfer_svdquant"] = lambda: flashinfer_svdquant_linear(
+            x, W.view(torch.uint8), fi_scales, alpha, smooth, fi_down, fi_up, fi_global
+        )
+        if not SMOKE:
+            with flashinfer_autotune():
+                runs["flashinfer_svdquant"]()
+    return runs
+
+
+def bench_svdquant_row(row, pname, cfg, rows_out):
+    """Whole dense linear: smoothing/activation quant, BF16 down, NVFP4 GEMM plus up."""
+    print(f"== [{row}] {pname}")
+    if MOCK:
+        _mock_rows(row, pname, ("finegrained-kernels",) + cfg["baselines"] + REFERENCE_ARMS, rows_out)
+        return
+    N, K, rank = cfg["N"], cfg["K"], cfg["svdquant_rank"]
+    torch.manual_seed(0)
+    W, Ws, Wg = WEIGHTS["nvfp4"]["make"](N, K, 1)
+    W, Ws = W[0], Ws[0]
+    smooth = torch.linspace(0.5, 1.5, K, device=DEVICE, dtype=torch.bfloat16)
+    lora_a = torch.randn(rank, K, device=DEVICE, dtype=torch.bfloat16) / K**0.5
+    lora_b = torch.randn(N, rank, device=DEVICE, dtype=torch.bfloat16) * 20
+    weights = (W, Ws, Wg, smooth, lora_a, lora_b)
+    for regime, tokens, _ in REGIMES:
+        torch._dynamo.reset()
+        x = torch.randn(tokens, K, device=DEVICE, dtype=torch.bfloat16)
+        # Stand-in for checkpoint calibration, outside timing. All arms and banks share it.
+        act_global = ((x * smooth).abs().amax().float() / (6 * 448)).reshape(1)
+        banks = _weight_banks(weights)
+        inputs = [x] + [x.clone() for _ in banks[1:]]
+        # activations too: a model produces them inside its graph, so cudagraph trees would otherwise copy
+        # them in per call
+        _mark_static(*inputs)
+        bank_arms = [_svdquant_arms(hidden, bank, act_global) for bank, hidden in zip(banks, inputs)]
+        # Sample rows to bound reference memory without omitting timed work.
+        xs = x[:32] * smooth
+        aq, asc = nvfp4_act_quant(xs, global_scale=act_global)
+        residual = (dq_grouped(aq, asc, 16) * act_global) @ dq_nvfp4_two_level(W, Ws, Wg)[0].T
+        down = (xs.float() @ lora_a.float().T).bfloat16()
+        correction = (down.float() @ lora_b.float().T).bfloat16()
+        reference = residual.bfloat16() + correction
+        # the reference arms keep BF16 activations, so they check against the unquantized product
+        dense_weight = dq_nvfp4_two_level(W, Ws, Wg)[0] + lora_b.float() @ lora_a.float()
+        bf16_reference = (xs.float() @ dense_weight.T).bfloat16()
+        for name in bank_arms[0]:
+            runs = [arms[name] for arms in bank_arms]
+            res, out = bench_modes(runs, name, bf16_reference if name in REFERENCE_ARMS else reference)
+            parity = rel_diff(out[: reference.shape[0]], reference) if out is not None else None
+            rows_out.append((row, pname, regime, name, res, parity))
+        _round_robin([r[4] for r in rows_out if r[:3] == (row, pname, regime)])
+        del banks, inputs, bank_arms
+
+
 def _linear_arms(cfg, x, weights):
     N, K, block = cfg["N"], cfg["K"], cfg["block"]
     W, Ws, W_g, Wz = weights
@@ -3262,6 +3393,8 @@ def _flashinfer_linear_arm(cfg, x, W, Ws, W_g):
 def bench_linear_row(row, pname, cfg, rows_out):
     """One linear per model, in its deployment format (same weights across
     impls; the finegrained-kernels arm's ``activation_format`` follows the model — GPT-OSS runs W4A4)."""
+    if cfg.get("svdquant_rank"):
+        return bench_svdquant_row(row, pname, cfg, rows_out)
     print(f"== [{row}] {pname}")
     if MOCK:
         _mock_rows(row, pname, ("finegrained-kernels",) + cfg["baselines"] + REFERENCE_ARMS, rows_out)
@@ -3447,7 +3580,7 @@ def _run_task(kind, pname, cfg, rows_out):
                 _megablocks = get_kernel("kernels-community/megablocks", version=1, trust_remote_code=TRUSTED)
             except Exception:
                 pass
-        if kind == "linear" and cfg["weights"] == "nvfp4" and _nvfp4_gemm is None:
+        if kind == "linear" and cfg["weights"] == "nvfp4" and not cfg.get("svdquant_rank") and _nvfp4_gemm is None:
             try:
                 _nvfp4_gemm = _hub_kernel("nvfp4")
             except Exception:
@@ -3894,6 +4027,7 @@ def _plot_summary(csv_path, out_path, reference, quantized, reference_label):
         "transformers@main": "transformers@main",
         "flashinfer_mxint4": "FlashInfer mxint4",
         "flashinfer_cutlass_moe": "FlashInfer CUTLASS",
+        "flashinfer_svdquant": "FlashInfer SVDQuant",
         "humming": "humming",
         "sonicmoe": "SonicMoE",
         "deepgemm": "DeepGEMM",
@@ -4121,6 +4255,7 @@ def _plot_table(csv_path, out_path):
         "transformers@main": "transformers@main",
         "flashinfer_mxint4": "FlashInfer",
         "flashinfer_cutlass_moe": "FlashInfer",
+        "flashinfer_svdquant": "FlashInfer",
         "humming": "humming",
         "sonicmoe": "SonicMoE",
         "deepgemm": "DeepGEMM",
