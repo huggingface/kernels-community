@@ -22,9 +22,8 @@ import triton.language as tl
 
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
-from .autotune import bayesian_autotune
+from .autotune import bayesian_autotune, path_autotune
 from .autotune.timing import gemm_cold_banks
-
 from ._ops import add_op_namespace_prefix
 from .compat import (
     FP8_DTYPE,
@@ -36,9 +35,11 @@ from .compat import (
     device_context,
     get_accelerator_autotuning_configs,
     clone_config,
+    narrow_scalar_autotuning_configs,
     tl_dtype,
     pdl_launch_kwargs,
     block_fp8_scale_mode_configs,
+    int_scale_mode_configs,
 )
 from .descriptors import batched_weight_descriptor, rebind_batched_mx_bs_descriptor, rebind_batched_weight_descriptor
 from .formats import (
@@ -59,6 +60,8 @@ from .formats import (
     ue8m0_as_uint8,
     validate_dense_operands,
     weight_block_size,
+    validate_int_operands,
+    INT_WEIGHT_DTYPES,
 )
 from .epilogue import fused_glu
 from .quant import (
@@ -78,15 +81,21 @@ from .mma import (
     mx_weight_only_compute,
     plain_dot,
     static_dot,
+    MMA_N_ATOM,
+    int_weight_only_compute,
 )
 from .loading.scales import apply_row_scale, weight_scale_rows, csf_weight_scales
 from .loading.tiles import (
     advance_ptrs,
     load_act_block_dynamic,
     load_act_mx,
+    gather_act_cols,
+    load_act_k_permuted,
     load_act_plain,
     load_act_static,
     load_weight_block_dynamic,
+    load_weight_int,
+    load_weight_int_group,
     load_weight_mx,
     load_weight_plain,
     load_weight_static,
@@ -112,9 +121,12 @@ from .pruners import (
     smem_pruner,
     swizzled_scale_config_pruner,
     weight_only_swap_scope_pruner,
+    int_scale_group_tile_pruner,
     exact_memory_pruner,
+    int_weight_only_batched_smem,
     mx_batched_smem,
     tensor_batched_smem,
+    weight_only_grouped_tmem,
 )
 
 
@@ -1267,6 +1279,260 @@ def mx_weight_only_matmul_batched_kernel(
         Bias=Bias,
         stride_bias_e=stride_bias_e,
         stride_bias_n=stride_bias_n,
+    )
+
+
+@bayesian_autotune(
+    # the MX weight-only batched kernel's space minus dot_scaled: the upcast dot, plus the swapped decode reduce at
+    # the MMA tiles and at narrow ones (8 / 16 rows: a decode grid of N / 8 programs, the measured winner)
+    with_weight_stream(
+        int_scale_mode_configs(
+            get_accelerator_autotuning_configs(
+                tune_block_nk=True,
+                compute_modes=("dot", "scalar"),
+                swap_ab=True,
+            )
+        )
+        + narrow_scalar_autotuning_configs(block_ns=(8, 16), SWAP_AB=True)
+    ),
+    # the width and the scale group decide which tiles fit and compile: part of the key
+    ["N", "K", "S", "INT_BITS", "SCALE_GROUP_K"],
+    n_trials=100,
+    cold_banks=gemm_cold_banks,
+    path_anchor_axes=PATH_ANCHOR_AXES,
+    prune_configs_by={
+        # the tail K tile slides back in bounds (see the K-loop), so BK need only fit K
+        "early_config_prune": compose_pruners(
+            block_fits_dim_pruner("K"),
+            block_within_dim_pruner("N", "BLOCK_SIZE_N"),
+            weight_only_swap_scope_pruner(),
+            int_scale_group_tile_pruner(divides_k=False),
+            descriptor_support_pruner(),
+            exact_memory_pruner(int_weight_only_batched_smem, weight_only_grouped_tmem),
+        )
+    },
+)
+@triton.jit
+def int_weight_only_matmul_batched_kernel(
+    A,  # (rows, K) prepared bf16/fp16, FP8 (W4A8), or INT8 (SmoothQuant) activations
+    AsGlobal,  # fp32 calibrated input scale; None for weight-only
+    B,  # (num_experts, N, K // VPW) interleaved uint32 words of VPW = 32 // INT_BITS values
+    BDescriptor,  # host TMA descriptor over B viewed (E * rows, K_stored); read iff B_MEMORY_MODE != "pointer"
+    Bs,  # (num_experts, N, K // SCALE_GROUP_K) float group scales
+    Bz,  # (num_experts, N, K // SCALE_GROUP_K) integer zero points; None for a symmetric weight
+    BsGlobal,  # fp32 W4A8 second-level weight scale; None otherwise
+    BPerm,  # (num_experts, K) int32 act-order K orders, tile column j reading A[:, BPerm[e, j]]; None: natural order
+    C,
+    Bias,  # (E, N) per-expert output bias; read iff not None
+    ExpertIds,
+    ScatterIdx,
+    S,
+    N,
+    K,
+    stride_a_m,
+    stride_a_k,
+    stride_as_global,
+    stride_b_e,
+    stride_b_k,
+    stride_b_n,
+    stride_bs_e,
+    stride_bs_n,
+    stride_bs_k,
+    stride_bz_e,
+    stride_bz_n,
+    stride_bz_k,
+    stride_bs_global,
+    stride_perm_e,
+    stride_c_m,
+    stride_c_n,
+    stride_bias_e,
+    stride_bias_n,
+    stride_eid,
+    top_k,  # routed rows per source row of A: program batch_id reads row batch_id // top_k
+    num_experts,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
+    INT_BITS: tl.constexpr = 4,
+    B_MEMORY_MODE: tl.constexpr = "pointer",
+    COMPUTE_MODE: tl.constexpr = "dot",
+    SCALE_MODE: tl.constexpr = "tile",  # where the group scale lands (int_weight_only_compute)
+    SWAP_AB: tl.constexpr = False,
+    PAIRED_GLU: tl.constexpr = False,  # see mx_weight_only_matmul_batched_kernel
+    ACT_FN: tl.constexpr = "silu",
+    SWIGLU_ALPHA: tl.constexpr = None,
+    SWIGLU_LIMIT: tl.constexpr = None,
+    SIMULATE_UNFUSED: tl.constexpr = False,
+    INTERMEDIATE_DTYPE: tl.constexpr = tl.bfloat16,
+    PDL: tl.constexpr = False,
+):
+    """Integer batched expert matmul: bf16/fp16 weight-only, calibrated INT4/FP8, or INT8 SmoothQuant.
+    One routed row + one N-tile per program (expert from ``ExpertIds``). ``SWAP_AB`` puts the dequantized weight on
+    the MMA lhs or selects the scalar decode reduce. ``PAIRED_GLU`` fuses the gate|up SwiGLU."""
+    if PDL:
+        gdc_wait()
+    batch_id, pid_n, expert_id, A, B, C, Bs, in_row, out_row = expert_setup(
+        A,
+        B,
+        C,
+        Bs,
+        ExpertIds,
+        top_k,
+        ScatterIdx,
+        stride_a_m,
+        stride_b_e,
+        stride_c_m,
+        stride_bs_e,
+        stride_eid,
+        ADVANCE_BS=False,
+    )
+    if is_off_rank(expert_id, num_experts):  # EP sentinel: non-local expert, output left uninit
+        return
+    # a non-128 N's last tile wraps back into the tensor; the epilogue's N_COLS masks those columns
+    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+    # Repeat this routed token across the swapped MMA's N atom; FAKE_BATCH stores column zero.
+    ACT_ROWS: tl.constexpr = MMA_N_ATOM if SWAP_AB and COMPUTE_MODE == "dot" else BLOCK_SIZE_M
+    a_ptrs = operand_tile_ptrs(
+        A,
+        tl.arange(0, ACT_ROWS) * 0,
+        tl.arange(0, BLOCK_SIZE_K),
+        stride_a_m,
+        stride_a_k,
+        "pointer",
+        True,
+    )
+    k_perm = None
+    a_rows = None
+    if BPerm is not None:
+        k_perm = BPerm + expert_id * stride_perm_e
+        a_rows = A + (tl.arange(0, ACT_ROWS) * 0)[:, None] * stride_a_m
+    # output-rows-major: the scalar reduce and the BM <= 16 mma.sync tiles (int_dequant_tile)
+    VPW: tl.constexpr = 32 // INT_BITS  # values per uint32 word
+    b_ptrs = weight_tile_ptrs(B, offs_bn, tl.arange(0, BLOCK_SIZE_K // VPW), stride_b_n, stride_b_k, True)
+    accumulator = acc_init(
+        COMPUTE_MODE, BLOCK_SIZE_M, BLOCK_SIZE_N, SWAP_AB, tl.int32 if A.dtype.element_ty == tl.int8 else tl.float32
+    )
+    k_last = tl.cdiv(K, BLOCK_SIZE_K) - 1
+    a_next = None
+    if BPerm is not None:  # BK fits K: the first tile never slides
+        a_next = gather_act_cols(a_rows, k_perm, 0, stride_a_k, BLOCK_SIZE_K)
+    # maskless K-loop indexed off the base tile; the last tile slides back to end at K and zeroes the
+    # activation lanes the previous trip already accumulated
+    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+        k_start = tl.minimum(k * BLOCK_SIZE_K, K - BLOCK_SIZE_K)
+        overlap = k * BLOCK_SIZE_K - k_start
+        a = load_act_k_permuted(a_ptrs + k_start * stride_a_k, 0, 0, k_start, None, 0, a_next, "pointer", False)
+        if BPerm is not None:
+            k_next = tl.minimum(tl.minimum(k + 1, k_last) * BLOCK_SIZE_K, K - BLOCK_SIZE_K)
+            a_next = gather_act_cols(a_rows, k_perm, k_next, stride_a_k, BLOCK_SIZE_K)
+        if overlap > 0:
+            a = tl.where(tl.arange(0, BLOCK_SIZE_K)[None, :] >= overlap, a, 0)
+        b_k = b_ptrs + (k_start // VPW) * stride_b_k
+        w, w_s = load_weight_int(
+            b_k,
+            BDescriptor,
+            Bs,
+            Bs,
+            0,
+            batched_weight_row(expert_id, pid_n, N, BLOCK_SIZE_N, False),
+            k_start // VPW,
+            expert_id,
+            pid_n,
+            k,
+            N,
+            K,
+            stride_bs_e,
+            stride_bs_n,
+            stride_bs_k,
+            False,
+            True,
+            B_MEMORY_MODE,
+            True,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+            SCALE_GROUP_K,
+            k_col_off=-(overlap // SCALE_GROUP_K),
+            BITS=INT_BITS,
+        )
+        w_z = None
+        if Bz is not None:
+            w_z = load_weight_int_group(
+                Bz,
+                Bz,
+                expert_id,
+                pid_n,
+                k,
+                N,
+                K,
+                stride_bz_e,
+                stride_bz_n,
+                stride_bz_k,
+                False,
+                True,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                SCALE_GROUP_K,
+                k_col_off=-(overlap // SCALE_GROUP_K),
+            )
+        accumulator = int_weight_only_compute(
+            accumulator,
+            a,
+            w,
+            w_s,
+            w_z,
+            BLOCK_SIZE_K,
+            BLOCK_SIZE_N,
+            SCALE_GROUP_K,
+            COMPUTE_MODE,
+            True,
+            INT_BITS,
+            SWAP_AB,
+            weight_global=None if BsGlobal is None else tl.load(BsGlobal + expert_id * stride_bs_global),
+            SCALE_MODE=SCALE_MODE,
+        )
+
+    if PDL:
+        gdc_launch_dependents()
+    output_scale = BsGlobal
+    output_scale_stride = stride_bs_global
+    if A.dtype.element_ty == tl.int8:
+        output_scale = Bs + offs_bn * stride_bs_n
+        output_scale_stride = stride_bs_e
+    gemm_epilogue(
+        C,
+        None,
+        accumulator,
+        out_row,
+        pid_n,
+        0,
+        out_row,
+        1,
+        stride_c_n,
+        1,
+        1,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N // 2 if PAIRED_GLU else BLOCK_SIZE_N,
+        PAIRED_GLU,
+        None,
+        BLOCK_SIZE_K,
+        ACT_FN,
+        SWIGLU_ALPHA,
+        SWIGLU_LIMIT,
+        SIMULATE_UNFUSED,
+        INTERMEDIATE_DTYPE,
+        COMPUTE_MODE=COMPUTE_MODE,
+        SWAP_AB=SWAP_AB,
+        FAKE_BATCH=True,
+        N_COLS=N // 2 if PAIRED_GLU else N,
+        global_row=expert_id,
+        Bias=Bias,
+        stride_bias_e=stride_bias_e,
+        stride_bias_n=stride_bias_n,
+        GlobalScale=output_scale,
+        stride_global_e=output_scale_stride,
+        GlobalScaleA=AsGlobal,
+        stride_global_a=stride_as_global,
     )
 
 
@@ -2517,6 +2783,132 @@ def mx_weight_only_matmul_batched(
     return [C]
 
 
+@compile_time_only_triton_op(
+    add_op_namespace_prefix("int_weight_only_matmul_batched"),
+    mutates_args=(),
+    opaque=True,
+)
+@path_autotune(("gather", "permute"))
+def int_weight_only_matmul_batched(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    expert_ids: torch.Tensor,
+    gate: bool = False,
+    act_fn: str | None = "silu",
+    swiglu_alpha: float | None = None,
+    swiglu_limit: float | None = None,
+    simulate_unfused: bool = False,
+    output_dtype: torch.dtype | None = None,
+    scatter_idx: torch.Tensor | None = None,
+    b_zero: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    b_perm: torch.Tensor | None = None,
+    a_pre_quant_scale: torch.Tensor | None = None,
+    a_scale: torch.Tensor | None = None,
+    b_scale2: torch.Tensor | None = None,
+) -> List[torch.Tensor]:
+    """Integer weight-only batched (decode) matmul: ``C[s] = A[s] @ B[expert_ids[s]].T`` with raw bf16/fp16
+    activations against 2/4/8-bit integer weights, ``B`` ``(E, N, K // VPW)`` interleaved uint32 words
+    (``int_weight_only_matmul_2d``), ``Bs`` ``(E, N, K // group)`` float
+    group scales, ``b_zero`` the matching integer zero points (``None``: symmetric) and ``b_perm`` ``(E, K)`` int32
+    the act-order K orders (``None``: natural): the kernel gathers each row's columns itself, or one
+    ``permute_routed_rows`` launch lays the rows out first, as the path tuner timed it (B200, Qwen3-30B-A3B gate|up:
+    S=8 8.8 vs 9.8us for the gather, S=32 a tie, S=128 70.6 vs 68.0us and S=512 236.6 vs 224.4us for the permute).
+    Returns ``[C]``. The weight
+    is dequantized to the activation dtype (``((q - zero) * scale)`` rounded in the scale dtype, then cast), as the
+    torch
+    "dequantize, then matmul" reference does, so results match it up to fp32 summation order."""
+    bits = validate_int_operands(A, B, Bs, b_zero, b_perm, a_scale, b_scale2)
+    smoothquant = a_scale is not None and b_scale2 is None
+    a_scale = normalize_global_scale(a_scale, B.shape[0])
+    b_scale2 = normalize_global_scale(b_scale2, B.shape[0])
+    output_dtype = resolve_output_dtype(output_dtype, A, None)
+    # per-row group scales make the raw gate|up output (act_fn=None) just the plain GEMM over the interleaved rows
+    if gate and act_fn is None:
+        gate = False
+    K = A.shape[1]
+    S = expert_ids.shape[0]
+    num_experts, N, _ = B.shape
+    if (
+        a_scale is not None
+        or a_pre_quant_scale is not None
+        or (
+            b_perm is not None
+            and int_weight_only_matmul_batched.paths.choose(
+                (N, K, num_experts, S.bit_length(), gate, str(A.dtype)), offered=("gather", "permute")
+            )
+            == "permute"
+        )
+    ):
+        A = permute_routed_rows(
+            A,
+            b_perm,
+            S,
+            routed_source_rows(A, expert_ids),
+            expert_ids=expert_ids,
+            pre_quant_scale=a_pre_quant_scale,
+            num_experts=num_experts,
+            quant_scale=a_scale,
+            quant_dtype=torch.int8 if smoothquant else FP8_DTYPE,
+        )
+        b_perm = None
+    C = A.new_empty(S, N // 2 if gate else N, dtype=output_dtype)
+
+    def grid(META):
+        return (S, triton.cdiv(N, META["BLOCK_SIZE_N"]))
+
+    with device_context(A.device):
+        bias_stride_e, bias_stride_n = bias_strides(bias)
+        compile_time_only_triton_wrap(int_weight_only_matmul_batched_kernel)[grid](
+            A,
+            a_scale,
+            B,
+            batched_weight_descriptor(B),
+            Bs,
+            b_zero,
+            b_scale2,
+            b_perm,
+            C,
+            bias,
+            expert_ids,
+            scatter_idx,
+            S,
+            N,
+            K,
+            A.stride(0),
+            A.stride(1),
+            global_scale_stride(a_scale),
+            B.stride(0),
+            B.stride(2),
+            B.stride(1),
+            Bs.stride(0),
+            Bs.stride(1),
+            Bs.stride(2),
+            *(b_zero.stride() if b_zero is not None else (0, 0, 0)),
+            global_scale_stride(b_scale2),
+            b_perm.stride(0) if b_perm is not None else 0,
+            C.stride(0),
+            C.stride(1),
+            bias_stride_e,
+            bias_stride_n,
+            expert_ids.stride(0),
+            routed_rows_per_row(A, expert_ids),
+            num_experts,
+            SCALE_GROUP_K=K // Bs.shape[2],
+            INT_BITS=bits,
+            PAIRED_GLU=gate,
+            ACT_FN=act_fn,
+            SWIGLU_ALPHA=swiglu_alpha,
+            SWIGLU_LIMIT=swiglu_limit,
+            SIMULATE_UNFUSED=simulate_unfused,
+            INTERMEDIATE_DTYPE=tl_dtype(output_dtype),
+            **pdl_launch_kwargs(),
+        )
+
+    return [C]
+
+
 def matmul_batched(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -2540,6 +2932,8 @@ def matmul_batched(
     b_scale_exceptions: torch.Tensor | None = None,
     b_scale_exception_offsets: torch.Tensor | None = None,
     output_global_scale: torch.Tensor | None = None,
+    b_zero: torch.Tensor | None = None,
+    b_perm: torch.Tensor | None = None,
     a_pre_quant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Batched matmul dispatcher (W8A8 FP8, W4A8/W4A4 FP4, or full-precision). Routes one
@@ -2577,6 +2971,8 @@ def matmul_batched(
     - one scale per expert (``Bs`` ``(E,)``/``(E, 1, 1)``) or per output row (``(E, N, 1)``) →
       ``w8a8_tensor_dynamic_fp8_matmul_batched``.
     - block scales (``Bs`` ``(E, N/bn, K/bk)``) → ``w8a8_block_dynamic_fp8_matmul_batched``.
+    - uint32 integer weights → ``int_weight_only_matmul_batched`` (weight-only), ``b_zero`` their zero points
+      (``None``: symmetric), ``b_perm`` ``(E, K)`` their act-order K orders (``None``: natural).
     - CSF-compressed NVFP4 weight scales (``prepare_nvfp4_csf_scales``): ``Bs`` is the fixed
       stream, ``b_scale_exceptions``/``b_scale_exception_offsets`` its exceptions and expert
       offsets; the op decodes them before the GEMM (only the routed experts when routing allows).
@@ -2599,6 +2995,8 @@ def matmul_batched(
         a_global_scale,
         b_global_scale,
         output_global_scale,
+        b_zero,
+        b_perm,
         a_pre_quant_scale,
         activation_format,
         quantize_output,
@@ -2625,7 +3023,12 @@ def matmul_batched(
     # a calibrated (static) scale on a raw A (see `tensor_wide_act_operands`): block-scale weights
     # have a dedicated static kernel, per-tensor ones read the same As on the tensor-wide arm
     static_act = (
-        not is_mx(B, Bs) and As is not None and As.ndim <= 1 and As.numel() in (1, B.shape[0]) and A.dtype != FP8_DTYPE
+        B.dtype not in INT_WEIGHT_DTYPES
+        and not is_mx(B, Bs)
+        and As is not None
+        and As.ndim <= 1
+        and As.numel() in (1, B.shape[0])
+        and A.dtype != FP8_DTYPE
     )
     if static_act:
         assert Bs is not None, "a calibrated (static) activation scale needs FP8 weight scales"
@@ -2666,6 +3069,26 @@ def matmul_batched(
             output_dtype,
             scatter_idx,
             bias=bias,
+        )
+    elif B.dtype in INT_WEIGHT_DTYPES:  # packed integer weights
+        out = int_weight_only_matmul_batched(
+            A,
+            B,
+            Bs,
+            expert_ids,
+            gate,
+            act_fn,
+            swiglu_alpha,
+            swiglu_limit,
+            simulate_unfused,
+            output_dtype,
+            scatter_idx,
+            b_zero=b_zero,
+            bias=bias,
+            b_perm=b_perm,
+            a_pre_quant_scale=a_pre_quant_scale,
+            a_scale=As,
+            b_scale2=b_global_scale,
         )
     elif is_mx(B, Bs) and activation_format == "bf16":  # weight-only: raw bf16 acts, MX weight upcast in-MMA
         assert As is None and a_global_scale is None and not quantize_output, (

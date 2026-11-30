@@ -39,10 +39,13 @@ from .compat import (
     pdl_launch_kwargs,
     tl_dtype,
     NVFP4_SCALE_GROUP_K,
+    narrow_dot_autotuning_configs,
+    narrow_scalar_autotuning_configs,
     split_k_autotuning_configs,
     persistent_program_count,
     pipeline_autotuning_configs,
     block_fp8_scale_mode_configs,
+    int_scale_mode_configs,
     FP8_MAX,
     is_triton_greater_or_equal,
 )
@@ -70,6 +73,8 @@ from .formats import (
     ue8m0_as_uint8,
     validate_dense_2d_operands,
     weight_format,
+    validate_int_operands,
+    INT_WEIGHT_DTYPES,
 )
 from .autotune.timing import gemm_cold_banks
 from .swizzle import swizzle_mx_scales, swizzled_scale_descriptor
@@ -79,6 +84,7 @@ from .quant import (
     maybe_act_quant,
     mxfp8_act_quant,
     nvfp4_act_quant,
+    quantize_calibrated_act,
     quantize_rows_static,
     tensor_wide_act_operands,
     permute_act_cols,
@@ -91,14 +97,17 @@ from .loading.scales import (
     csf_weight_scales,
 )
 from .mma import (
+    SM10X,
     block_dynamic_dot,
     block_fp8_weight_only_dot,
+    dequantize_int_weight,
     fp8_dot,
     k_slices_sum,
     mx_compute,
     mx_weight_only_compute,
     plain_dot,
     static_dot,
+    int_weight_only_compute,
 )
 from .loading.tiles import (
     advance_ptrs,
@@ -108,6 +117,9 @@ from .loading.tiles import (
     load_act_plain,
     load_act_static,
     load_weight_block_dynamic,
+    load_weight_int,
+    load_weight_int_group,
+    int_group_ptrs,
     load_weight_mx,
     load_weight_plain,
     load_weight_static,
@@ -147,7 +159,11 @@ from .pruners import (
     warp_spec_compile_guard_pruner,
     warp_spec_memory_mode_pruner,
     mx_auxiliary_pruner,
+    block_m_cap_pruner,
+    int_2d_warp_spec_pruner,
     int_split_k_pruner,
+    scalar_block_m_pruner,
+    int_scale_group_tile_pruner,
     nvfp4_requant_warps_pruner,
     exact_memory_pruner,
     block_dynamic_2d_smem,
@@ -1722,6 +1738,342 @@ def split_k_reduce(
 
 
 @bayesian_autotune(
+    # the MX weight-only kernel's tuning space minus dot_scaled (the scaled MMA takes float formats only): tile + WS +
+    # host-TMA memory modes on both operands, scales affine; plus the decode-sized scalar reduce's narrow tiles
+    int_scale_mode_configs(
+        get_accelerator_autotuning_configs(
+            group_sizes_m=DENSE_GROUP_SIZES_M,
+            tune_block_nk=True,
+            tune_block_m=True,
+            warp_spec=True,
+            k_slices=(1, 2, 4),
+            a_memory_modes=("descriptor", "pointer"),
+            b_memory_modes=("descriptor", "pointer"),
+            pre_hook=rebind_tiled_descriptors,
+        )
+        # same branch-axis values as the union grid's BM=16 tiles, so coordinate descent steps BN 32 -> 16 within one
+        # basin
+        + narrow_dot_autotuning_configs(pre_hook=rebind_tiled_descriptors, WARP_SPEC=False)
+        + narrow_dot_autotuning_configs(
+            block_ms=(1, 2, 4, 8),
+            block_ns=(32, 64),
+            pre_hook=rebind_tiled_descriptors,
+            WARP_SPEC=False,
+            SWAP_AB=True,
+        )
+        # wide swapped tiles for batch-sized M: the weight rows fill the tcgen05 M axis (INT8 4608x3584, B200: M=64
+        # 13.1 -> 11.2us)
+        + narrow_dot_autotuning_configs(
+            block_ms=(16, 32, 64, 128),
+            block_ns=(64, 128),
+            pre_hook=rebind_tiled_descriptors,
+            WARP_SPEC=False,
+            SWAP_AB=True,
+        )
+        # the same tiles warp-specialized, host TMA on both operands: the loads run in their own partition beside the
+        # decode and the MMA (Qwen2.5 AWQ INT4 qkv 4608x3584 M=64, B200, cold weights, graph: 12.9 -> 9.5us)
+        + narrow_dot_autotuning_configs(
+            memory_modes=("descriptor",),
+            block_ms=(16, 32, 64, 128),
+            block_ns=(64, 128),
+            pre_hook=rebind_tiled_descriptors,
+            WARP_SPEC=True,
+            SWAP_AB=True,
+        )
+        + narrow_scalar_autotuning_configs(block_ms=(1, 2, 4))
+    ),
+    # the width and the scale group decide which tiles fit and compile: part of the key
+    ["N", "K", "m_bit_length", "GATE", "INT_BITS", "SCALE_GROUP_K", "ACT_QUANT"],
+    n_trials=100,
+    cold_banks=gemm_cold_banks,
+    path_anchor_axes=PATH_ANCHOR_AXES,
+    # the swapped decode wants a deeper K tile than the unswapped one: one slow (swap, BK) sample must not write off the
+    # swap (Qwen2.5 AWQ qkv 4608x3584 M=64: swap BK=256 benched at 16-24us, so the 9.8us swap BK=512 crown went
+    # unbenched
+    # in two tunes and a K-sliced BK=256 tile crowned at 13.2us)
+    coupled_axes=(("SWAP_AB", "BLOCK_SIZE_K"),),
+    finite_check_args=("C", "Cs"),
+    prune_configs_by={
+        "early_config_prune": compose_pruners(
+            group_size_m_pruner(),
+            block_within_dim_pruner("K"),
+            int_scale_group_tile_pruner(),
+            k_slices_pruner(),
+            # the CUDA-core reduce (int_words_dot) beats the BM=16 mma.sync tile up to M=4 (INT4, B200, 4096x4096:
+            # M=2 7.7 vs 11.2us, M=4 9.9 vs 11.2us)
+            scalar_max_m_pruner("M", max_m=4),
+            scalar_block_m_pruner("M"),
+            # no split-K configs: only the sub-16 row-tile rule applies
+            int_split_k_pruner("M", max_m=0),
+            block_m_cap_pruner("M"),
+            warp_spec_compile_guard_pruner(),
+            int_2d_warp_spec_pruner(),
+            descriptor_support_pruner(),
+            exact_memory_pruner(weight_only_2d_smem, weight_only_grouped_tmem, fallback=smem_pruner("BLOCK_SIZE_K")),
+        )
+    },
+)
+@triton.jit
+def int_weight_only_matmul_2d_kernel(
+    A,  # (M, K) prepared bf16/fp16, FP8 (W4A8), or INT8 (SmoothQuant) activations
+    ADescriptor,  # host TMA descriptor over A (M, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"
+    AsGlobal,  # fp32 calibrated input scale; None for weight-only
+    B,  # (N, K // VPW) interleaved uint32 words of VPW = 32 // INT_BITS values; under GATE the (2N, ...) gate|up stack
+    BDescriptor,  # host TMA descriptor over B, box (BN, BK // VPW); read iff B_MEMORY_MODE != "pointer"
+    Bs,  # (N, K // SCALE_GROUP_K) float group scales
+    Bz,  # (N, K // SCALE_GROUP_K) integer zero points; None for a symmetric weight
+    BsGlobal,  # fp32 W4A8 second-level weight scale; None otherwise
+    C,  # (M, N) output (GLU intermediate under GATE)
+    Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    M,
+    N,
+    K,
+    m_bit_length: tl.constexpr,  # ceil(log2 M), also proves when a single row tile covers M
+    stride_a_m,
+    stride_a_k,
+    stride_b_n,
+    stride_b_k,
+    stride_bs_n,
+    stride_bs_k,
+    stride_bz_n,
+    stride_bz_k,
+    stride_c_m,
+    stride_c_n,
+    stride_bias_e,
+    stride_bias_n,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
+    A_MEMORY_MODE: tl.constexpr = "pointer",
+    B_MEMORY_MODE: tl.constexpr = "pointer",
+    COMPUTE_MODE: tl.constexpr = "dot",
+    SCALE_MODE: tl.constexpr = "tile",  # where the group scale lands (int_weight_only_compute)
+    SWAP_AB: tl.constexpr = False,
+    WARP_SPEC: tl.constexpr = False,
+    GATE: tl.constexpr = False,
+    ACT_FN: tl.constexpr = "silu",
+    SWIGLU_ALPHA: tl.constexpr = None,
+    SWIGLU_LIMIT: tl.constexpr = None,
+    SIMULATE_UNFUSED: tl.constexpr = False,
+    INTERMEDIATE_DTYPE: tl.constexpr = tl.bfloat16,
+    INT_BITS: tl.constexpr = 4,
+    ACT_QUANT: tl.constexpr = None,  # "fp8" / "int8": A is raw and quantized against AsGlobal on load (decode)
+    K_SLICES: tl.constexpr = 1,
+    PDL: tl.constexpr = False,
+    GROUP_SIZE_M: tl.constexpr = None,
+):
+    """Integer dense matmul: bf16/fp16 weight-only, calibrated INT4/FP8, or INT8 SmoothQuant.
+    ``int_weight_only_compute`` runs the MMA or small-token scalar reduce. ``GATE`` loads the stacked (2N, K)
+    gate|up weight as one ``2*BN``-wide tile + applies the GLU."""
+    if PDL:
+        gdc_wait()
+    n_width: tl.constexpr = 2 * BLOCK_SIZE_N if GATE else BLOCK_SIZE_N
+    n_rows = 2 * N if GATE else N
+    # Wider groups keep the pointer base; int_group_ptrs selects the tile's group.
+    SCALE_STEP: tl.constexpr = BLOCK_SIZE_K // SCALE_GROUP_K
+    VPW: tl.constexpr = 32 // INT_BITS  # values per uint32 word
+    offs_kb = tl.arange(0, BLOCK_SIZE_K // VPW)
+    pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
+        M,
+        N,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        BLOCK_SIZE_K,
+        8,
+        GATE=GATE,
+        SINGLE_M_TILE=BLOCK_SIZE_M >= (1 << m_bit_length),
+        GROUP_SIZE_M=GROUP_SIZE_M,
+    )
+    # N-clamped, unmasked scale and zero-point reads (WS-lowerable); the epilogue masks the tail
+    offs_bn_lin = tl.minimum(pid_n * n_width + tl.arange(0, n_width), n_rows - 1)
+    offs_sk = tl.arange(0, max(1, SCALE_STEP))
+    bs_ptrs = Bs + offs_bn_lin[:, None] * stride_bs_n + offs_sk[None, :] * stride_bs_k
+    bz_ptrs = None
+    if Bz is not None:
+        bz_ptrs = Bz + offs_bn_lin[:, None] * stride_bz_n + offs_sk[None, :] * stride_bz_k
+    a_ptrs = operand_tile_ptrs(A, offs_am, offs_k, stride_a_m, stride_a_k, A_MEMORY_MODE, True)
+    # output-rows-major for the scalar reduce and the mma.sync tiles (BM < 64), whose rhs stays in registers; K-major
+    # for the tcgen05 tiles, whose rhs is staged through shared memory (int_dequant_tile)
+    ROWS_MAJOR: tl.constexpr = COMPUTE_MODE == "scalar" or BLOCK_SIZE_M < 64
+    b_ptrs = matmul_weight_ptrs(B, offs_bn, offs_kb, stride_b_n, stride_b_k, B_MEMORY_MODE, ROWS_MAJOR)
+
+    # the dtype the MMA multiplies: A's, or the quantized form of a raw A (ACT_QUANT)
+    if ACT_QUANT is None:
+        A_DTYPE: tl.constexpr = A.dtype.element_ty
+    else:
+        A_DTYPE: tl.constexpr = tl.int8 if ACT_QUANT == "int8" else tl.float8e4nv
+        act_scale = tl.load(AsGlobal)
+    accumulator = acc_init(
+        "dot", BLOCK_SIZE_M, n_width, False, tl.int32 if A_DTYPE == tl.int8 else tl.float32, K_SLICES
+    )
+    if SWAP_AB and COMPUTE_MODE == "dot":
+        accumulator = tl.trans(accumulator)
+    if Bz is None:
+        BYTE_ZERO: tl.constexpr = False
+    else:
+        BYTE_ZERO: tl.constexpr = Bz.dtype.element_ty == tl.uint8 or Bz.dtype.element_ty == tl.int8
+    WHOLE_WORD: tl.constexpr = SM10X and SWAP_AB and INT_BITS == 4 and ROWS_MAJOR and BYTE_ZERO
+    # zero points run one K step ahead: their narrow per-row read is not one the pipeliner stages, so each step issues
+    # the next step's and consumes the previous one's instead of stalling on its own
+    k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
+    b_z_next = None
+    if Bz is not None and not WHOLE_WORD:
+        b_z_next = load_weight_int_group(
+            int_group_ptrs(bz_ptrs, 0, stride_bz_k, BLOCK_SIZE_K, SCALE_GROUP_K),
+            Bz,
+            0,
+            pid_n,
+            0,
+            N,
+            K,
+            0,
+            stride_bz_n,
+            stride_bz_k,
+            GATE,
+            False,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+            SCALE_GROUP_K,
+        )
+    for k in tl.range(0, k_tiles, warp_specialize=WARP_SPEC):
+        if WHOLE_WORD:
+            # Expose the byte load inside this iteration to preserve whole-word MMA ownership; issue before TMA waits.
+            b_z = load_weight_int_group(
+                int_group_ptrs(bz_ptrs, k, stride_bz_k, BLOCK_SIZE_K, SCALE_GROUP_K),
+                Bz,
+                0,
+                pid_n,
+                k,
+                N,
+                K,
+                0,
+                stride_bz_n,
+                stride_bz_k,
+                GATE,
+                False,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                SCALE_GROUP_K,
+            )
+        else:
+            b_z = b_z_next
+        a, a_scale_dead = load_act_plain(
+            a_ptrs, ADescriptor, pid_m * BLOCK_SIZE_M, k * BLOCK_SIZE_K, None, 0, A_MEMORY_MODE, False
+        )
+        if ACT_QUANT is not None:
+            a = quantize_calibrated_act(a, act_scale, A_DTYPE)
+        b, b_s = load_weight_int(
+            b_ptrs,
+            BDescriptor,
+            int_group_ptrs(bs_ptrs, k, stride_bs_k, BLOCK_SIZE_K, SCALE_GROUP_K),
+            Bs,
+            0,
+            pid_n * n_width,
+            k * (BLOCK_SIZE_K // VPW),
+            0,
+            pid_n,
+            k,
+            N,
+            K,
+            0,
+            stride_bs_n,
+            stride_bs_k,
+            GATE,
+            False,
+            B_MEMORY_MODE,
+            ROWS_MAJOR,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+            SCALE_GROUP_K,
+            BITS=INT_BITS,
+        )
+        if Bz is not None and not WHOLE_WORD:
+            k_next = tl.minimum(k + 1, k_tiles - 1)
+            b_z_next = load_weight_int_group(
+                int_group_ptrs(
+                    bz_ptrs + (k_next - k) * SCALE_STEP * stride_bz_k, k_next, stride_bz_k, BLOCK_SIZE_K, SCALE_GROUP_K
+                ),
+                Bz,
+                0,
+                pid_n,
+                k_next,
+                N,
+                K,
+                0,
+                stride_bz_n,
+                stride_bz_k,
+                GATE,
+                False,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                SCALE_GROUP_K,
+            )
+        accumulator = int_weight_only_compute(
+            accumulator,
+            a,
+            b,
+            b_s,
+            b_z,
+            BLOCK_SIZE_K,
+            n_width,
+            SCALE_GROUP_K,
+            COMPUTE_MODE,
+            ROWS_MAJOR,
+            INT_BITS,
+            SWAP_AB,
+            weight_global=None if BsGlobal is None else tl.load(BsGlobal),
+            K_SLICES=K_SLICES,
+            SCALE_MODE=SCALE_MODE,
+        )
+        a_ptrs += BLOCK_SIZE_K * stride_a_k
+        b_ptrs += (BLOCK_SIZE_K // VPW) * stride_b_k
+        bs_ptrs += SCALE_STEP * stride_bs_k
+        if Bz is not None:
+            bz_ptrs += SCALE_STEP * stride_bz_k
+
+    if PDL:
+        gdc_launch_dependents()
+    accumulator = k_slices_sum(accumulator, K_SLICES)
+    if SWAP_AB and COMPUTE_MODE == "dot":
+        accumulator = tl.trans(accumulator)
+    output_scale = BsGlobal
+    if A_DTYPE == tl.int8:
+        output_scale = Bs + offs_bn_lin * stride_bs_n
+    out_row = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+    gemm_epilogue(
+        C,
+        None,
+        accumulator,
+        out_row,
+        pid_n,
+        pid_m,
+        out_row < M,
+        stride_c_m,
+        stride_c_n,
+        0,
+        0,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        GATE,
+        None,
+        BLOCK_SIZE_K,
+        ACT_FN,
+        SWIGLU_ALPHA,
+        SWIGLU_LIMIT,
+        SIMULATE_UNFUSED,
+        INTERMEDIATE_DTYPE,
+        COMPUTE_MODE="dot",
+        N_COLS=N,
+        GlobalScale=output_scale,
+        GlobalScaleA=AsGlobal,
+        Bias=Bias,
+        stride_bias_e=stride_bias_e,
+        stride_bias_n=stride_bias_n,
+    )
+
+
+@bayesian_autotune(
     block_fp8_scale_mode_configs(
         get_accelerator_autotuning_configs(
             group_sizes_m=DENSE_GROUP_SIZES_M,
@@ -2993,6 +3345,143 @@ def block_fp8_weight_only_matmul_2d(
     return [C]
 
 
+@compile_time_only_triton_op(
+    add_op_namespace_prefix("int_weight_only_matmul_2d"),
+    mutates_args=(),
+    opaque=True,
+)
+@path_autotune(("inline_dequant", "offline_dequant", "inline_quant", "offline_quant"))
+def int_weight_only_matmul_2d(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    output_dtype: torch.dtype | None = None,
+    gate: bool = False,
+    act_fn: str | None = "silu",
+    swiglu_alpha: float | None = None,
+    swiglu_limit: float | None = None,
+    simulate_unfused: bool = False,
+    b_zero: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    b_perm: torch.Tensor | None = None,
+    a_pre_quant_scale: torch.Tensor | None = None,
+    a_scale: torch.Tensor | None = None,
+    b_scale2: torch.Tensor | None = None,
+) -> List[torch.Tensor]:
+    """Dense integer GEMM with interleaved uint32 weights and optional fused GLU.
+
+    Weight width follows from the packed shape. Dequantization rounds `(q - zero) * scale`
+    in the scale dtype before casting to the activation dtype. `b_perm` gathers act-order
+    columns after the optional input smoothing; calibrated recipes quantize this prepared input.
+    Prefill can dequantize weights once per call; decode keeps conversion inline.
+    """
+    bits = validate_int_operands(A, B, Bs, b_zero, b_perm, a_scale, b_scale2)
+    smoothquant = a_scale is not None and b_scale2 is None
+    a_scale = normalize_global_scale(a_scale, 1)
+    b_scale2 = normalize_global_scale(b_scale2, 1)
+    output_dtype = resolve_output_dtype(output_dtype, A, None)
+    rows, _ = B.shape
+    K = A.shape[-1]
+    M = A.numel() // K
+    N = rows // 2 if gate else rows
+    # A calibrated activation can be quantized on load, saving the separate pass's launch (1.6us of the ModelOpt
+    # W4A8 6144x4096 M=1 call), or once up front rather than once per N tile: the path tuner times both.
+    quantize_on_load = (
+        a_scale is not None
+        and b_perm is None
+        and a_pre_quant_scale is None
+        and int_weight_only_matmul_2d.paths.choose(
+            (N, K, M.bit_length(), bits, str(A.dtype), smoothquant), offered=("inline_quant", "offline_quant")
+        )
+        == "inline_quant"
+    )
+    # Prefill can instead dequantize the weight once into cuBLAS: weight-only to the activation dtype (bitwise the
+    # same), W4A8 to its E4M3 weight for the FP8 tensorwise GEMM (ModelOpt's two-level weight, the activation
+    # quantized as the Triton arm's offline pass does; nemotron qkv, B200: M=8192 621 -> 186us, M=64 24.1 ->
+    # 19.4us). Where that
+    # pays depends on M and the weight shape (B200, graph, weight-only: from M=512 at 4096x4096, yet only from M=8192
+    # on smaller projections), so the path tuner times both per M bucket.
+    fp8_cublas_eligible = (
+        b_scale2 is not None
+        and is_sm10x()
+        and hasattr(torch.nn.functional, "scaled_mm")
+        and (output_dtype == torch.bfloat16 and K % 16 == 0 and N % 16 == 0)
+    )
+    offline_dequant = (
+        ((a_scale is None and A.ndim == 2 and output_dtype == A.dtype) or fp8_cublas_eligible)
+        and not gate
+        and bias is None
+        and int_weight_only_matmul_2d.paths.choose(
+            (N, K, M.bit_length(), bits, str(A.dtype), a_scale is None), offered=("inline_dequant", "offline_dequant")
+        )
+        == "offline_dequant"
+    )
+    if (b_perm is not None or a_pre_quant_scale is not None or a_scale is not None) and (
+        offline_dequant or not quantize_on_load
+    ):
+        A = permute_act_cols(A, b_perm, a_pre_quant_scale, a_scale, torch.int8 if smoothquant else FP8_DTYPE)
+    assert A.is_contiguous(), "A must be contiguous (the host-TMA descriptor arm reads its box)"
+    if offline_dequant and a_scale is None:
+        return _cublas_linear(A, dequantize_int_weight(B, Bs, K, b_zero, dtype=A.dtype))
+    if offline_dequant:
+        weight = dequantize_int_weight(B, Bs, K, b_zero, dtype=FP8_DTYPE, global_scale=b_scale2)
+        out = _scaled_mm_2d(A.view(M, K), a_scale, weight, b_scale2, None, None, "fp8")
+        return [out.view(*A.shape[:-1], N)]
+    C = A.new_empty(A.shape[:-1] + (gate_out_cols(N, gate, act_fn),), dtype=output_dtype)
+    # placeholder boxes, rebound per tuned config by rebind_tiled_descriptors
+    a_descriptor = maybe_descriptor(A.view(M, K), [1, 32])
+    b_descriptor = weight_descriptor(B, [1, 32])
+
+    # no split-K: its arrival counters need zeroing, a memset node per CUDA-graph replay with no producer kernel to fold
+    # it into, which costs more than the split saves (Qwen2.5-7B GPTQ INT4 qkv decode, cold weights, graph: 12.2 split
+    # vs 8.2us unsplit; eager the split was 0.45us ahead)
+    def grid(META):
+        return (triton.cdiv(M, META["BLOCK_SIZE_M"]), triton.cdiv(N, META["BLOCK_SIZE_N"]))
+
+    with device_context(A.device):
+        bias_stride_e, bias_stride_n = bias_strides(bias)
+        compile_time_only_triton_wrap(int_weight_only_matmul_2d_kernel)[grid](
+            A,
+            a_descriptor,
+            a_scale,
+            B,
+            b_descriptor,
+            Bs,
+            b_zero,
+            b_scale2,
+            C,
+            bias,
+            M,
+            N,
+            K,
+            # M=2 and M=3 need different matched row tiles and cached configs.
+            max(int(M) - 1, 0).bit_length(),
+            A.stride(-2),
+            A.stride(-1),
+            B.stride(0),
+            B.stride(1),
+            Bs.stride(0),
+            Bs.stride(1),
+            *(b_zero.stride() if b_zero is not None else (0, 0)),
+            C.stride(-2),
+            C.stride(-1),
+            bias_stride_e,
+            bias_stride_n,
+            SCALE_GROUP_K=K // Bs.shape[1],
+            INT_BITS=bits,
+            ACT_QUANT=("int8" if smoothquant else "fp8") if quantize_on_load else None,
+            GATE=gate,
+            ACT_FN=act_fn,
+            SWIGLU_ALPHA=swiglu_alpha,
+            SWIGLU_LIMIT=swiglu_limit,
+            SIMULATE_UNFUSED=simulate_unfused,
+            INTERMEDIATE_DTYPE=tl_dtype(output_dtype),
+            **pdl_launch_kwargs(),
+        )
+
+    return [C]
+
+
 # ── torch scaled_mm fast path (2D dense, Blackwell) ──────────────────────────
 #
 # cuBLAS's block-scaled GEMM beats our Triton 2D kernel at EVERY measured M on the
@@ -3272,6 +3761,8 @@ def matmul_2d(
     b_scale_exceptions: torch.Tensor | None = None,
     b_scale_exception_offsets: torch.Tensor | None = None,
     output_global_scale: torch.Tensor | None = None,
+    b_zero: torch.Tensor | None = None,
+    b_perm: torch.Tensor | None = None,
     a_pre_quant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor | list[torch.Tensor]:
     """Dense (2D) quantized matmul dispatcher (W8A8 FP8, W4A8/W4A4 FP4) — the single-GEMM sibling of
@@ -3287,7 +3778,8 @@ def matmul_2d(
     accumulator (``a_global_scale`` rides raw ``A`` or a pre-quantized ``As`` alike).
     ``output_global_scale`` (NVFP4 requant only) is the NEXT proj's provided ``input_scale``:
     the fused requant normalizes the GLU intermediate by it, returning ``(C, Cs)`` the down-proj
-    consumes as ``As=Cs, a_global_scale=output_global_scale``.
+    consumes as ``As=Cs, a_global_scale=output_global_scale``. ``b_zero`` is an integer weight's zero points
+    (``None``: symmetric) and ``b_perm`` its act-order K order (``None``: natural).
 
     ``activation_format`` is the activations' quantization: ``None`` (default) = the weights' own
     format, ``"bf16"`` = weight-only (no activation quant), or an explicit ``"fp8"`` / ``"mxfp8"`` /
@@ -3300,6 +3792,7 @@ def matmul_2d(
 
     Routes by weight dtype + inferred block:
     - ``Bs`` None → full-precision.
+    - uint32 words → integer GEMM.
     - MX/NVFP4 (int8/E4M3 weights with UE8M0 group-32 or E4M3 group-16 ``Bs``) →
       ``mx_dynamic_matmul``.
     - tensor-wide or row-wise FP8 (scalar or ``(N, 1)`` ``Bs``) → ``w8a8_tensor_dynamic_fp8_matmul``.
@@ -3321,6 +3814,8 @@ def matmul_2d(
         a_global_scale,
         b_global_scale,
         output_global_scale,
+        b_zero,
+        b_perm,
         a_pre_quant_scale,
         activation_format,
         quantize_output,
@@ -3339,6 +3834,27 @@ def matmul_2d(
         return _unwrap(
             full_precision_matmul_2d(
                 A, B, output_dtype, gate, act_fn, swiglu_alpha, swiglu_limit, simulate_unfused, bias=bias
+            )
+        )
+
+    if B.dtype in INT_WEIGHT_DTYPES:  # integer words: weight-only
+        return _unwrap(
+            int_weight_only_matmul_2d(
+                A,
+                B,
+                Bs,
+                output_dtype,
+                gate,
+                act_fn,
+                swiglu_alpha,
+                swiglu_limit,
+                simulate_unfused,
+                b_zero=b_zero,
+                bias=bias,
+                b_perm=b_perm,
+                a_pre_quant_scale=a_pre_quant_scale,
+                a_scale=As,
+                b_scale2=b_global_scale,
             )
         )
 

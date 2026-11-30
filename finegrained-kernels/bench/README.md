@@ -7,16 +7,16 @@ kernel), on real model shapes.
 ## What it compares
 
 One figure contains every model and quantization recipe, including Llama 4 rowwise FP8 and
-FP8 weight-only cases. Its five rows are **decode | prefill** subplot pairs:
+FP8/integer weight-only cases. Its five rows are **decode | prefill** subplot pairs:
 
 - **quantized** — the MoE at every impl's best: `moe_fused_*` against DeepGEMM, vLLM, FlashInfer,
   `transformers@main` and `triton_kernels`. Each impl contributes the shape it has —
   fused where there is one, the two-GEMM shape for `transformers@main`, which has only that. There
   is no fused/unfused split in the figure: it is an internal distinction of ours that most of these
   baselines do not have. The unfused arm is included where a problem requests it.
-- **quantized weight-only** — the FP8 weight-only MoE recipes (raw BF16 activations)
+- **quantized weight-only** — the FP8 / integer weight-only MoE recipes (raw BF16 activations)
 - **linear quantized** — one qkv-shaped `matmul_2d` linear per model, in its deployment format
-- **linear weight-only** — the same linear with FP8 weight-only weights
+- **linear weight-only** — the same linear with FP8 / integer weight-only weights
 - **unquantized (BF16)** — fused vs transformers `grouped_mm`/`batched_mm`, SonicMoE, vLLM,
   DeepGEMM BF16 and megablocks
 
@@ -26,8 +26,8 @@ Baselines (the arms in `IMPL_COLORS`; each runs only on the formats it supports)
 | --- | --- |
 | transformers | `transformers@main` (quantized experts through the `finegrained-fp8` hub kernel), `grouped_mm` / `batched_mm` (BF16) |
 | DeepGEMM | FP8, FP4, BF16 |
-| vLLM | `fused_moe`, CUTLASS FP8/FP4 GEMMs, Marlin (FP8 W8A16, MXFP4), humming |
-| FlashInfer | TRT-LLM routed MoE (block / per-tensor FP8, FP4), CUTLASS fused MoE, `mm_fp4` / `mm_mxfp8` |
+| vLLM | `fused_moe`, CUTLASS FP8/FP4 GEMMs, Marlin (FP8 W8A16, MXFP4, INT4/INT8), ExLlama, humming |
+| FlashInfer | TRT-LLM routed MoE (block / per-tensor FP8, FP4, MXINT4), CUTLASS fused MoE, `mm_fp4` / `mm_mxfp8` |
 | torch / cuBLAS | `scaled_grouped_mm`, `scaled_mm` (linear rows, and per expert for row-wise MoE), runtime dequant + BF16 GEMM |
 | other | FBGEMM / MSLK, SonicMoE, OpenAI `triton_kernels` (MXFP4), megablocks (BF16 dMoE), nvfp4-gemm (transformers' `NVFP4Linear`) |
 
