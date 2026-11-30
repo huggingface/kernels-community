@@ -40,6 +40,7 @@ from utils import (  # type: ignore
     make_gptq_act_order,
     make_weights,
     SUPPORTS_FP8,
+    SUPPORTS_SWIZZLED_SCALES,
     sweep_configs,
     TEST_DEVICE,
     WEIGHTS,
@@ -283,6 +284,32 @@ def test_dgrad_every_quant_format(weights):
     W = dequantize_weight(B, Bs, global_scale=g).reshape(N, K)
     ref = grad_out.float() @ W
     assert _rel(A.grad, ref) < 2e-1, f"{weights}: dA vs dequantized reference {_rel(A.grad, ref):.2e}"
+
+
+@pytest.mark.skipif(not SUPPORTS_SWIZZLED_SCALES, reason="the SWIZZLE_32_4_4 scale layout is the tcgen05 fast path")
+@pytest.mark.parametrize("weights", ["mxfp8", "mxfp4", "nvfp4"])
+def test_dgrad_swizzled_scales(weights):
+    """The deployment scale layout: the 2D dgrad reads the forward's pre-swizzled artifact in place, so its input
+    gradient matches the row-major one (up to the tuned tile's summation order) and the dequantized reference."""
+    torch.manual_seed(0)
+    B, Bs, g = WEIGHTS[weights]["make"](N, K, 1)
+    B, Bs = B[0], Bs[0]
+    grad_out = torch.randn(M, N, device=TEST_DEVICE, dtype=torch.bfloat16)
+    grads = []
+    for scales in (Bs, fg.swizzle_mx_scales(Bs)):
+        A = torch.randn(
+            M,
+            K,
+            device=TEST_DEVICE,
+            dtype=torch.bfloat16,
+            generator=torch.Generator(TEST_DEVICE).manual_seed(1),
+            requires_grad=True,
+        )
+        fg.matmul_2d(A, B, Bs=scales, output_dtype=torch.bfloat16, b_global_scale=g).backward(grad_out)
+        grads.append(A.grad)
+    ref = grad_out.float() @ dequantize_weight(B, Bs, global_scale=g).reshape(N, K)
+    assert _rel(grads[1], grads[0]) < 1e-2, f"{weights}: swizzled vs row-major dA {_rel(grads[1], grads[0]):.2e}"
+    assert _rel(grads[1], ref) < 2e-1, f"{weights}: dA vs dequantized reference {_rel(grads[1], ref):.2e}"
 
 
 @pytest.mark.parametrize("route", ["2d", "grouped", "batched"])
@@ -813,6 +840,23 @@ def test_moe_backward_matches_reference(weights, activation_format, forward):
 def test_moe_fused_grouped_backward_fp8():
     """The cheap CI subset: block FP8 through the grouped (prefill) forward."""
     test_moe_backward_matches_reference("fp8_128x128", None, "moe_fused_grouped")
+
+
+@pytest.mark.skipif(not SUPPORTS_SWIZZLED_SCALES, reason="the SWIZZLE_32_4_4 scale layout is the tcgen05 fast path")
+@pytest.mark.parametrize("forward", MOE_FORWARDS)
+# MXFP4 W4A16 keeps affine scales: its weight-only forward takes no swizzled artifact
+@pytest.mark.parametrize("weights,activation_format", [("mxfp8", None), ("nvfp4", None), ("mxfp4", None)])
+def test_moe_backward_swizzled_scales(weights, activation_format, forward):
+    """The deployment scale layout through the whole chain: the grouped and batched dgrad kernels read the forward's
+    pre-swizzled gate|up and down artifacts in place."""
+    x, top_k_index, top_k_weights, kwargs, dequant = _moe_problem(weights, activation_format)
+    for name in ("gate_up_proj_scale_inv", "down_proj_scale_inv"):
+        kwargs[name] = fg.swizzle_mx_scales(kwargs[name])
+    grad_out = torch.randn(MOE_T, MOE_H, device=TEST_DEVICE, dtype=torch.bfloat16)
+    _assert_moe_grads(
+        *_moe_grads(forward, x, top_k_index, top_k_weights, grad_out, **kwargs),
+        *_reference_grads(x, top_k_index, top_k_weights, grad_out, dequant),
+    )
 
 
 @pytest.mark.parametrize("sentinel_id", [MOE_E, -1])  # any id outside [0, E) is another rank's

@@ -97,9 +97,8 @@ from .pruners import (
     dgrad_subtile_pruner,
 )
 from .formats import INT_WEIGHT_DTYPES, global_scale_stride, normalize_global_scale, ue8m0_as_uint8
-from .swizzle import unswizzle_mx_scales
 from .quant import e2m1_cols_to_bf16, e2m1_cols_to_f32, e2m1_words_to_bf16
-from .loading.scales import decode_group_scale
+from .loading.scales import decode_group_scale, swizzled_scale_offsets
 from .epilogue import acc_init
 from .mma import int_dequant_tile, k_slices_sum, plain_dot
 from .loading.tiles import load_grouped_act_tile, operand_tile_ptrs, swizzle_offsets
@@ -229,6 +228,10 @@ def _dgrad_mma_step(
     SWAP_AB: tl.constexpr,
     K_SLICES: tl.constexpr,
     N_SUBTILES: tl.constexpr,
+    bs_base=None,
+    scale_cols=None,
+    scale_cols4=0,
+    SWIZZLED_SCALES: tl.constexpr = False,
 ):
     """One N step of the dgrad MMA loop (2D and grouped), as ``N_SUBTILES`` sub-steps of ``BN / N_SUBTILES`` rows.
     - Triton stages a register-decoded MMA operand through ONE shared buffer, so with a single sub-step the next
@@ -253,7 +256,11 @@ def _dgrad_mma_step(
             B_MEMORY_MODE,
             B_GROUPED,
         )
-        w_scale = tl.load(bs_ptrs + (h * BN_SUB // SCALE_ROW_DIV) * stride_bs_n) if bs_ptrs is not None else None
+        if SWIZZLED_SCALES:  # the swizzled artifact as stored: rows are not a constant stride apart
+            rows = sub_off + tl.arange(0, BN_SUB)
+            w_scale = tl.load(bs_base + swizzled_scale_offsets(rows // 128, rows % 128, scale_cols, scale_cols4))
+        else:
+            w_scale = tl.load(bs_ptrs + (h * BN_SUB // SCALE_ROW_DIV) * stride_bs_n) if bs_ptrs is not None else None
         if INT_BITS:
             w_zero = tl.load(bz_ptrs + h * BN_SUB * stride_bz_n) if bz_ptrs is not None else None
             w_tile = _dgrad_int_tile(w, w_scale, w_zero, divisor, BLOCK_SIZE_K, SCALE_GROUP_K, INT_BITS, dy.dtype)
@@ -400,6 +407,7 @@ def dgrad_matmul_2d_kernel(
     stride_b_k,
     stride_bs_n,
     stride_bs_k,
+    scale_cols4,  # SWIZZLE_32_4_4 scales: 4-group chunks per 128-row block (unread when affine)
     stride_bz_n,
     stride_bz_k,
     stride_c_m,
@@ -420,6 +428,7 @@ def dgrad_matmul_2d_kernel(
     K_SLICES: tl.constexpr = 1,  # warps split the N reduction inside the tile (``plain_dot``)
     SPLIT_K: tl.constexpr = 1,  # decode: the N reduction split across SPLIT_K programs (grid axis 2), reduced in-kernel
     INT_BITS: tl.constexpr = 0,  # integer weight width; 0: E2M1 / E4M3 / full-precision weight
+    SWIZZLED_SCALES: tl.constexpr = False,  # the scales are the forward's SWIZZLE_32_4_4 artifact, read in place
     N_SUBTILES: tl.constexpr = 1,  # sub-steps per N step: one decode buffer each, so a decode overlaps the last MMA
 ):
     # the forward's grouped tile order with the output columns as K: a group of M-tiles shares one weight column tile,
@@ -486,6 +495,10 @@ def dgrad_matmul_2d_kernel(
             SWAP_AB,
             K_SLICES,
             N_SUBTILES,
+            Bs,
+            offs_kg,
+            scale_cols4,
+            SWIZZLED_SCALES,
         )
         dy_ptrs += SPLIT_K * BLOCK_SIZE_N * stride_a_n
         b_ptrs += SPLIT_K * BLOCK_SIZE_N * stride_b_n
@@ -594,6 +607,7 @@ def dgrad_matmul_2d(
             W.stride(0),
             W.stride(1),
             *_scale_strides(Ws, 2),
+            Ws.shape[2] if Ws is not None and Ws.ndim == 5 else 0,
             *_scale_strides(w_zero, 2),
             dX.stride(0),
             dX.stride(1),
@@ -601,6 +615,7 @@ def dgrad_matmul_2d(
             SCALE_ROW_DIV=scale_row_div,
             WEIGHT_VALUES_PER_BYTE=values_per_byte,
             INT_BITS=int_bits,
+            SWIZZLED_SCALES=Ws is not None and Ws.ndim == 5,
         )
     return dX
 
@@ -671,6 +686,7 @@ def dgrad_matmul_grouped_kernel(
     stride_bs_e,
     stride_bs_n,
     stride_bs_k,
+    scale_cols4,  # SWIZZLE_32_4_4 scales: 4-group chunks per 128-row block (unread when affine)
     stride_bz_e,
     stride_bz_n,
     stride_bz_k,
@@ -692,6 +708,7 @@ def dgrad_matmul_grouped_kernel(
     B_MEMORY_MODE: tl.constexpr,
     STORE: tl.constexpr = "position",
     INT_BITS: tl.constexpr = 0,  # integer weight width; 0: E2M1 / E4M3 / full-precision weight
+    SWIZZLED_SCALES: tl.constexpr = False,  # the scales are the forward's SWIZZLE_32_4_4 artifact, read in place
     N_SUBTILES: tl.constexpr = 1,  # see _dgrad_mma_step
 ):
     """Grouped dgrad. The tile resolver is reused verbatim with K-tiles in its N-tile slot —
@@ -791,6 +808,10 @@ def dgrad_matmul_grouped_kernel(
                 False,
                 1,
                 N_SUBTILES,
+                Bs + expert_id64 * stride_bs_e if Bs is not None else None,
+                offs_kg,
+                scale_cols4,
+                SWIZZLED_SCALES,
             )
             dy_ptrs += BLOCK_SIZE_N * stride_a_n
             b_ptrs += BLOCK_SIZE_N * stride_b_n
@@ -909,6 +930,7 @@ def dgrad_matmul_grouped(
             W.stride(1),
             W.stride(2),
             *_scale_strides(Ws, 3),
+            Ws.shape[2] if Ws is not None and Ws.ndim == 5 else 0,
             *_scale_strides(w_zero, 3),
             perm.stride(0) if perm is not None else 0,
             dX.stride(0),
@@ -920,6 +942,7 @@ def dgrad_matmul_grouped(
             NUM_SMS=num_sms,
             STORE=store,
             INT_BITS=int_bits,
+            SWIZZLED_SCALES=Ws is not None and Ws.ndim == 5,
         )
     if store == "routed":
         dX = dX.view(rows, S // rows, K).sum(1)
@@ -1173,6 +1196,7 @@ def dgrad_matmul_batched_kernel(
     stride_bs_e,
     stride_bs_n,
     stride_bs_k,
+    scale_cols4,  # SWIZZLE_32_4_4 scales: 4-group chunks per 128-row block (unread when affine)
     stride_bz_e,
     stride_bz_n,
     stride_bz_k,
@@ -1187,6 +1211,7 @@ def dgrad_matmul_batched_kernel(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     INT_BITS: tl.constexpr = 0,  # integer weight width; 0: E2M1 / E4M3 / full-precision weight
+    SWIZZLED_SCALES: tl.constexpr = False,  # the scales are the forward's SWIZZLE_32_4_4 artifact, read in place
 ):
     """Batched dgrad: ``dX[s] = dY[s] @ B[ExpertIds[s]]``.
 
@@ -1222,16 +1247,23 @@ def dgrad_matmul_batched_kernel(
         ).to(tl.float32)
         offs_nc = tl.minimum(offs_n, N - 1)  # clamp: dy is already zeroed past N
         w = tl.load(b_base + offs_nc[:, None] * stride_b_n + offs_kb[None, :] * stride_b_k)
-        w_scale = (
-            tl.load(
+        if SWIZZLED_SCALES:
+            w_scale = tl.load(
                 Bs
                 + expert_id * stride_bs_e
-                + (offs_nc[:, None] // SCALE_ROW_DIV) * stride_bs_n
-                + offs_kg[None, :] * stride_bs_k
+                + swizzled_scale_offsets(offs_nc // 128, offs_nc % 128, offs_kg, scale_cols4)
             )
-            if Bs is not None
-            else None
-        )
+        else:
+            w_scale = (
+                tl.load(
+                    Bs
+                    + expert_id * stride_bs_e
+                    + (offs_nc[:, None] // SCALE_ROW_DIV) * stride_bs_n
+                    + offs_kg[None, :] * stride_bs_k
+                )
+                if Bs is not None
+                else None
+            )
         if INT_BITS:
             w_zero = (
                 tl.load(Bz + expert_id * stride_bz_e + offs_nc[:, None] * stride_bz_n + offs_kg[None, :] * stride_bz_k)
@@ -1299,6 +1331,7 @@ def dgrad_matmul_batched(
             W.stride(1),
             W.stride(2),
             *_scale_strides(Ws, 3),
+            Ws.shape[2] if Ws is not None and Ws.ndim == 5 else 0,
             *_scale_strides(w_zero, 3),
             perm.stride(0) if perm is not None else 0,
             dX.stride(0),
@@ -1307,6 +1340,7 @@ def dgrad_matmul_batched(
             SCALE_ROW_DIV=scale_row_div,
             WEIGHT_VALUES_PER_BYTE=values_per_byte,
             INT_BITS=int_bits,
+            SWIZZLED_SCALES=Ws is not None and Ws.ndim == 5,
         )
     return dX
 
@@ -1317,8 +1351,13 @@ def dgrad_matmul_batched(
 
 
 def _scale_strides(Ws, ndim):
-    """The scale grid's strides, zeros for a full-precision weight (no grid)."""
-    return Ws.stride() if Ws is not None else (0,) * ndim
+    """The scale grid's strides, zeros for a full-precision weight (no grid). A SWIZZLE_32_4_4 artifact keeps only its
+    expert stride: the kernels address its rows through ``swizzled_scale_offsets``."""
+    if Ws is None:
+        return (0,) * ndim
+    if Ws.ndim == 5:
+        return (Ws.stride(0), 0, 0)[3 - ndim :]
+    return Ws.stride()
 
 
 def _dgrad_operands(W, Ws):
@@ -1338,11 +1377,11 @@ def _dgrad_operands(W, Ws):
         Ws = Ws.reshape(-1, 1, 1).expand(grid)
     elif Ws.shape[-1] == 1:  # row-wise
         Ws = Ws.reshape(*W.shape[:-1], 1).expand(grid)
-    elif Ws.ndim == 5:
+    elif Ws.ndim == 5:  # the swizzled artifact, read in place: no per-backward unswizzle of every expert's scales
         group = 16 if Ws.dtype == torch.float8_e4m3fn else 32
-        Ws = unswizzle_mx_scales(
-            Ws, W.shape[-2], W.shape[-1] * values_per_byte // group, num_experts=W.shape[0] if W.ndim == 3 else None
-        )
+        if values_per_byte == 2 and is_blackwell() and W.shape[-1] % 4 == 0:
+            W = W.view(torch.uint8).view(torch.uint32)
+        return W.view(torch.uint8) if W.dtype == torch.int8 else W, ue8m0_as_uint8(Ws), group, 1
     if values_per_byte == 2 and is_blackwell() and W.shape[-1] % 4 == 0:
         W = W.view(torch.uint8).view(torch.uint32)  # eight values a word, decoded a word at a time
     elif W.dtype == torch.int8:
