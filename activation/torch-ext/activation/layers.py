@@ -199,3 +199,18 @@ class QuickGELU(nn.Module):
         out = torch.empty_like(x)
         ops.gelu_quick(out, x)
         return out
+
+
+__all__ = [
+    "FastGELU",
+    "FatreluAndMul",
+    "Gelu",
+    "GeluAndMul",
+    "GeluTanh",
+    "GeluTanhAndMul",
+    "MulAndSilu",
+    "NewGELU",
+    "QuickGELU",
+    "Silu",
+    "SiluAndMul",
+]
