@@ -276,15 +276,6 @@ Which optimizations each kernel can use, grouped by what they improve. Rows are 
 
 Where a kernel has alternative launch paths (prefill dequantization or staging against the in-loop conversion, a cuBLAS route against the Triton kernel), the path tuner (`path_autotune`) times the valid ones per shape bucket and keeps the fastest, cached like a kernel config; there are no fixed size thresholds. A 🟠 there means the path is only valid for some recipes (e.g. no fused GLU or bias). The INT 2D cuBLAS route is the prefill dequantization into cuBLAS; its static activation scale is quantized inline (on load) or offline (one pass first), also as timed. The 2D MX and static FP8 activation quantization (inline on load or one offline pass) is timed the same way.
 
-On Blackwell (sm_10x) with Triton >= 3.9, a few recipes also offer a `gluon` path, written in Gluon (`gluon/`) for what
-stock Triton cannot express (explicit warp roles, tensor-memory partials, two-CTA MMAs). The path tuner times it
-against the Triton kernels like any other path:
-
-- fused MoE (`moe_fused_grouped`), small batches: 128x128 block-dynamic FP8 without bias, tensor / row-wise FP8, and
-  MXFP4 weight-only (W4A16), all with the gate|up GLU fused;
-- SVDQuant NVFP4 `matmul_2d`, prefill: a two-CTA GEMM with the low-rank correction (per-tensor globals, ranks that
-  are a multiple of 16 up to 240).
-
 #### Scheduling and launch
 
 How work is spread over the GPU and how launches overlap.

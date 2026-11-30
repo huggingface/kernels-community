@@ -61,14 +61,8 @@ from triton.runtime.autotuner import (
 
 from .autotune_config import load_autotune_config
 from .bench import do_bench
-from .compat import is_triton_greater_or_equal
 
-if is_triton_greater_or_equal("3.9"):  # the Gluon kernels' host descriptors (their pre-hooks rebind boxes too)
-    from triton.experimental.gluon.nvidia.hopper import TensorDescriptor as GluonTensorDescriptor
-
-    HOST_TMA_DESCRIPTORS = (TensorDescriptor, GluonTensorDescriptor)
-else:
-    HOST_TMA_DESCRIPTORS = (TensorDescriptor,)
+HOST_TMA_DESCRIPTORS = (TensorDescriptor,)
 
 logger = logging.getLogger(__name__)
 
