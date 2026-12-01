@@ -7,7 +7,7 @@ from .ops import dynamic_causal_conv1d
 class dynamic_causal_conv1d_forward(nn.Module):
     """Drop-in for transformers' `dynamic_causal_conv1d_forward` (Inkling 2), mapped by `kernelize`."""
 
-    can_torch_compile = False
+    can_torch_compile = True
 
     def forward(
         self,

@@ -8,6 +8,14 @@ dynamic_conv1d = kernels.get_kernel("kernels-community/dynamic-conv1d", version=
 
 # ROCm GPUs are "cuda" devices in PyTorch
 DEVICE = "xpu" if torch.xpu.is_available() else "cuda"
+# The kernel's tile length: packed sequences start on and around its edges
+BLOCK_T = 32
+# (output, gradients) tolerances against float32 math: the output is float32, the gradients are rounded to the
+# inputs' dtype
+TOLERANCES = {
+    torch.float32: (dict(rtol=1e-5, atol=1e-5), dict(rtol=1e-4, atol=1e-4)),
+    torch.bfloat16: (dict(rtol=1e-4, atol=1e-4), dict(rtol=1.6e-2, atol=1e-2)),
+}
 
 
 def reference(hidden_states, static_weight, dynamic_weights, seq_idx=None):
@@ -33,20 +41,32 @@ def reference(hidden_states, static_weight, dynamic_weights, seq_idx=None):
     return (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
 
 
-def kernel(hidden_states, static_weight, dynamic_weights, seq_idx=None):
-    layer = dynamic_conv1d.layers.dynamic_causal_conv1d_forward()
-    return layer(
-        hidden_states, static_weight, dynamic_weights, None, 0, seq_idx=seq_idx
+LAYER = dynamic_conv1d.layers.dynamic_causal_conv1d_forward()
+
+
+def kernel(hidden_states, static_weight, dynamic_weights, seq_idx=None, cache=None):
+    return LAYER(
+        hidden_states, static_weight, dynamic_weights, cache, 0, seq_idx=seq_idx
     )
 
 
-def inputs(batch_size, seq_len, num_heads, head_dim, kernel_size):
+def inputs(batch_size, seq_len, num_heads, head_dim, kernel_size, dtype=torch.float32):
     channels = num_heads * head_dim
-    return (
-        torch.randn(batch_size, seq_len, channels, device=DEVICE),
-        torch.randn(kernel_size, channels, device=DEVICE),
-        torch.randn(batch_size, seq_len, num_heads, kernel_size, device=DEVICE),
+    shapes = (
+        (batch_size, seq_len, channels),
+        (kernel_size, channels),
+        (batch_size, seq_len, num_heads, kernel_size),
     )
+    return tuple(torch.randn(shape, device=DEVICE, dtype=dtype) for shape in shapes)
+
+
+def packed_seq_idx(batch_size, seq_len):
+    """Sequence ids of random packed rows, whose sequences also start just before, on and after the tile edges."""
+    starts = torch.rand(batch_size, seq_len, device=DEVICE) < 0.1
+    for edge in range(BLOCK_T, seq_len, BLOCK_T):
+        starts[:, edge - 1 : edge + 2] = True
+    starts[:, 0] = False
+    return starts.cumsum(1)
 
 
 def forward_backward(fn, tensors, grad, **kwargs):
@@ -56,17 +76,21 @@ def forward_backward(fn, tensors, grad, **kwargs):
     return out, torch.autograd.grad(out, leaves, grad)
 
 
-def assert_same(got, want):
+def assert_same(got, want, dtype=torch.float32):
+    """Same output and gradients, `got`'s gradients being in `dtype` and `want`'s possibly in float32."""
     (out, grads), (want_out, want_grads) = got, want
-    torch.testing.assert_close(out, want_out, rtol=1e-5, atol=1e-5)
+    out_tol, grad_tol = TOLERANCES[dtype]
+    torch.testing.assert_close(out, want_out, **out_tol)
     for name, g, w in zip(
         ("hidden_states", "static_weight", "dynamic_weights"), grads, want_grads
     ):
+        assert g.dtype == dtype, f"grad of {name} is {g.dtype}"
         torch.testing.assert_close(
-            g, w, rtol=1e-4, atol=1e-4, msg=lambda m, name=name: f"grad of {name}: {m}"
+            g.float(), w.float(), **grad_tol, msg=lambda m, name=name: f"grad of {name}: {m}"
         )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("packed", [False, True], ids=["plain", "packed"])
 @pytest.mark.parametrize(
     "batch_size, seq_len, num_heads, head_dim, kernel_size",
@@ -85,73 +109,86 @@ def assert_same(got, want):
     ],
 )
 def test_matches_reference(
-    batch_size, seq_len, num_heads, head_dim, kernel_size, packed
+    batch_size, seq_len, num_heads, head_dim, kernel_size, packed, dtype
 ):
     torch.manual_seed(0)
-    tensors = inputs(batch_size, seq_len, num_heads, head_dim, kernel_size)
-    grad = torch.randn_like(tensors[0])
-    seq_idx = None
-    if packed:
-        # sequences start at random tokens, inside tiles and on their edges
-        starts = torch.rand(batch_size, seq_len, device=DEVICE) < 0.1
-        starts[:, 0] = False
-        seq_idx = starts.cumsum(1).int()
+    tensors = inputs(batch_size, seq_len, num_heads, head_dim, kernel_size, dtype)
+    grad = torch.randn(tensors[0].shape, device=DEVICE)
+    seq_idx = packed_seq_idx(batch_size, seq_len) if packed else None
+    # bf16 against float32 math: the reference's own bf16 gradients are summed in bf16, the kernel's in float32
     assert_same(
         forward_backward(kernel, tensors, grad, seq_idx=seq_idx),
-        forward_backward(reference, tensors, grad, seq_idx=seq_idx),
+        forward_backward(reference, [t.float() for t in tensors], grad, seq_idx=seq_idx),
+        dtype,
     )
 
 
 @pytest.mark.kernels_ci
 def test_packed_equals_separate():
-    """Two sequences packed into one row give the outputs and gradients of running each on its own."""
+    """
+    Sequences packed into one row, one of them shorter than the kernel, give the outputs and gradients of running each
+    on its own.
+    """
     torch.manual_seed(0)
-    lengths, num_heads, head_dim, kernel_size = (45, 38), 4, 32, 4
-    x, static, dyn = inputs(1, sum(lengths), num_heads, head_dim, kernel_size)
-    grad = torch.randn_like(x)
+    lengths, num_heads, head_dim, kernel_size = (45, 2, 38), 4, 32, 4
+    tensors = inputs(1, sum(lengths), num_heads, head_dim, kernel_size)
+    grad = torch.randn_like(tensors[0])
     seq_idx = torch.repeat_interleave(
-        torch.arange(2, device=DEVICE), torch.tensor(lengths, device=DEVICE)
-    )[None].int()
-    packed_out, (packed_dx, packed_dw, packed_ddyn) = forward_backward(
-        kernel, (x, static, dyn), grad, seq_idx=seq_idx
+        torch.arange(len(lengths), device=DEVICE), torch.tensor(lengths, device=DEVICE)
+    )[None]
+    # Each sequence on its own, scattered back to its packed positions, the static weight's gradients summed
+    x, static, dyn = tensors
+    parts = [
+        forward_backward(kernel, (x_part, static, dyn_part), grad_part)
+        for x_part, dyn_part, grad_part in zip(*(t.split(lengths, 1) for t in (x, dyn, grad)))
+    ]
+    grads = [part_grads for _, part_grads in parts]
+    want = (
+        torch.cat([out for out, _ in parts], 1),
+        (torch.cat([g[0] for g in grads], 1), sum(g[1] for g in grads), torch.cat([g[2] for g in grads], 1)),
     )
+    assert_same(forward_backward(kernel, tensors, grad, seq_idx=seq_idx), want)
 
-    dw = torch.zeros_like(static)
-    for part in torch.arange(sum(lengths), device=DEVICE).split(lengths):
-        out, (dx, dw_part, ddyn) = forward_backward(
-            kernel, (x[:, part], static, dyn[:, part]), grad[:, part]
-        )
-        torch.testing.assert_close(packed_out[:, part], out, rtol=1e-5, atol=1e-5)
-        torch.testing.assert_close(packed_dx[:, part], dx, rtol=1e-5, atol=1e-5)
-        torch.testing.assert_close(packed_ddyn[:, part], ddyn, rtol=1e-5, atol=1e-5)
-        dw += dw_part
-    torch.testing.assert_close(packed_dw, dw, rtol=1e-4, atol=1e-4)
+
+class ConvStateCache:
+    """The conv state handling of transformers' `LinearAttentionLayer.update_conv_state`, for one layer."""
+
+    def __init__(self):
+        self.conv_state = None
+
+    def update_conv_state(self, conv_states, layer_idx, state_idx=0, conv_kernel_size=None):
+        if self.conv_state is None:
+            full = F.pad(conv_states, (max(conv_kernel_size - conv_states.shape[-1], 0), 0))
+        else:
+            full = torch.cat([self.conv_state, conv_states], dim=-1)
+        self.conv_state = full[..., -conv_kernel_size:]
+        return full
 
 
 @pytest.mark.kernels_ci
-def test_history_rows():
-    """
-    `dynamic_causal_conv1d` reads `kernel_size - 1` rows before the tokens (zeros, or a cached conv state): its output
-    and gradients, those of the history rows included, match a run over the history and the tokens together.
-    """
+@pytest.mark.parametrize("prefill_len", [2, 37], ids=["prefill-shorter-than-kernel", "prefill"])
+def test_decode_with_cache(prefill_len):
+    """A prefill, then decoding a token at a time from the conv state, gives the outputs of one run over everything."""
     torch.manual_seed(0)
-    num_heads, head_dim, kernel_size, seq_len = 4, 16, 4, 70
-    history = kernel_size - 1
-    x, static, dyn = inputs(1, history + seq_len, num_heads, head_dim, kernel_size)
-    dyn[:, :history] = 0  # the history rows' own taps don't enter the tokens' outputs
-    grad = torch.randn(1, seq_len, num_heads * head_dim, device=DEVICE)
+    batch_size, seq_len, num_heads, head_dim, kernel_size = 2, 45, 4, 16, 4
+    x, static, dyn = inputs(batch_size, seq_len, num_heads, head_dim, kernel_size)
+    cache = ConvStateCache()
+    chunks = [slice(0, prefill_len)] + [slice(t, t + 1) for t in range(prefill_len, seq_len)]
+    with torch.no_grad():
+        out = torch.cat([kernel(x[:, c], static, dyn[:, c], cache=cache) for c in chunks], 1)
+    torch.testing.assert_close(out, reference(x, static, dyn), **TOLERANCES[torch.float32][0])
 
-    out, (dx, dw, ddyn) = forward_backward(
-        lambda x, s, d: dynamic_conv1d.dynamic_causal_conv1d(x, s, d[:, history:]),
-        (x, static, dyn),
-        grad,
-    )
-    want, (want_dx, want_dw, want_ddyn) = forward_backward(
-        lambda x, s, d: reference(x, s, d)[:, history:], (x, static, dyn), grad
-    )
-    torch.testing.assert_close(out, want, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(dx, want_dx, rtol=1e-4, atol=1e-4)
-    torch.testing.assert_close(dw, want_dw, rtol=1e-4, atol=1e-4)
-    torch.testing.assert_close(
-        ddyn[:, history:], want_ddyn[:, history:], rtol=1e-4, atol=1e-4
-    )
+
+@pytest.mark.kernels_ci
+def test_torch_compile():
+    """The layer compiles into one graph, for every sequence length, with the eager outputs and gradients."""
+    torch._dynamo.reset()
+    compiled = torch.compile(kernel, fullgraph=True, dynamic=True)
+    for seq_len in (77, 130):
+        torch.manual_seed(seq_len)
+        tensors = inputs(2, seq_len, 4, 24, 4, torch.bfloat16)
+        grad = torch.randn(tensors[0].shape, device=DEVICE)
+        seq_idx = packed_seq_idx(2, seq_len)
+        with torch._dynamo.config.patch(error_on_recompile=seq_len != 77):
+            got = forward_backward(compiled, tensors, grad, seq_idx=seq_idx)
+        assert_same(got, forward_backward(kernel, tensors, grad, seq_idx=seq_idx), torch.bfloat16)
