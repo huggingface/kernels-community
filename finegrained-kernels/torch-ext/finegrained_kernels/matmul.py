@@ -2923,6 +2923,7 @@ def block_fp8_weight_only_matmul_2d(
     assert A.shape[-1] == K
     M = A.numel() // K
     N = rows // 2 if gate else rows
+
     # Prefill can instead dequantize the weight once (into cuBLAS when there is no GLU to fuse); the path tuner
     # times both per M bucket.
     if block_fp8_weight_only_matmul_2d.paths.choose((N, K, M.bit_length(), gate, str(A.dtype))) == "offline_dequant":
@@ -2941,12 +2942,14 @@ def block_fp8_weight_only_matmul_2d(
             simulate_unfused,
             bias=bias,
         )
+
     Bs, scale_block_n, scale_block_k = block_fp8_weight_scale_grid(B, Bs, gate)
     Bs = ue8m0_as_uint8(Bs)
     dtype = resolve_output_dtype(output_dtype, A, None)
     C = A.new_empty(A.shape[:-1] + (gate_out_cols(N, gate, act_fn),), dtype=dtype)
     a_descriptor = maybe_descriptor(A.view(M, K), [1, 32])
     b_descriptor = weight_descriptor(B, [1, 32])
+
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(block_fp8_weight_only_matmul_2d_kernel)[
@@ -2986,6 +2989,7 @@ def block_fp8_weight_only_matmul_2d(
             SCALE_POST=scale_block_k >= K,
             **pdl_launch_kwargs(),
         )
+
     return [C]
 
 

@@ -2036,8 +2036,10 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
     Measured fit verdicts: 48420 block-FP8 and 42608 INT compiled configs over 15 launches, none mispredicted.
     ``two_d``: the dense 2D kernels' loop differences (see ``weight_only_2d_smem``)."""
     k = c.kwargs
+
     if k.get("COMPUTE_MODE") == "scalar":
         return 0
+
     rows = _weight_rows(args, k["BLOCK_SIZE_N"])
     bm, bk, stages, warps = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
     a, b = args["A"], args["B"]
@@ -2051,15 +2053,19 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
     b_sets = stages if ws and tma_b else stages - 1
     block_scaled = "BLOCK_K" in args and args["Bs"].shape[-1] > 1
     unpipelined = ws and not tc and not tma_b and not int_words
+
     if two_d:  # the 2D loop stays pipelined behind a TMA-loaded A, and when swapped with "acc" block scales
         unpipelined = unpipelined and not tma_a and not (swap and k.get("SCALE_MODE") == "acc")
+
     if unpipelined:
         # a 16-warp specialized pointer loop over a cast decode is not pipelined: one A tile and one weight tile, of
         # which block scales stage at most 128 rows (an upper bound: 2-4x over at BK >= 128, all far below the limit;
         # a 2D swapped loop stages them all)
         a_sets = b_sets = 1
+
     weight_tiles = b_sets * (min(rows, 128) if unpipelined and block_scaled and not (two_d and swap) else rows) * b_k
     staged = tc and not swap
+
     if two_d and not tc and int_words and bm < 64:
         # the 2D INT mma.sync loop stages the decoded tile for INT8 up to 64 values a thread, for INT4/INT2 only when
         # K is split and each thread holds one weight row
@@ -2073,7 +2079,9 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
             staged = bm >= 64 or rows * bk <= 64 * 32 * warps
         else:
             staged = bm >= 64 and rows >= 32 * warps
+
     decoded = rows * bk * a.element_size() if staged else 0
+
     if staged and tc and int_words and args.get("Bz") is not None:
         # the zero-point decode's layout-conversion scratch (measured): 16 B a thread while a thread holds part of a
         # weight row, else the tile's group-scale columns when it spans more than one group
@@ -2082,9 +2090,11 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
             decoded += 16 * 32 * warps
         elif groups > 1:
             decoded += rows * groups * args["Bs"].element_size()
+
     # block-FP8 scales spanning more than one K block stream with the weights: broadcast over the tile's rows
     # (``SCALE_MODE="tile"``) or one per scale block (``"act"``); ``"acc"`` applies one per row after the dot
     scales = 0
+
     if block_scaled and not unpipelined:
         k_blocks, mode = triton.cdiv(bk, args["BLOCK_K"]), k.get("SCALE_MODE", "tile")
         n_rows = rows if mode == "tile" else triton.cdiv(rows, args["BLOCK_N"]) if mode == "act" else 0
@@ -2093,6 +2103,7 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
             decoded += rows * args["Bs"].element_size()
         if swap and mode == "act":  # the scaled activation tile is restaged as the swapped MMA's operand
             decoded += bm * bk * a.element_size()
+
     barriers = _mbarrier_bytes(a_sets, tma_a, b_sets, tma_b, tc)
     return a_sets * bm * bk * a.element_size() + weight_tiles + (stages - 1) * scales + decoded + barriers
 
