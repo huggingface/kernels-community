@@ -4,6 +4,10 @@ recipe version=1
 
 prune keep="flydsl/**"
 
+// MLIR's helper for Python-defined dialects imports `irdl`, which this build does
+// not ship, so the module cannot be imported.
+delete in="flydsl/_mlir/dialects/ext.py"
+
 // The package is the variant directory, so it cannot import itself by its
 // upstream name.
 relativize_imports in="flydsl/**" package_root="flydsl" changes=2
