@@ -6,6 +6,7 @@ license = "Apache-2.0"
 backends = [
     "cuda",
     "rocm",
+    "xpu",
 ]
 
 [general.hub]

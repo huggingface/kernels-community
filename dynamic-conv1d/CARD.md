@@ -38,7 +38,7 @@ With transformers, map it to Inkling 2's `dynamic_causal_conv1d_forward`:
 from kernels import LayerRepository, Mode, kernelize, use_kernel_mapping
 
 repo = LayerRepository(repo_id="kernels-community/dynamic-conv1d", layer_name="dynamic_causal_conv1d_forward", version=1)
-with use_kernel_mapping({"dynamic_causal_conv1d_forward": {"cuda": repo, "rocm": repo}}):
+with use_kernel_mapping({"dynamic_causal_conv1d_forward": {"cuda": repo, "rocm": repo, "xpu": repo}}):
     model = kernelize(model, mode=Mode.TRAINING, device="cuda")
 ```
 

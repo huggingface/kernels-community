@@ -6,6 +6,9 @@ import kernels
 
 dynamic_conv1d = kernels.get_kernel("kernels-community/dynamic-conv1d", version=1)
 
+# ROCm GPUs are "cuda" devices in PyTorch
+DEVICE = "xpu" if torch.xpu.is_available() else "cuda"
+
 
 def reference(hidden_states, static_weight, dynamic_weights, seq_idx=None):
     """transformers' `dynamic_causal_conv1d_forward` (Inkling 2), without a cache."""
@@ -40,9 +43,9 @@ def kernel(hidden_states, static_weight, dynamic_weights, seq_idx=None):
 def inputs(batch_size, seq_len, num_heads, head_dim, kernel_size):
     channels = num_heads * head_dim
     return (
-        torch.randn(batch_size, seq_len, channels, device="cuda"),
-        torch.randn(kernel_size, channels, device="cuda"),
-        torch.randn(batch_size, seq_len, num_heads, kernel_size, device="cuda"),
+        torch.randn(batch_size, seq_len, channels, device=DEVICE),
+        torch.randn(kernel_size, channels, device=DEVICE),
+        torch.randn(batch_size, seq_len, num_heads, kernel_size, device=DEVICE),
     )
 
 
@@ -90,7 +93,7 @@ def test_matches_reference(
     seq_idx = None
     if packed:
         # sequences start at random tokens, inside tiles and on their edges
-        starts = torch.rand(batch_size, seq_len, device="cuda") < 0.1
+        starts = torch.rand(batch_size, seq_len, device=DEVICE) < 0.1
         starts[:, 0] = False
         seq_idx = starts.cumsum(1).int()
     assert_same(
@@ -107,14 +110,14 @@ def test_packed_equals_separate():
     x, static, dyn = inputs(1, sum(lengths), num_heads, head_dim, kernel_size)
     grad = torch.randn_like(x)
     seq_idx = torch.repeat_interleave(
-        torch.arange(2, device="cuda"), torch.tensor(lengths, device="cuda")
+        torch.arange(2, device=DEVICE), torch.tensor(lengths, device=DEVICE)
     )[None].int()
     packed_out, (packed_dx, packed_dw, packed_ddyn) = forward_backward(
         kernel, (x, static, dyn), grad, seq_idx=seq_idx
     )
 
     dw = torch.zeros_like(static)
-    for part in torch.arange(sum(lengths), device="cuda").split(lengths):
+    for part in torch.arange(sum(lengths), device=DEVICE).split(lengths):
         out, (dx, dw_part, ddyn) = forward_backward(
             kernel, (x[:, part], static, dyn[:, part]), grad[:, part]
         )
@@ -136,7 +139,7 @@ def test_history_rows():
     history = kernel_size - 1
     x, static, dyn = inputs(1, history + seq_len, num_heads, head_dim, kernel_size)
     dyn[:, :history] = 0  # the history rows' own taps don't enter the tokens' outputs
-    grad = torch.randn(1, seq_len, num_heads * head_dim, device="cuda")
+    grad = torch.randn(1, seq_len, num_heads * head_dim, device=DEVICE)
 
     out, (dx, dw, ddyn) = forward_backward(
         lambda x, s, d: dynamic_conv1d.dynamic_causal_conv1d(x, s, d[:, history:]),
