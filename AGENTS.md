@@ -752,6 +752,7 @@ user asks to sync a sonic-moe release:
   routed to expert id `E` itself. transformers relies on it under EP: slots of
   experts on other ranks carry the sentinel id `E` and a zero routing weight,
   and must contribute nothing to the output or any gradient.
+  `test_moe_ep_sentinels` checks this.
 - Drop the ported QuACK fix in `gemm_act.py` (Dao-AILab/quack#133) once the
   pinned QuACK includes it.
 - QuACK's ops go through `quack/_ops_compat.py` (overlay), which prefixes
