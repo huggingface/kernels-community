@@ -48,32 +48,17 @@
           lib.unique (map (version: version.rocmVersion) preferred)
         );
 
-      # The same LLVM/MLIR is used for all variants, it does not depend on ROCm.
-      mkShared =
-        buildSets:
-        let
-          pkgs = (builtins.head buildSets).pkgs;
-          flydslSrc = pkgs.callPackage ./src.nix { inherit version; };
-        in
-        {
-          inherit flydslSrc;
-          llvm = pkgs.callPackage ./llvm.nix { inherit flydslSrc; };
-        };
-
       mkVariant =
         {
           buildSet,
           variant,
-          rev,
-          buildSets,
+          sdkId,
         }:
         let
           inherit (buildSet) pkgs;
-          inherit (mkShared buildSets) flydslSrc llvm;
 
-          # Unique identifier per SDK build variant.
-          sdkId = "_flydsl_${lib.replaceStrings [ "-" "." ] [ "_" "_" ] variant}_${rev}";
-
+          flydslSrc = pkgs.callPackage ./src.nix { inherit version; };
+          llvm = pkgs.callPackage ./llvm.nix { inherit flydslSrc; };
           native = pkgs.callPackage ./flydsl.nix { inherit flydslSrc llvm sdkId; };
         in
         pkgs.callPackage ./sdk.nix {
@@ -92,13 +77,26 @@
       name = "flydsl";
       repoId = "kernels-sdk/flydsl";
 
+      version = 1;
+      license = "Apache-2.0";
+      upstream = "https://github.com/ROCm/FlyDSL";
+
+      # FlyDSL generates device code at runtime. These are the GPUs that its
+      # README lists as tested (MI300X, MI350/MI355X, Radeon AI PRO R9700, gfx1250).
+      archs.rocm = [
+        "gfx942"
+        "gfx950"
+        "gfx1201"
+        "gfx1250"
+      ];
+
       # Upstream ships an abi3 wheel for Python 3.12.
       python = {
         version = "3.12";
         abi = "abi3";
       };
 
-      tests = ./tests;
+      mkTests = _: ./tests;
     }
     // {
       formatter = lib.genAttrs systems (
