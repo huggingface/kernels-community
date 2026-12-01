@@ -478,8 +478,10 @@ def validate_int_operands(A, B, Bs, b_zero, b_perm, a_scale, b_scale2) -> int:
 def validate_svdquant_operands(A, B, As, Bs, activation_format, output_dtype, lora_a, lora_b, pre_quant_scale):
     """SVDQuant's low-rank correction ``lora_a`` / ``lora_b`` (both or neither) against the NVFP4 GEMM
     it rides on; no factors, no checks."""
+
     if lora_a is None and lora_b is None:
         return
+
     assert lora_a is not None and lora_b is not None, "SVDQuant requires both low-rank factors"
     assert (
         B.ndim == 2
@@ -498,6 +500,7 @@ def validate_svdquant_operands(A, B, As, Bs, activation_format, output_dtype, lo
         and lora_a.shape[1] == A.shape[-1]
         and lora_b.shape == (B.shape[0], lora_a.shape[0])
     ), "SVDQuant factors must have shapes (rank, K) and (N, rank)"
+
     if pre_quant_scale is not None:
         assert pre_quant_scale.shape == (A.shape[-1],) and pre_quant_scale.is_contiguous(), (
             "pre_quant_scale must be contiguous (K,)"
@@ -505,6 +508,7 @@ def validate_svdquant_operands(A, B, As, Bs, activation_format, output_dtype, lo
         assert pre_quant_scale.dtype == A.dtype and pre_quant_scale.device == A.device, (
             "pre_quant_scale must match the BF16 activation device and dtype"
         )
+
     assert not torch.is_grad_enabled() or not any(t.requires_grad for t in (A, lora_a, lora_b)), (
         "SVDQuant currently supports inference only"
     )
