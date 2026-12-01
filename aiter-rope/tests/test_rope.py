@@ -86,6 +86,50 @@ def test_apply_rotary_transformers_per_row_positions():
         torch.testing.assert_close(k_out, k_ref, atol=5e-3, rtol=5e-3)
 
 
+
+def _full_head_dim_cos_sin(positions, head_dim, dtype):
+    inv_freq = 1.0 / (10000 ** (torch.arange(0, head_dim, 2, device="cuda").float() / head_dim))
+    freqs = positions[..., None].float() * inv_freq
+    emb = torch.cat((freqs, freqs), dim=-1)
+    return emb.cos().to(dtype), emb.sin().to(dtype)
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA/ROCm device")
+def test_apply_rotary_transformers_unsqueeze_dim_2():
+    # q / k as (batch, seq, heads, head_dim), with cos / sin unsqueezed along dim 2 (e.g. NeuCodec, XCodec2).
+    torch.manual_seed(0)
+    B, S, H, D = 3, 32, 8, 64
+    q = torch.randn(B, S, H, D, device="cuda", dtype=torch.float16)
+    k = torch.randn(B, S, 2, D, device="cuda", dtype=torch.float16)
+    positions = torch.stack([torch.arange(S, device="cuda") + offset for offset in (0, 5, 11)])
+    cos, sin = _full_head_dim_cos_sin(positions, D, torch.float16)
+
+    q_ref, k_ref = (_apply_rotary_pos_emb_ref(x, cos.unsqueeze(2), sin.unsqueeze(2)) for x in (q, k))
+
+    for fn in (aiter_rope.apply_rotary_transformers, aiter_rope.layers.apply_rotary_transformers()):
+        q_out, k_out = fn(q, k, cos, sin, unsqueeze_dim=2)
+        torch.testing.assert_close(q_out, q_ref, atol=5e-3, rtol=5e-3)
+        torch.testing.assert_close(k_out, k_ref, atol=5e-3, rtol=5e-3)
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA/ROCm device")
+def test_apply_rotary_transformers_cos_without_batch_dim():
+    # cos / sin as (seq, head_dim) without a batch dimension, unsqueezed along dim 0 (e.g. Pixtral's 2D RoPE).
+    torch.manual_seed(0)
+    B, H, S, D = 1, 8, 32, 64
+    q = torch.randn(B, H, S, D, device="cuda", dtype=torch.float16)
+    k = torch.randn(B, 2, S, D, device="cuda", dtype=torch.float16)
+    cos, sin = _full_head_dim_cos_sin(torch.arange(S, device="cuda"), D, torch.float16)
+
+    q_ref, k_ref = (_apply_rotary_pos_emb_ref(x, cos.unsqueeze(0), sin.unsqueeze(0)) for x in (q, k))
+
+    for fn in (aiter_rope.apply_rotary_transformers, aiter_rope.layers.apply_rotary_transformers()):
+        q_out, k_out = fn(q, k, cos, sin, unsqueeze_dim=0)
+        torch.testing.assert_close(q_out, q_ref, atol=5e-3, rtol=5e-3)
+        torch.testing.assert_close(k_out, k_ref, atol=5e-3, rtol=5e-3)
+
 @pytest.mark.kernels_ci
 def test_layer_signature_matches_function():
     # `kernels` rejects a layer whose forward signature differs from the function it replaces.

@@ -45,7 +45,7 @@ def active_experts(ids, start, experts):
         if start.numel() < experts + 1:
             active = start.new_empty(0)  # no usable offsets: nothing to rotate
         else:
-            active = (start[1:experts + 1] > start[:experts]).nonzero().flatten()
+            active = (start[1 : experts + 1] > start[:experts]).nonzero().flatten()
     else:
         return None
     idle = torch.arange(experts, device=active.device)
@@ -78,7 +78,7 @@ def routed_banks(nargs, active, idle, count):
         return banks
     count = min(count, experts // n)
     for k in range(1, count):
-        block = idle[(k - 1) * n:k * n]
+        block = idle[(k - 1) * n : k * n]
         if ids is not None:
             relabel = torch.arange(experts, device=ids.device, dtype=ids.dtype)
             relabel[active] = block.to(ids.dtype)
@@ -86,11 +86,11 @@ def routed_banks(nargs, active, idle, count):
             banks.append(dict(nargs, ExpertIds=torch.where(routed, relabel[ids.clamp(0, experts - 1)], ids)))
         else:
             # same rows, now owned by the block's experts in the same order
-            counts = start[1:experts + 1] - start[:experts]
+            counts = start[1 : experts + 1] - start[:experts]
             moved = torch.zeros_like(counts)
             moved[block] = counts[active]
             bank_start = start.clone()
-            bank_start[1:experts + 1] = (start[0] + moved.cumsum(0)).to(start.dtype)
+            bank_start[1 : experts + 1] = (start[0] + moved.cumsum(0)).to(start.dtype)
             banks.append(dict(nargs, ExpertStart=bank_start))
     return banks
 
@@ -104,9 +104,13 @@ def _weight_copies(nargs, weight, copies):
     if isinstance(descriptor, TensorDescriptor):
         base = descriptor.base
         # Existing wrappers describe all of B, sometimes through a byte/shape view.
-        if (not isinstance(base, torch.Tensor) or not weight.is_contiguous()
-                or not base.is_contiguous() or base.data_ptr() != weight.data_ptr()
-                or base.numel() * base.element_size() != span_bytes):
+        if (
+            not isinstance(base, torch.Tensor)
+            or not weight.is_contiguous()
+            or not base.is_contiguous()
+            or base.data_ptr() != weight.data_ptr()
+            or base.numel() * base.element_size() != span_bytes
+        ):
             return []
     overrides = []
     with torch.no_grad():
@@ -132,7 +136,9 @@ def gemm_cold_banks(nargs):
     stack (``routed_banks``); copies of ``B`` make up the rest."""
     weight = nargs["B"]
     nbytes = weight.numel() * weight.element_size()
-    routing = active_experts(nargs.get("ExpertIds"), nargs.get("ExpertStart"), weight.shape[0]) if weight.ndim == 3 else None
+    routing = (
+        active_experts(nargs.get("ExpertIds"), nargs.get("ExpertStart"), weight.shape[0]) if weight.ndim == 3 else None
+    )
     active_bytes = nbytes if routing is None else nbytes * routing[0].numel() // weight.shape[0]
     count = rotation_count(active_bytes, weight.device)
     banks = [nargs] if routing is None else routed_banks(nargs, *routing, count)

@@ -36,7 +36,7 @@ def _github_run_url() -> Optional[str]:
     return action_url
 
 
-def _format_failure_message(failures: list[str]) -> str:
+def _format_failure_message(failures: dict[str, str]) -> str:
     failures_list = sorted(failures)
     kernels_failed = "\n".join(f"• `{run_kernels_checks.ORG}/{name}`" for name in failures_list)
     heading = f"❌ Nightly kernels check failed for {len(failures_list)} kernel(s)."
@@ -55,10 +55,10 @@ def _post_to_slack(webhook_url: str, message: str) -> None:
         response.read()
 
 
-def _write_results(path: str, directories: list[str], failures: list[str]) -> None:
+def _write_results(path: str, directories: list[str], failures: dict[str, str]) -> None:
     checked_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     results = {
-        name: {"result": "fail" if name in failures else "pass", "checked_at": checked_at}
+        name: {"result": failures.get(name, "pass"), "checked_at": checked_at}
         for name in directories
     }
     with open(path, "w") as f:
@@ -72,6 +72,9 @@ def main() -> int:
         format="%(levelname)s: %(message)s",
         level=logging.DEBUG if args.verbose else logging.INFO,
     )
+    # One line per file request otherwise, which floods the job log.
+    for name in ("httpx", "httpcore", "httpx2", "httpcore2"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
     root_path = Path(args.root).resolve()
     logging.debug(f"Using root path {root_path}")

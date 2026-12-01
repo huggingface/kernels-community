@@ -15,7 +15,13 @@
 import triton
 import triton.language as tl
 
-from .scales import load_block_fp8_act_tile, load_mx_act_tile, load_swizzled_scale, load_swizzled_scale_tile, load_weight_scale_tile
+from .scales import (
+    load_block_fp8_act_tile,
+    load_mx_act_tile,
+    load_swizzled_scale,
+    load_swizzled_scale_tile,
+    load_weight_scale_tile,
+)
 
 # A-sub-tile byte budget for the 1-byte-activation grouped-swizzle depth cap (see
 # swizzle_offsets): the co-scheduled rows' A tile per K-step (depth*BM*BK bytes) must stay
@@ -179,9 +185,7 @@ def load_grouped_weight_tile(
 
 
 @triton.jit
-def load_weight_tile(
-    w_ptrs, w_descriptor, row_off, k_off, B_MEMORY_MODE: tl.constexpr, SWAP_AB: tl.constexpr = False
-):
+def load_weight_tile(w_ptrs, w_descriptor, row_off, k_off, B_MEMORY_MODE: tl.constexpr, SWAP_AB: tl.constexpr = False):
     """One weight K-tile. Descriptor modes load the ``(BN, BK)`` box at ``(row_off, k_off)``
     and, in the natural orientation, transpose it once to the ``(BK, BN)`` K-major rhs the
     pointer arm builds directly (``SWAP_AB`` keeps the box as-is: the weight rows then sit in
@@ -213,31 +217,45 @@ def matmul_weight_ptrs(
 
 @triton.jit
 def load_act_mx(
-    a_ptrs, as_ptrs, as_global, as_global_row, value_mask, scale_mask, a_descriptor, m_off, k_off,
-    as_descriptor, as_ptr, gather_rows, stride_as_m, pid_m, k, M, K,
-    A_MEMORY_MODE: tl.constexpr, A_GATHER: tl.constexpr, GROUPED: tl.constexpr,
-    SWIZZLED_SCALES: tl.constexpr, BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
-    SCALE_GROUP_K: tl.constexpr, ACTIVATION_FORMAT: tl.constexpr,
+    a_ptrs,
+    as_ptrs,
+    as_global,
+    as_global_row,
+    value_mask,
+    scale_mask,
+    a_descriptor,
+    m_off,
+    k_off,
+    as_descriptor,
+    as_ptr,
+    gather_rows,
+    stride_as_m,
+    pid_m,
+    k,
+    M,
+    K,
+    A_MEMORY_MODE: tl.constexpr,
+    A_GATHER: tl.constexpr,
+    GROUPED: tl.constexpr,
+    SWIZZLED_SCALES: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
+    ACTIVATION_FORMAT: tl.constexpr,
 ):
     """MX activation tile + scale. Offline-quantized A under a swizzled weight -> pre-swizzled
     SWIZZLE_32_4_4 scale (tcgen05 fast path); grouped -> gathered per-(row, K-group) affine scale off
     the source-order ``As``; else (2D / decode raw A) -> ``load_mx_act_tile`` inline-quant / in-register.
     Raw bf16 A stays in-register affine even under a swizzled weight (the dot_scaled mix is fine)."""
     SCALE_COLS: tl.constexpr = BLOCK_SIZE_K // SCALE_GROUP_K
-    A_OFFLINE: tl.constexpr = (
-        a_ptrs.dtype.element_ty == tl.float8e4nv or a_ptrs.dtype.element_ty == tl.uint8
-    )
+    A_OFFLINE: tl.constexpr = a_ptrs.dtype.element_ty == tl.float8e4nv or a_ptrs.dtype.element_ty == tl.uint8
     if SWIZZLED_SCALES and A_OFFLINE:  # pre-swizzled SWIZZLE_32_4_4 scale (tcgen05 fast path)
-        a = load_grouped_act_tile(
-            a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows, A_MEMORY_MODE, A_GATHER
-        )
+        a = load_grouped_act_tile(a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows, A_MEMORY_MODE, A_GATHER)
         a_s = load_swizzled_scale_tile(
             as_descriptor, as_ptr, 0, pid_m, k, M, K, BLOCK_SIZE_M, SCALE_COLS, SCALE_GROUP_K
         )
     elif GROUPED:  # gathered per-(row, K-group) affine scale off the row-major source-order As
-        a = load_grouped_act_tile(
-            a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows, A_MEMORY_MODE, A_GATHER
-        )
+        a = load_grouped_act_tile(a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows, A_MEMORY_MODE, A_GATHER)
         offs_sf = k * SCALE_COLS + tl.arange(0, SCALE_COLS)
         a_s = tl.load(
             as_ptrs + gather_rows[:, None] * stride_as_m + offs_sf[None, :],
@@ -246,8 +264,19 @@ def load_act_mx(
         )
     else:  # 2D / decode: inline-quant affine or in-register scale
         a, a_s = load_mx_act_tile(
-            a_ptrs, as_ptrs, as_global, as_global_row, scale_mask, a_descriptor, m_off, k_off, 0,
-            BLOCK_SIZE_M, BLOCK_SIZE_K, SCALE_GROUP_K, A_MEMORY_MODE,
+            a_ptrs,
+            as_ptrs,
+            as_global,
+            as_global_row,
+            scale_mask,
+            a_descriptor,
+            m_off,
+            k_off,
+            0,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_K,
+            SCALE_GROUP_K,
+            A_MEMORY_MODE,
             FORMAT=ACTIVATION_FORMAT,
         )
     return a, a_s
@@ -255,16 +284,24 @@ def load_act_mx(
 
 @triton.jit
 def load_act_block_dynamic(
-    a_ptrs, as_ptrs, value_mask, scale_mask, a_descriptor, m_off, k_off, gather_rows, k,
-    A_MEMORY_MODE: tl.constexpr, A_GATHER: tl.constexpr, GROUPED: tl.constexpr,
+    a_ptrs,
+    as_ptrs,
+    value_mask,
+    scale_mask,
+    a_descriptor,
+    m_off,
+    k_off,
+    gather_rows,
+    k,
+    A_MEMORY_MODE: tl.constexpr,
+    A_GATHER: tl.constexpr,
+    GROUPED: tl.constexpr,
     SWAP_AB: tl.constexpr,
 ):
     """block_dynamic activation tile + per-row per-K-block scale. Grouped: gathered value + the scale
     read contiguously at ``As + k``; else ``load_block_fp8_act_tile`` (swap-aware, inline-quant 2D)."""
     if GROUPED:  # gathered value + per-row per-K-block scale read contiguously at As + k
-        a = load_grouped_act_tile(
-            a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows, A_MEMORY_MODE, A_GATHER
-        )
+        a = load_grouped_act_tile(a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows, A_MEMORY_MODE, A_GATHER)
         a_s = tl.load(as_ptrs + k, mask=scale_mask, other=0.0)
     else:
         a, a_s = load_block_fp8_act_tile(
@@ -275,8 +312,15 @@ def load_act_block_dynamic(
 
 @triton.jit
 def load_act_static(
-    a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows, a_s_static,
-    A_MEMORY_MODE: tl.constexpr, A_GATHER: tl.constexpr,
+    a_ptrs,
+    a_descriptor,
+    m_off,
+    k_off,
+    value_mask,
+    gather_rows,
+    a_s_static,
+    A_MEMORY_MODE: tl.constexpr,
+    A_GATHER: tl.constexpr,
 ):
     """static activation tile, through the same tile load in every memory mode: a pre-quantized
     fp8 A is the rows-major MMA lhs as-is, raw bf16/fp16 is quantized in register against
@@ -285,9 +329,7 @@ def load_act_static(
     own load would have to repeat the tile loader's masking and descriptor arms — a bare
     pointer load reads past the tensor on a grouped tail tile. ``a_s`` = the values (the scale
     is folded post-loop)."""
-    a = load_grouped_act_tile(
-        a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows, A_MEMORY_MODE, A_GATHER
-    )
+    a = load_grouped_act_tile(a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows, A_MEMORY_MODE, A_GATHER)
     if a_ptrs.dtype.element_ty != tl.float8e4nv:  # raw rows: quantize against the tile's scale
         a = (a.to(tl.float32) / a_s_static).to(tl.float8e4nv)
     a_s = a
@@ -296,24 +338,43 @@ def load_act_static(
 
 @triton.jit
 def load_act_plain(
-    a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows,
-    A_MEMORY_MODE: tl.constexpr, A_GATHER: tl.constexpr,
+    a_ptrs,
+    a_descriptor,
+    m_off,
+    k_off,
+    value_mask,
+    gather_rows,
+    A_MEMORY_MODE: tl.constexpr,
+    A_GATHER: tl.constexpr,
 ):
     """tensor / full_precision activation: plain value tile, no scale (returns ``(a, a)`` — the
     second slot is dead, kept for the uniform (value, scale) shape)."""
-    a = load_grouped_act_tile(
-        a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows, A_MEMORY_MODE, A_GATHER
-    )
+    a = load_grouped_act_tile(a_ptrs, a_descriptor, m_off, k_off, value_mask, gather_rows, A_MEMORY_MODE, A_GATHER)
     return a, a
 
 
 @triton.jit
 def _weight_scale_mx(
-    bs_ptrs, bs_mask, bs_descriptor, bs_ptr, blk_idx, expert_id, pid_n, k, N, K,
-    stride_bs_e, stride_bs_n, stride_bs_k,
-    GROUPED: tl.constexpr, GATE: tl.constexpr, PER_EXPERT: tl.constexpr,
-    SWIZZLED_SCALES: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
-    SCALE_COLS: tl.constexpr, SCALE_GROUP_K: tl.constexpr,
+    bs_ptrs,
+    bs_mask,
+    bs_descriptor,
+    bs_ptr,
+    blk_idx,
+    expert_id,
+    pid_n,
+    k,
+    N,
+    K,
+    stride_bs_e,
+    stride_bs_n,
+    stride_bs_k,
+    GROUPED: tl.constexpr,
+    GATE: tl.constexpr,
+    PER_EXPERT: tl.constexpr,
+    SWIZZLED_SCALES: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    SCALE_COLS: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
     k_col_off=0,
 ):
     """MX weight-scale K-tile ``(rows, SCALE_COLS)``. Grouped: pre-swizzled SWIZZLE_32_4_4 via the
@@ -328,28 +389,46 @@ def _weight_scale_mx(
             # REP counts the tile's whole 128-row blocks, so it derives from the DOUBLED extent:
             # BN=64 under GATE is one 128-row block, not 2 * (64 // 128) == 0
             NREP: tl.constexpr = max(1, NW // 128)
-            b_s = load_swizzled_scale(
-                bs_descriptor, blk_idx, k, NREP, SCALE_COLS // 4, NW, SCALE_COLS
-            )
+            b_s = load_swizzled_scale(bs_descriptor, blk_idx, k, NREP, SCALE_COLS // 4, NW, SCALE_COLS)
         else:  # affine per-group read off the un-swizzled 3D Bs (num_experts, n_rows, K//g)
             NW: tl.constexpr = (2 if GATE else 1) * BLOCK_SIZE_N
             base = bs_ptrs + expert_id * stride_bs_e
             # clamp rather than mask (a masked load's other=0.0 blocks WS lowering): a partial
             # last N-tile reads a clamped scale the epilogue masks off via N_COLS
-            offs_bn = tl.minimum(
-                pid_n * NW + tl.arange(0, NW), ((2 if GATE else 1) * N) - 1
-            )
+            offs_bn = tl.minimum(pid_n * NW + tl.arange(0, NW), ((2 if GATE else 1) * N) - 1)
             offs_sf = k * SCALE_COLS + k_col_off + tl.arange(0, SCALE_COLS)
             b_s = tl.load(base + offs_bn[:, None] * stride_bs_n + offs_sf[None, :] * stride_bs_k)
     elif GATE or PER_EXPERT:  # 2D-GATE (expert 0) / batched decode: per-(expert, N, K) scale leaf
         b_s = load_weight_scale_tile(
-            SWIZZLED_SCALES, bs_descriptor, bs_ptr, expert_id, pid_n, k, N, K,
-            stride_bs_e, stride_bs_n, stride_bs_k, BLOCK_SIZE_N, SCALE_COLS, SCALE_GROUP_K, GATE,
+            SWIZZLED_SCALES,
+            bs_descriptor,
+            bs_ptr,
+            expert_id,
+            pid_n,
+            k,
+            N,
+            K,
+            stride_bs_e,
+            stride_bs_n,
+            stride_bs_k,
+            BLOCK_SIZE_N,
+            SCALE_COLS,
+            SCALE_GROUP_K,
+            GATE,
             k_col_off=k_col_off,
         )
     elif SWIZZLED_SCALES:  # pre-swizzled SWIZZLE_32_4_4 scale — descriptor at BN=128, gather below
         b_s = load_swizzled_scale_tile(
-            bs_descriptor, bs_ptr, 0, pid_n, k, N, K, BLOCK_SIZE_N, SCALE_COLS, SCALE_GROUP_K,
+            bs_descriptor,
+            bs_ptr,
+            0,
+            pid_n,
+            k,
+            N,
+            K,
+            BLOCK_SIZE_N,
+            SCALE_COLS,
+            SCALE_GROUP_K,
         )
     elif bs_mask is None:  # weight-only 2D: N-clamped in-bounds ptrs, UNMASKED (no other=0.0 constant
         b_s = tl.load(bs_ptrs)  # -> the K-loop warp-specialization-lowers; tail N masked in epilogue)
@@ -360,8 +439,14 @@ def _weight_scale_mx(
 
 @triton.jit
 def _weight_scale_block_dynamic(
-    bs_ptrs, up_s_ptr, bs_mask, k, stride_bs_k,
-    GROUPED: tl.constexpr, GATE: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
+    bs_ptrs,
+    up_s_ptr,
+    bs_mask,
+    k,
+    stride_bs_k,
+    GROUPED: tl.constexpr,
+    GATE: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
 ):
     """block_dynamic per-K-block weight scale. Grouped reads it at ``bs_ptrs + k*stride`` (GATE folds
     gate on the even columns, up on the odd ones via ``up_s_ptr``); batched reads the pre-offset
@@ -390,8 +475,14 @@ def _weight_scale_block_dynamic(
 
 @triton.jit
 def _weight_scale_static(
-    bs_ptrs, up_s_ptr, bs_mask, k, stride_bs_k,
-    GROUPED: tl.constexpr, GATE: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
+    bs_ptrs,
+    up_s_ptr,
+    bs_mask,
+    k,
+    stride_bs_k,
+    GROUPED: tl.constexpr,
+    GATE: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
 ):
     """static weight scale — as block_dynamic, but the grouped non-GATE scale broadcasts to a per-N
     vector so ``accumulate("static")`` applies it in N (the static act scale is a scalar folded
@@ -404,9 +495,7 @@ def _weight_scale_static(
                 tl.load(up_s_ptr + k * stride_bs_k),
             )
         else:
-            b_s = tl.load(bs_ptrs + k * stride_bs_k) + tl.zeros(
-                (BLOCK_SIZE_N,), bs_ptrs.dtype.element_ty
-            )
+            b_s = tl.load(bs_ptrs + k * stride_bs_k) + tl.zeros((BLOCK_SIZE_N,), bs_ptrs.dtype.element_ty)
     elif bs_mask is None:  # batched: bs_ptrs pre-offset (gate/up folded), maskless decode tile
         b_s = tl.load(bs_ptrs)
     else:
@@ -416,9 +505,17 @@ def _weight_scale_static(
 
 @triton.jit
 def _weight_value(
-    b_ptrs, b_descriptor, row0, n_off, k_off,
-    GATE: tl.constexpr, GROUPED: tl.constexpr, B_MEMORY_MODE: tl.constexpr,
-    SWAP_AB: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, KB: tl.constexpr,
+    b_ptrs,
+    b_descriptor,
+    row0,
+    n_off,
+    k_off,
+    GATE: tl.constexpr,
+    GROUPED: tl.constexpr,
+    B_MEMORY_MODE: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    KB: tl.constexpr,
     B_DESCRIPTOR_IS_2D: tl.constexpr = False,
 ):
     """Format-agnostic weight value tile: the per-expert 3D box (GROUPED) or the plain swap-aware
@@ -430,8 +527,17 @@ def _weight_value(
     return would type-check the untaken arm)."""
     if GROUPED:
         w = load_grouped_weight_tile(
-            b_ptrs, b_descriptor, row0, n_off, k_off, BLOCK_SIZE_N, KB, GATE, B_MEMORY_MODE,
-            SWAP_AB, B_DESCRIPTOR_IS_2D,
+            b_ptrs,
+            b_descriptor,
+            row0,
+            n_off,
+            k_off,
+            BLOCK_SIZE_N,
+            KB,
+            GATE,
+            B_MEMORY_MODE,
+            SWAP_AB,
+            B_DESCRIPTOR_IS_2D,
         )
     else:
         w = load_weight_tile(b_ptrs, b_descriptor, n_off, k_off, B_MEMORY_MODE, SWAP_AB)
@@ -440,11 +546,33 @@ def _weight_value(
 
 @triton.jit
 def load_weight_mx(
-    b_ptrs, b_descriptor, bs_ptrs, bs_mask, bs_descriptor, bs_ptr, row0, n_off, k_off,
-    blk_idx, expert_id, pid_n, k, N, K, stride_bs_e, stride_bs_n, stride_bs_k,
-    GATE: tl.constexpr, GROUPED: tl.constexpr, PER_EXPERT: tl.constexpr,
-    B_MEMORY_MODE: tl.constexpr, SWAP_AB: tl.constexpr, SWIZZLED_SCALES: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr, SCALE_GROUP_K: tl.constexpr,
+    b_ptrs,
+    b_descriptor,
+    bs_ptrs,
+    bs_mask,
+    bs_descriptor,
+    bs_ptr,
+    row0,
+    n_off,
+    k_off,
+    blk_idx,
+    expert_id,
+    pid_n,
+    k,
+    N,
+    K,
+    stride_bs_e,
+    stride_bs_n,
+    stride_bs_k,
+    GATE: tl.constexpr,
+    GROUPED: tl.constexpr,
+    PER_EXPERT: tl.constexpr,
+    B_MEMORY_MODE: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+    SWIZZLED_SCALES: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    SCALE_GROUP_K: tl.constexpr,
     WEIGHT_VALUES_PER_BYTE: tl.constexpr,
     k_col_off=0,
 ):
@@ -454,18 +582,50 @@ def load_weight_mx(
     SCALE_COLS: tl.constexpr = BLOCK_SIZE_K // SCALE_GROUP_K
     w = _weight_value(b_ptrs, b_descriptor, row0, n_off, k_off, GATE, GROUPED, B_MEMORY_MODE, SWAP_AB, BLOCK_SIZE_N, KB)
     w_s = _weight_scale_mx(
-        bs_ptrs, bs_mask, bs_descriptor, bs_ptr, blk_idx, expert_id, pid_n, k, N, K,
-        stride_bs_e, stride_bs_n, stride_bs_k,
-        GROUPED, GATE, PER_EXPERT, SWIZZLED_SCALES, BLOCK_SIZE_N, SCALE_COLS, SCALE_GROUP_K, k_col_off=k_col_off,
+        bs_ptrs,
+        bs_mask,
+        bs_descriptor,
+        bs_ptr,
+        blk_idx,
+        expert_id,
+        pid_n,
+        k,
+        N,
+        K,
+        stride_bs_e,
+        stride_bs_n,
+        stride_bs_k,
+        GROUPED,
+        GATE,
+        PER_EXPERT,
+        SWIZZLED_SCALES,
+        BLOCK_SIZE_N,
+        SCALE_COLS,
+        SCALE_GROUP_K,
+        k_col_off=k_col_off,
     )
     return w, w_s
 
 
 @triton.jit
 def load_weight_block_dynamic(
-    b_ptrs, b_descriptor, bs_ptrs, bs_mask, up_s_ptr, row0, n_off, k_off, k, stride_bs_k,
-    GATE: tl.constexpr, GROUPED: tl.constexpr, B_MEMORY_MODE: tl.constexpr, SWAP_AB: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr, WEIGHT_VALUES_PER_BYTE: tl.constexpr = 1,
+    b_ptrs,
+    b_descriptor,
+    bs_ptrs,
+    bs_mask,
+    up_s_ptr,
+    row0,
+    n_off,
+    k_off,
+    k,
+    stride_bs_k,
+    GATE: tl.constexpr,
+    GROUPED: tl.constexpr,
+    B_MEMORY_MODE: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    WEIGHT_VALUES_PER_BYTE: tl.constexpr = 1,
 ):
     """The block_dynamic weight path: value tile + per-K-block scale (gate|up interleaved: gate on the
     even columns, up on the odd via ``up_s_ptr``)."""
@@ -477,9 +637,23 @@ def load_weight_block_dynamic(
 
 @triton.jit
 def load_weight_static(
-    b_ptrs, b_descriptor, bs_ptrs, bs_mask, up_s_ptr, row0, n_off, k_off, k, stride_bs_k,
-    GATE: tl.constexpr, GROUPED: tl.constexpr, B_MEMORY_MODE: tl.constexpr, SWAP_AB: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr, WEIGHT_VALUES_PER_BYTE: tl.constexpr = 1,
+    b_ptrs,
+    b_descriptor,
+    bs_ptrs,
+    bs_mask,
+    up_s_ptr,
+    row0,
+    n_off,
+    k_off,
+    k,
+    stride_bs_k,
+    GATE: tl.constexpr,
+    GROUPED: tl.constexpr,
+    B_MEMORY_MODE: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    WEIGHT_VALUES_PER_BYTE: tl.constexpr = 1,
 ):
     """The static weight path: value tile + per-K-block scale broadcast to a per-N vector (the static
     act scale is a scalar folded post-loop)."""
@@ -491,16 +665,38 @@ def load_weight_static(
 
 @triton.jit
 def load_weight_plain(
-    b_ptrs, b_descriptor, row0, n_off, k_off,
-    GATE: tl.constexpr, GROUPED: tl.constexpr, B_MEMORY_MODE: tl.constexpr, SWAP_AB: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr, WEIGHT_VALUES_PER_BYTE: tl.constexpr = 1,
+    b_ptrs,
+    b_descriptor,
+    row0,
+    n_off,
+    k_off,
+    GATE: tl.constexpr,
+    GROUPED: tl.constexpr,
+    B_MEMORY_MODE: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    WEIGHT_VALUES_PER_BYTE: tl.constexpr = 1,
     B_DESCRIPTOR_IS_2D: tl.constexpr = False,
 ):
     """The tensor / full_precision weight path: plain value tile, no block scale (the per-tensor
     scale, if any, is applied post-loop). Returns ``(w, w)`` so callers keep the uniform (value,
     scale) shape; the second slot is dead."""
     KB: tl.constexpr = BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE
-    w = _weight_value(b_ptrs, b_descriptor, row0, n_off, k_off, GATE, GROUPED, B_MEMORY_MODE, SWAP_AB, BLOCK_SIZE_N, KB, B_DESCRIPTOR_IS_2D)
+    w = _weight_value(
+        b_ptrs,
+        b_descriptor,
+        row0,
+        n_off,
+        k_off,
+        GATE,
+        GROUPED,
+        B_MEMORY_MODE,
+        SWAP_AB,
+        BLOCK_SIZE_N,
+        KB,
+        B_DESCRIPTOR_IS_2D,
+    )
     return w, w
 
 
@@ -561,9 +757,7 @@ def weight_tile_ptrs(
 
 
 @triton.jit
-def oriented_tile_ptrs(
-    base, offs_rows, offs_k, stride_rows, stride_k, SWAP_AB: tl.constexpr
-):
+def oriented_tile_ptrs(base, offs_rows, offs_k, stride_rows, stride_k, SWAP_AB: tl.constexpr):
     """Operand-tile pointers oriented by whether these rows sit in the MMA M dim
     (``SWAP_AB``, from the weight's viewpoint — activation callers pass the flag inverted):
     rows-major ``[rows, K]`` when they do, else K-major ``[K, rows]``. Only the taken

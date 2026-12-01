@@ -17,6 +17,7 @@ import triton
 
 from .compat import MX_SCALE_GROUP_K, NIBBLES_PER_BYTE, NVFP4_SCALE_GROUP_K, UE8M0_DTYPE
 
+
 def ue8m0_as_uint8(scale: torch.Tensor | None) -> torch.Tensor | None:
     """View UE8M0 (``float8_e8m0fnu``) weight scales as ``uint8`` for the Triton
     binder, which doesn't recognize the dtype; kernels decode ``2^(exp-127)``
@@ -26,17 +27,20 @@ def ue8m0_as_uint8(scale: torch.Tensor | None) -> torch.Tensor | None:
         return None
     return scale.view(torch.uint8) if scale.dtype == UE8M0_DTYPE else scale
 
+
 def e2m1_as_uint8(weight: torch.Tensor) -> torch.Tensor:
     """View an ``int8``-stored MXFP4 (packed E2M1) weight as ``uint8`` — a zero-cost
     reinterpret. ``tl.dot_scaled`` requires the packed rhs as ``uint8``, so do it once here
     instead of casting in-kernel at every load. E4M3 (MXFP8) weights pass through unchanged."""
     return weight.view(torch.uint8) if weight.dtype == torch.int8 else weight
 
+
 # UE8M0 group-32 scales arrive either as ``float8_e8m0fnu`` or as raw ``uint8`` — the same 8
 # exponent bits, and a common on-disk encoding (e.g. group-32 "mxfp8" checkpoints store the
 # scale tensor as uint8). Both are valid MX scales: ``ue8m0_as_uint8`` reinterprets to uint8
 # and the kernels decode ``2^(exp-127)`` inline, so the detectors accept either dtype.
 UE8M0_SCALE_DTYPES = (torch.uint8,) if UE8M0_DTYPE is None else (UE8M0_DTYPE, torch.uint8)
+
 
 def _shapes_match(weight: torch.Tensor, scale: torch.Tensor, group: int) -> bool:
     """Shape leg of the family predicates: matching leading dims and a last dim of
@@ -52,6 +56,7 @@ def _shapes_match(weight: torch.Tensor, scale: torch.Tensor, group: int) -> bool
         return False
     return True
 
+
 def is_mxfp8(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     """MXFP8 weight/scale pair: E4M3 weights with UE8M0 group-32 scales — last dim
     ``scale.shape[-1] == weight.shape[-1] // MX_SCALE_GROUP_K``, matching leading dims.
@@ -63,6 +68,7 @@ def is_mxfp8(weight: torch.Tensor, scale: torch.Tensor) -> bool:
         and _shapes_match(weight, scale, MX_SCALE_GROUP_K)
     )
 
+
 def is_mxfp4(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     """MXFP4 weight/scale pair: packed E2M1 weights (``int8``, two codes/byte) with
     UE8M0 group-32 scales — ``scale.shape[-1] == weight.shape[-1] * NIBBLES_PER_BYTE //
@@ -72,6 +78,7 @@ def is_mxfp4(weight: torch.Tensor, scale: torch.Tensor) -> bool:
         and scale.dtype in UE8M0_SCALE_DTYPES
         and _shapes_match(weight, scale, MX_SCALE_GROUP_K)
     )
+
 
 def is_nvfp4(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     """NVFP4 weight/scale pair: packed E2M1 weights (``int8``, two codes/byte) with E4M3
@@ -86,6 +93,7 @@ def is_nvfp4(weight: torch.Tensor, scale: torch.Tensor) -> bool:
         and _shapes_match(weight, scale, NVFP4_SCALE_GROUP_K)
     )
 
+
 def is_preswizzled_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     """A weight scale already in the SWIZZLE_32_4_4 layout, swizzled once at model load (the
     deployment contract — the same checkpoint feeds grouped prefill and batched decode with no
@@ -93,11 +101,8 @@ def is_preswizzled_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     a 1-byte block scale (UE8M0 for MXFP8/MXFP4, E4M3 for NVFP4) against an MX weight (E4M3 or
     packed E2M1). Format-agnostic — NVFP4 pre-swizzles the same way (the layout cuBLAS wants).
     6D is the gate|up artifact: the same blocks with the gate-interleave carried in the shape."""
-    return (
-        weight.dtype in (torch.float8_e4m3fn, torch.int8)
-        and scale.ndim in (5, 6)
-        and scale.element_size() == 1
-    )
+    return weight.dtype in (torch.float8_e4m3fn, torch.int8) and scale.ndim in (5, 6) and scale.element_size() == 1
+
 
 def is_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     """Any microscaled weight/scale pair — MXFP8 (``float8_e4m3fn`` values), MXFP4
@@ -111,15 +116,15 @@ def is_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
         or is_preswizzled_mx(weight, scale)
     )
 
+
 def is_tensor_wide(block_size, weight: torch.Tensor) -> bool:
     """True when ``block_size`` selects per-tensor (tensor-dynamic) scaling: ``None`` or
     equal to the weight's full ``(N, K)`` — one scale block spanning the whole matrix.
     Handles 2D ``(N, K)`` and 3D ``(E, N, K)`` weights via the last two dims. (2D path
     only — the grouped/batched dispatchers derive the format from the SCALE shape via
     ``weight_block_size``.)"""
-    return block_size is None or (
-        block_size[0] == weight.shape[-2] and block_size[1] == weight.shape[-1]
-    )
+    return block_size is None or (block_size[0] == weight.shape[-2] and block_size[1] == weight.shape[-1])
+
 
 def weight_block_size(B: torch.Tensor, Bs: torch.Tensor) -> list[int] | None:
     """The fp8 weight-quantization block ``[block_n, block_k]``, derived from the scale
@@ -130,15 +135,14 @@ def weight_block_size(B: torch.Tensor, Bs: torch.Tensor) -> list[int] | None:
     num_experts, n_rows, K = B.shape
     if Bs.numel() == num_experts:
         return None
-    assert Bs.ndim == 3 and K % Bs.shape[2] == 0, (
-        f"Bs shape {tuple(Bs.shape)} does not tile B {tuple(B.shape)} along K"
-    )
+    assert Bs.ndim == 3 and K % Bs.shape[2] == 0, f"Bs shape {tuple(Bs.shape)} does not tile B {tuple(B.shape)} along K"
     # K tiles evenly, so block_k is exact; N (n_rows) may be non-aligned (a partial last block,
     # n_rows % Bs.shape[1] != 0) — recover block_n from the even K dim (square FP8 blocks). The
     # routed kernels then reject the non-aligned N via ``require_moe_dims_aligned``; matmul_2d masks it.
     block_k = K // Bs.shape[2]
     block_n = n_rows // Bs.shape[1] if n_rows % Bs.shape[1] == 0 else block_k
     return [block_n, block_k]
+
 
 def validate_dense_operands(A: torch.Tensor, B: torch.Tensor) -> None:
     """Shared (rows, K) x (num_experts, N, K) operand checks for the unpacked formats —
@@ -147,9 +151,8 @@ def validate_dense_operands(A: torch.Tensor, B: torch.Tensor) -> None:
     assert A.is_contiguous(), "A must be contiguous"
     assert B.ndim == 3, f"B must be 3D (num_experts, N, K), got ndim={B.ndim}"
     assert B.is_contiguous(), "B must be contiguous"
-    assert A.shape[1] == B.shape[2], (
-        f"K mismatch: A has K={A.shape[1]}, B has K={B.shape[2]}"
-    )
+    assert A.shape[1] == B.shape[2], f"K mismatch: A has K={A.shape[1]}, B has K={B.shape[2]}"
+
 
 def validate_dense_2d_operands(A: torch.Tensor, B: torch.Tensor) -> None:
     """Shared (rows, K) x (N, K) operand checks for the 2D dense unpacked-fp8 wrappers — matching
@@ -164,15 +167,14 @@ def validate_dense_2d_operands(A: torch.Tensor, B: torch.Tensor) -> None:
     strides, and ``descriptor_box_pruner`` keeps the TMA arms — which require a unit-stride
     innermost dim — off the transposed form, so a caller can contract over the other axis by
     passing ``B.t()`` (with its scale grid transposed to match) instead of materializing a copy."""
-    assert A.shape[-1] == B.shape[-1], (
-        f"K mismatch: A has K={A.shape[-1]}, B has K={B.shape[-1]}"
-    )
+    assert A.shape[-1] == B.shape[-1], f"K mismatch: A has K={A.shape[-1]}, B has K={B.shape[-1]}"
     assert A.stride(-1) == 1, f"A's rows must be contiguous, got strides {tuple(A.stride())}"
     assert B.ndim == 2, f"B must be 2D (N, K), got ndim={B.ndim}"
     assert B.is_contiguous() or B.t().is_contiguous(), (
         "B must be contiguous or a transposed view of a contiguous tensor, got strides "
         f"{tuple(B.stride())} for shape {tuple(B.shape)}"
     )
+
 
 def gate_out_cols(N: int, gate: bool, act_fn: str | None) -> int:
     """Output width of a GEMM over ``N``-wide projections: the GLU's ``N``, or under ``act_fn=None``
@@ -185,6 +187,7 @@ def expert_weight_shape(B: torch.Tensor, gate: bool) -> tuple[int, int, int]:
     the (E, 2N, K) gate|up stack, so the per-projection width N is half the stored rows."""
     num_experts, n_rows, _ = B.shape
     return num_experts, n_rows, (n_rows // 2 if gate else n_rows)
+
 
 def routed_rows(A, gather_idx, scatter_idx, expert_start, num_experts) -> int:
     """S (routed rows) for a grouped launch, carried by the (S,) maps — A's rows are
@@ -199,20 +202,19 @@ def routed_rows(A, gather_idx, scatter_idx, expert_start, num_experts) -> int:
         S = A.shape[0]
     for perm_map in (gather_idx, scatter_idx):
         assert perm_map is None or (perm_map.numel() == S and perm_map.is_contiguous())
-    assert (
-        expert_start.is_contiguous()
-        and expert_start.numel() == triton.next_power_of_2(num_experts) + 1
-    ), "expert_start must be contiguous (next_power_of_2(num_experts) + 1,)"
+    assert expert_start.is_contiguous() and expert_start.numel() == triton.next_power_of_2(num_experts) + 1, (
+        "expert_start must be contiguous (next_power_of_2(num_experts) + 1,)"
+    )
     return S
+
 
 def tokens_per_expert_bucket(S: int, num_experts: int) -> int:
     """log2 bucket of the average routed rows per expert — the grouped kernels' autotune
     key (raw S would retune per unique token count)."""
     return int((S + num_experts - 1) // num_experts).bit_length()
 
-def normalize_global_scale(
-    g: torch.Tensor | None, num_experts: int
-) -> torch.Tensor | None:
+
+def normalize_global_scale(g: torch.Tensor | None, num_experts: int) -> torch.Tensor | None:
     """An NVFP4 second-level global in one of the kernels' fp32 load layouts: ``(1,)`` per tensor
     or ``(num_experts,)`` per expert (``(E, 1, 1)`` accepted for the latter). The kernels index it
     through ``global_scale_stride``, so a shared value broadcasts by stride and nothing is
@@ -226,10 +228,9 @@ def normalize_global_scale(
     g = g.float()
     if g.numel() == 1:
         return g.reshape(1)
-    assert g.numel() == num_experts, (
-        f"global scale of shape {tuple(g.shape)}: expected a scalar or ({num_experts},)"
-    )
+    assert g.numel() == num_experts, f"global scale of shape {tuple(g.shape)}: expected a scalar or ({num_experts},)"
     return g.reshape(num_experts).contiguous()
+
 
 def is_per_expert_global(g: torch.Tensor | None) -> bool:
     """Whether an NVFP4 second-level global carries one value per expert rather than one for the
@@ -237,23 +238,22 @@ def is_per_expert_global(g: torch.Tensor | None) -> bool:
     each quantized row's own expert, which is what decides the grid that quant runs on."""
     return g is not None and g.numel() > 1
 
+
 def global_scale_stride(g: torch.Tensor | None) -> int:
     """The expert stride of a ``normalize_global_scale`` layout: 0 for a scalar (or ``None``),
     which broadcasts it to every expert, else 1."""
     return 0 if g is None or g.numel() == 1 else 1
 
+
 def normalize_per_expert_scale(Bs: torch.Tensor, num_experts: int) -> torch.Tensor:
     """One per-tensor scale per expert, normalized to ``(num_experts, 1, 1)`` from
     either that or a bare ``(num_experts,)``."""
     if Bs.ndim == 1:
-        assert Bs.shape[0] == num_experts, (
-            f"Bs shape {tuple(Bs.shape)} != expected ({num_experts},)"
-        )
+        assert Bs.shape[0] == num_experts, f"Bs shape {tuple(Bs.shape)} != expected ({num_experts},)"
         return Bs.reshape(num_experts, 1, 1)
-    assert Bs.shape == (num_experts, 1, 1), (
-        f"Bs shape {tuple(Bs.shape)} != expected ({num_experts}, 1, 1)"
-    )
+    assert Bs.shape == (num_experts, 1, 1), f"Bs shape {tuple(Bs.shape)} != expected ({num_experts}, 1, 1)"
     return Bs
+
 
 def mx_scale_family(Bs: torch.Tensor, K: int) -> int:
     """The group size of an MX/NV weight-scale tensor, in either layout — the wrapper hands ``Bs``
@@ -272,6 +272,7 @@ def mx_scale_family(Bs: torch.Tensor, K: int) -> int:
     )
     assert K % scale_group == 0, f"K (={K}) must be a multiple of {scale_group}"
     return scale_group
+
 
 def get_supported_act_fns() -> tuple[str, ...]:
     """The activation names the gate|up epilogue fuses in-kernel; any other activation is applied
@@ -332,8 +333,6 @@ def weight_format(B: torch.Tensor, Bs: torch.Tensor) -> str:
     # packed E2M1 is a WEIGHT dtype fact; is_mxfp4's shape check can't see it through a
     # pre-swizzled (5D) scale, which would silently downgrade a W4A4 default to W4A8.
     return "mxfp4" if B.dtype in (torch.int8, torch.uint8) else "mxfp8"
-
-
 
 
 def resolve_activation_format(activation_format: str | None, B: torch.Tensor, Bs: torch.Tensor) -> str:
