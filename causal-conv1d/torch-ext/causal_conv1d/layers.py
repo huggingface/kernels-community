@@ -23,6 +23,7 @@ class causal_conv1d_fn(nn.Module):
             bias=bias,
             activation=activation,
             seq_idx=seq_idx,
+            dilation=kwargs.pop("dilation", 1),
         )
 
 
