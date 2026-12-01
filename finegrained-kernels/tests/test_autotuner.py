@@ -29,7 +29,7 @@ import torch
 import triton
 import triton.language as tl
 
-from utils import finegrained_kernels, internals, make_weights, TEST_DEVICE  # type: ignore
+from utils import internals, make_weights, TEST_DEVICE  # type: ignore
 
 bayesian_autotune = internals.bayesian.bayesian_autotune
 is_sm10x = internals.compat.is_sm10x
@@ -353,14 +353,13 @@ def test_act_quant_arms_are_bit_equal():
         weight_dtype=torch.float8_e4m3fn,
         scale_dtype=torch.float8_e8m0fnu,
     )
-    A = torch.randn(4, 512, device=TEST_DEVICE, dtype=torch.bfloat16)  # below the M gate
-    inline_out = finegrained_kernels.matmul_2d(A, B, None, Bs, output_dtype=torch.bfloat16)
-    saved = internals.matmul.MX_MATMUL_ACT_PREQUANT_MIN_M
-    try:
-        internals.matmul.MX_MATMUL_ACT_PREQUANT_MIN_M = 1  # force offline
-        offline_out = finegrained_kernels.matmul_2d(A, B, None, Bs, output_dtype=torch.bfloat16)
-    finally:
-        internals.matmul.MX_MATMUL_ACT_PREQUANT_MIN_M = saved
+    A = torch.randn(4, 512, device=TEST_DEVICE, dtype=torch.bfloat16)
+    # each arm pinned through the op's path tuner
+    op = internals.matmul.mx_dynamic_matmul
+    inline_out, offline_out = (
+        op.paths._run(arm, (A, B, None, Bs), {"output_dtype": torch.bfloat16})[0]
+        for arm in ("inline_quant", "offline_quant")
+    )
     assert torch.equal(inline_out, offline_out)
 
 

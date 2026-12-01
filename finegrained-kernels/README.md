@@ -216,12 +216,16 @@ Unknown modes or keys raise. Keys are the tuner's options:
   launch).
 - `force`: restrict tuning to configs with these values, e.g. `{"num_ctas": 2}` for every kernel (axes a
   kernel lacks are ignored), or `{"<kernel name>": {...}}` for one kernel; `{"<function name>": "<path>"}`
-  pins a path tuner choice.
+  pins a path tuner choice (e.g. `{"mx_dynamic_matmul": "offline_quant"}`).
 - `cache_dir`: where tuned results are stored (default: Triton's cache directory, `TRITON_CACHE_DIR` or
   `~/.triton/cache`, one hash-named directory per tuning key next to the compiled kernels).
 - Debugging: `key_log_path` (tune-cache key decisions), `call_count_path` (per-kernel host launch
   counts, written at exit), `tracebacks` (full failure tracebacks), `lock_timeout` (seconds to wait
   for another rank's tune, default `1800`).
+
+Where a kernel has alternative launch paths, the path tuner (`path_autotune`) times the valid ones per
+shape bucket and keeps the fastest, cached like a kernel config, instead of a fixed size threshold. The
+2D MX and static FP8 activation quantization (inline on load or one offline pass) is chosen this way.
 
 ## Tests
 
