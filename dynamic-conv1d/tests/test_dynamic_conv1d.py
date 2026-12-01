@@ -159,9 +159,11 @@ class ConvStateCache:
     def update_conv_state(self, conv_states, layer_idx, state_idx=0, conv_kernel_size=None):
         if self.conv_state is None:
             full = F.pad(conv_states, (max(conv_kernel_size - conv_states.shape[-1], 0), 0))
+            self.conv_state = full[..., -conv_kernel_size:].clone()
         else:
             full = torch.cat([self.conv_state, conv_states], dim=-1)
-        self.conv_state = full[..., -conv_kernel_size:]
+            # Copied into place, keeping the static address
+            self.conv_state.copy_(full[..., -conv_kernel_size:])
         return full
 
 
@@ -180,15 +182,38 @@ def test_decode_with_cache(prefill_len):
 
 
 @pytest.mark.kernels_ci
-def test_torch_compile():
-    """The layer compiles into one graph, for every sequence length, with the eager outputs and gradients."""
-    torch._dynamo.reset()
+@pytest.mark.parametrize("packed", [False, True], ids=["plain", "packed"])
+def test_torch_compile(packed):
+    """
+    The layer compiles into one graph (`fullgraph=True` raises on any graph break) with the eager outputs and
+    gradients. Both lengths run in one test so that the second one checks the first graph is reused, not recompiled.
+    """
+    torch.compiler.reset()
     compiled = torch.compile(kernel, fullgraph=True, dynamic=True)
-    for seq_len in (77, 130):
+    for i, seq_len in enumerate((77, 130)):
         torch.manual_seed(seq_len)
         tensors = inputs(2, seq_len, 4, 24, 4, torch.bfloat16)
         grad = torch.randn(tensors[0].shape, device=DEVICE)
-        seq_idx = packed_seq_idx(2, seq_len)
-        with torch._dynamo.config.patch(error_on_recompile=seq_len != 77):
+        seq_idx = packed_seq_idx(2, seq_len) if packed else None
+        with torch.compiler.set_stance("fail_on_recompile" if i else "default"):
             got = forward_backward(compiled, tensors, grad, seq_idx=seq_idx)
         assert_same(got, forward_backward(kernel, tensors, grad, seq_idx=seq_idx), torch.bfloat16)
+
+
+@pytest.mark.kernels_ci
+def test_torch_compile_decode():
+    """Prefill, then decode token by token through one compiled graph, as in eager."""
+    torch.compiler.reset()
+    compiled = torch.compile(kernel, fullgraph=True)
+    torch.manual_seed(0)
+    x, static, dyn = inputs(2, 20, 4, 24, 4, torch.bfloat16)
+    eager_cache, compiled_cache = ConvStateCache(), ConvStateCache()
+    with torch.no_grad():
+        want = [kernel(x[:, :16], static, dyn[:, :16], cache=eager_cache)]
+        got = [kernel(x[:, :16], static, dyn[:, :16], cache=compiled_cache)]
+        for t in range(16, 20):
+            want.append(kernel(x[:, t : t + 1], static, dyn[:, t : t + 1], cache=eager_cache))
+            with torch.compiler.set_stance("fail_on_recompile" if t > 16 else "default"):
+                got.append(compiled(x[:, t : t + 1], static, dyn[:, t : t + 1], cache=compiled_cache))
+    torch.testing.assert_close(torch.cat(got, 1), torch.cat(want, 1), **TOLERANCES[torch.bfloat16][0])
+    torch.testing.assert_close(torch.cat(got, 1), reference(x, static, dyn), **TOLERANCES[torch.bfloat16][0])

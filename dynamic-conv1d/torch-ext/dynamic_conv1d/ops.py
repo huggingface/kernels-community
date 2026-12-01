@@ -160,6 +160,41 @@ def dynamic_conv1d_bwd_kernel(
     )
 
 
+@triton.jit
+def dynamic_conv1d_update_kernel(
+    x,  # [B, W, C], strided: the `W - 1` history rows, then the token
+    y,  # [B, 1, C]
+    weight,  # [W, C]
+    dyn,  # [B, 1, H, W]
+    stride_xb,
+    stride_xt,
+    stride_xc,
+    C: tl.constexpr,
+    H: tl.constexpr,
+    HD: tl.constexpr,
+    W: tl.constexpr,
+    BD: tl.constexpr,
+):
+    i_h, i_b = tl.program_id(0), tl.program_id(1)
+    i_b = i_b.to(tl.int64)
+
+    o_d = tl.arange(0, BD)
+    o_c = i_h * HD + o_d
+    m_d = o_d < HD
+    p_x = x + i_b * stride_xb + o_c * stride_xc
+
+    b_y = tl.zeros((BD,), dtype=tl.float32)
+    for i_w in tl.static_range(0, W):
+        b_x = tl.load(p_x + (W - 1 - i_w) * stride_xt, mask=m_d, other=0.0).to(
+            tl.float32
+        )
+        b_w = tl.load(weight + i_w * C + o_c, mask=m_d, other=0.0).to(tl.float32)
+        b_w += tl.load(dyn + (i_b * H + i_h) * W + i_w).to(tl.float32)
+        b_y += b_x * b_w
+
+    tl.store(y + i_b * C + o_c, b_y, mask=m_d)
+
+
 def _launch(x, dyn, block_t):
     batch_size, rows, channels = x.shape
     num_heads, kernel_size = dyn.shape[-2:]
@@ -211,3 +246,29 @@ def dynamic_causal_conv1d(x, weight, dyn, seq_idx=None):
     `[B, T, C]` output in float32.
     """
     return DynamicCausalConv1dFunction.apply(x, weight, dyn, seq_idx)
+
+
+def dynamic_causal_conv1d_update(x, weight, dyn):
+    """
+    Decode step of `dynamic_causal_conv1d`, forward only: `x` (`[B, W, C]`, any strides) holds the `W - 1` history rows
+    and the token, `dyn` is `[B, 1, H, W]`. Returns the `[B, 1, C]` output in float32.
+    """
+    batch_size, _, num_heads, kernel_size = dyn.shape
+    channels = x.shape[-1]
+    head_dim = channels // num_heads
+    y = x.new_empty(batch_size, 1, channels, dtype=torch.float32)
+    dynamic_conv1d_update_kernel[(num_heads, batch_size)](
+        x,
+        y,
+        weight.contiguous(),
+        dyn.contiguous(),
+        x.stride(0),
+        x.stride(1),
+        x.stride(2),
+        C=channels,
+        H=num_heads,
+        HD=head_dim,
+        W=kernel_size,
+        BD=triton.next_power_of_2(head_dim),
+    )
+    return y
