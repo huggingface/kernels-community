@@ -25,13 +25,10 @@ class dynamic_causal_conv1d_fn(nn.Module):
         hidden_states: torch.Tensor,
         static_weight: torch.Tensor,
         dynamic_weights: torch.Tensor,
-        **kwargs,
+        seq_idx: torch.Tensor | None = None,
     ):
         return dynamic_causal_conv1d(
-            hidden_states,
-            static_weight,
-            dynamic_weights,
-            kwargs.get("seq_idx"),
+            hidden_states, static_weight, dynamic_weights, seq_idx
         )
 
 
