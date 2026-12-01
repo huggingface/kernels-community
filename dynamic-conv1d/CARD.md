@@ -32,22 +32,28 @@ That's per call, and Inkling 2 makes two (keys and values) in every full-attenti
 
 ## Usage
 
-With transformers, map it to Inkling 2's `dynamic_causal_conv1d_forward`:
+Like causal-conv1d's `causal_conv1d_fn` and `causal_conv1d_update`, there are two layers:
+
+- `dynamic_causal_conv1d_fn` for prefill and training (forward and backward). It takes the inputs channels-first,
+  optionally preceded by a cached conv state, and with `seq_idx` (e.g. from
+  `DataCollatorWithFlattening(return_seq_idx=True)`) taps don't cross packed sequences.
+- `dynamic_causal_conv1d_update` for decoding one token. It reads the conv state and shifts the token into it in
+  place, without materializing the context.
 
 ```python
-from kernels import LayerRepository, Mode, kernelize, use_kernel_mapping
+from kernels import get_kernel
 
-repo = LayerRepository(repo_id="kernels-community/dynamic-conv1d", layer_name="dynamic_causal_conv1d_forward", version=1)
-with use_kernel_mapping({"dynamic_causal_conv1d_forward": {"cuda": repo, "rocm": repo, "xpu": repo}}):
-    model = kernelize(model, mode=Mode.TRAINING, device="cuda")
+layers = get_kernel("kernels-community/dynamic-conv1d", version=1).layers
+fn, update = layers.dynamic_causal_conv1d_fn(), layers.dynamic_causal_conv1d_update()
+
+# x: (B, C, T), static: (W, C), dynamic: (B, T, H, W) -> (B, T, C)
+y = fn(x, static, dynamic, seq_idx=seq_idx)
+conv_state = x[..., -W:].clone()  # (B, C, state_len), state_len >= W - 1
+# token: (B, C), dynamic_t: (B, H, W) -> (B, C); conv_state is updated in place
+y_t = update(token, conv_state, static, dynamic_t)
 ```
 
-It keeps transformers' conv-state cache, and with `seq_idx` (e.g. from `DataCollatorWithFlattening(return_seq_idx=True)`)
-taps don't cross packed sequences.
-
-Prefill and training run the chunked forward/backward kernel. Decoding one token at a time without gradients runs a
-separate update kernel that reads the last `kernel_size` columns of the conv state in place, like causal-conv1d's
-`causal_conv1d_fn` / `causal_conv1d_update` split. The output is float32, like the transformers reference.
+Outputs are float32, like the transformers reference.
 
 ## Credits
 

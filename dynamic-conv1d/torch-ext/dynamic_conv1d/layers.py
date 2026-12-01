@@ -1,59 +1,68 @@
 import torch
 import torch.nn as nn
-from torch.nn import functional as F
 
-from .ops import dynamic_causal_conv1d, dynamic_causal_conv1d_update
+from .ops import dynamic_causal_conv1d
+from .ops import dynamic_causal_conv1d_update as kernel_dynamic_causal_conv1d_update
 
 
-class dynamic_causal_conv1d_forward(nn.Module):
+class dynamic_causal_conv1d_fn(nn.Module):
     """
-    Drop-in for transformers' `dynamic_causal_conv1d_forward` (Inkling 2), mapped by `kernelize`. Like causal-conv1d's
-    `causal_conv1d_fn` / `causal_conv1d_update`, prefill and training run the chunked kernel, and decoding a single token
-    without gradients runs a dedicated update kernel.
+    Prefill and training, like causal-conv1d's `causal_conv1d_fn`.
+
+    hidden_states: (batch, channels, history + seq_len), the `history` inputs before the tokens (e.g. a cached conv
+        state) followed by the tokens; fewer than `kernel_size - 1` history inputs are zero-padded
+    static_weight: (kernel_size, channels)
+    dynamic_weights: (batch, seq_len, num_heads, kernel_size)
+    seq_idx: (batch, seq_len), optional, keeps packed sequences apart; the history counts as the first token's sequence
+
+    out: (batch, seq_len, channels), float32
     """
 
     can_torch_compile = True
 
     def forward(
         self,
-        hidden_states,
-        static_weight,
-        dynamic_weights,
-        cache,
-        layer_idx,
-        state_idx=0,
+        hidden_states: torch.Tensor,
+        static_weight: torch.Tensor,
+        dynamic_weights: torch.Tensor,
         **kwargs,
     ):
-        # The conv state and history as in transformers' reference
-        seq_len = hidden_states.shape[1]
-        kernel_size = dynamic_weights.shape[-1]
-        context = hidden_states.transpose(1, 2)
-        if cache is not None:
-            context = cache.update_conv_state(
-                context, layer_idx, state_idx=state_idx, conv_kernel_size=kernel_size
-            )
-        if seq_len == 1 and not (
-            torch.is_grad_enabled()
-            and (
-                hidden_states.requires_grad
-                or static_weight.requires_grad
-                or dynamic_weights.requires_grad
-            )
-        ):
-            # Decode: the last `kernel_size` columns of the state, read in place
-            if context.shape[-1] < kernel_size:
-                context = F.pad(context, (kernel_size - context.shape[-1], 0))
-            return dynamic_causal_conv1d_update(
-                context[..., -kernel_size:].transpose(1, 2),
-                static_weight,
-                dynamic_weights,
-            )
-        context = F.pad(context, (kernel_size - 1, 0))[
-            ..., -(seq_len + kernel_size - 1) :
-        ]
         return dynamic_causal_conv1d(
-            context.transpose(1, 2),
+            hidden_states,
             static_weight,
             dynamic_weights,
             kwargs.get("seq_idx"),
         )
+
+
+class dynamic_causal_conv1d_update(nn.Module):
+    """
+    One decode step, like causal-conv1d's `causal_conv1d_update`. Forward only.
+
+    hidden_states: (batch, channels), the token
+    conv_state: (batch, channels, state_len) with state_len >= kernel_size - 1, the inputs before the token; shifted
+        by one and the token appended, in place
+    static_weight: (kernel_size, channels)
+    dynamic_weights: (batch, num_heads, kernel_size)
+
+    out: (batch, channels), float32
+    """
+
+    can_torch_compile = True
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        conv_state: torch.Tensor,
+        static_weight: torch.Tensor,
+        dynamic_weights: torch.Tensor,
+    ):
+        return kernel_dynamic_causal_conv1d_update(
+            hidden_states, conv_state, static_weight, dynamic_weights
+        )
+
+
+__all__ = [
+    "dynamic_causal_conv1d_fn",
+    "dynamic_causal_conv1d_update",
+]

@@ -41,13 +41,13 @@ def reference(hidden_states, static_weight, dynamic_weights, seq_idx=None):
     return (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
 
 
-LAYER = dynamic_conv1d.layers.dynamic_causal_conv1d_forward()
+FN = dynamic_conv1d.layers.dynamic_causal_conv1d_fn()
+UPDATE = dynamic_conv1d.layers.dynamic_causal_conv1d_update()
 
 
-def kernel(hidden_states, static_weight, dynamic_weights, seq_idx=None, cache=None):
-    return LAYER(
-        hidden_states, static_weight, dynamic_weights, cache, 0, seq_idx=seq_idx
-    )
+def kernel(hidden_states, static_weight, dynamic_weights, seq_idx=None):
+    """The prefill layer, in the reference's `(batch, seq_len, channels)` layout."""
+    return FN(hidden_states.transpose(1, 2), static_weight, dynamic_weights, seq_idx=seq_idx)
 
 
 def inputs(batch_size, seq_len, num_heads, head_dim, kernel_size, dtype=torch.float32):
@@ -90,35 +90,34 @@ def assert_same(got, want, dtype=torch.float32):
         )
 
 
+@pytest.mark.kernels_ci
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("packed", [False, True], ids=["plain", "packed"])
-@pytest.mark.parametrize(
-    "batch_size, seq_len, num_heads, head_dim, kernel_size",
-    [
-        pytest.param(1, 1, 2, 8, 4, id="one-token"),
-        pytest.param(
-            3,
-            77,
-            8,
-            24,
-            3,
-            id="odd-head-dim-partial-tile",
-            marks=pytest.mark.kernels_ci,
-        ),
-        pytest.param(2, 513, 2, 128, 5, id="many-tiles"),
-    ],
-)
-def test_matches_reference(
-    batch_size, seq_len, num_heads, head_dim, kernel_size, packed, dtype
-):
+def test_matches_reference(packed, dtype):
+    """
+    Odd head dim, several tiles with a partial last one, and the input channels-first after more history than the
+    kernel reads, so that the input is read through its strides and the unread history gets zero gradients.
+    """
     torch.manual_seed(0)
-    tensors = inputs(batch_size, seq_len, num_heads, head_dim, kernel_size, dtype)
-    grad = torch.randn(tensors[0].shape, device=DEVICE)
-    seq_idx = packed_seq_idx(batch_size, seq_len) if packed else None
+    batch_size, history, seq_len = 3, 5, 77
+    tensors = inputs(batch_size, history + seq_len, 8, 24, 3, dtype)
+    grad = torch.randn(batch_size, seq_len, 8 * 24, device=DEVICE)
+    seq_idx = packed_seq_idx(batch_size, history + seq_len) if packed else None
+    if packed:
+        # The history counts as the first token's sequence
+        seq_idx[:, :history] = seq_idx[:, history : history + 1]
+
+    def with_history(x, static, dyn):
+        tokens_seq_idx = None if seq_idx is None else seq_idx[:, history:]
+        return FN(x.transpose(1, 2).contiguous(), static, dyn[:, history:], seq_idx=tokens_seq_idx)
+
+    def full_reference(x, static, dyn):
+        return reference(x.float(), static.float(), dyn.float(), seq_idx)[:, history:]
+
     # bf16 against float32 math: the reference's own bf16 gradients are summed in bf16, the kernel's in float32
     assert_same(
-        forward_backward(kernel, tensors, grad, seq_idx=seq_idx),
-        forward_backward(reference, [t.float() for t in tensors], grad, seq_idx=seq_idx),
+        forward_backward(with_history, tensors, grad),
+        forward_backward(full_reference, [t.float() for t in tensors], grad),
         dtype,
     )
 
@@ -150,42 +149,37 @@ def test_packed_equals_separate():
     assert_same(forward_backward(kernel, tensors, grad, seq_idx=seq_idx), want)
 
 
-class ConvStateCache:
-    """The conv state handling of transformers' `LinearAttentionLayer.update_conv_state`, for one layer."""
-
-    def __init__(self):
-        self.conv_state = None
-
-    def update_conv_state(self, conv_states, layer_idx, state_idx=0, conv_kernel_size=None):
-        if self.conv_state is None:
-            full = F.pad(conv_states, (max(conv_kernel_size - conv_states.shape[-1], 0), 0))
-            self.conv_state = full[..., -conv_kernel_size:].clone()
-        else:
-            full = torch.cat([self.conv_state, conv_states], dim=-1)
-            # Copied into place, keeping the static address
-            self.conv_state.copy_(full[..., -conv_kernel_size:])
-        return full
+def prefill_state(hidden_states, state_len):
+    """The conv state after `hidden_states` (`(batch, seq_len, channels)`): its last `state_len` inputs, zero-padded."""
+    return F.pad(hidden_states.transpose(1, 2), (state_len, 0))[..., -state_len:].clone()
 
 
 @pytest.mark.kernels_ci
-@pytest.mark.parametrize("prefill_len", [2, 37], ids=["prefill-shorter-than-kernel", "prefill"])
-def test_decode_with_cache(prefill_len):
-    """A prefill, then decoding a token at a time from the conv state, gives the outputs of one run over everything."""
+def test_prefill_then_update():
+    """
+    A prefill shorter than the kernel, a prefill continuing from its conv state, then decoding a token at a time from
+    a minimal (`kernel_size - 1`) state, gives the outputs of one run over everything and leaves the last inputs in the
+    state.
+    """
     torch.manual_seed(0)
-    batch_size, seq_len, num_heads, head_dim, kernel_size = 2, 45, 4, 16, 4
-    x, static, dyn = inputs(batch_size, seq_len, num_heads, head_dim, kernel_size)
-    cache = ConvStateCache()
-    chunks = [slice(0, prefill_len)] + [slice(t, t + 1) for t in range(prefill_len, seq_len)]
+    x, static, dyn = inputs(2, 45, 4, 16, 4)
+    state_len = 3
     with torch.no_grad():
-        out = torch.cat([kernel(x[:, c], static, dyn[:, c], cache=cache) for c in chunks], 1)
-    torch.testing.assert_close(out, reference(x, static, dyn), **TOLERANCES[torch.float32][0])
+        out = [kernel(x[:, :2], static, dyn[:, :2])]
+        state = prefill_state(x[:, :2], state_len)
+        out.append(FN(torch.cat([state, x[:, 2:20].transpose(1, 2)], -1), static, dyn[:, 2:20]))
+        state = prefill_state(x[:, :20], state_len)
+        for t in range(20, 45):
+            out.append(UPDATE(x[:, t], state, static, dyn[:, t])[:, None])
+    torch.testing.assert_close(torch.cat(out, 1), reference(x, static, dyn), **TOLERANCES[torch.float32][0])
+    torch.testing.assert_close(state, prefill_state(x, state_len), rtol=0, atol=0)
 
 
 @pytest.mark.kernels_ci
 @pytest.mark.parametrize("packed", [False, True], ids=["plain", "packed"])
 def test_torch_compile(packed):
     """
-    The layer compiles into one graph (`fullgraph=True` raises on any graph break) with the eager outputs and
+    The prefill layer compiles into one graph (`fullgraph=True` raises on any graph break) with the eager outputs and
     gradients. Both lengths run in one test so that the second one checks the first graph is reused, not recompiled.
     """
     torch.compiler.reset()
@@ -201,19 +195,17 @@ def test_torch_compile(packed):
 
 
 @pytest.mark.kernels_ci
-def test_torch_compile_decode():
-    """Prefill, then decode token by token through one compiled graph, as in eager."""
+def test_torch_compile_update():
+    """The update layer compiles into one graph that updates the conv state in place, reused for every token."""
     torch.compiler.reset()
-    compiled = torch.compile(kernel, fullgraph=True)
+    compiled = torch.compile(UPDATE, fullgraph=True)
     torch.manual_seed(0)
     x, static, dyn = inputs(2, 20, 4, 24, 4, torch.bfloat16)
-    eager_cache, compiled_cache = ConvStateCache(), ConvStateCache()
+    eager_state, compiled_state = prefill_state(x[:, :16], 4), prefill_state(x[:, :16], 4)
     with torch.no_grad():
-        want = [kernel(x[:, :16], static, dyn[:, :16], cache=eager_cache)]
-        got = [kernel(x[:, :16], static, dyn[:, :16], cache=compiled_cache)]
         for t in range(16, 20):
-            want.append(kernel(x[:, t : t + 1], static, dyn[:, t : t + 1], cache=eager_cache))
+            want = UPDATE(x[:, t], eager_state, static, dyn[:, t])
             with torch.compiler.set_stance("fail_on_recompile" if t > 16 else "default"):
-                got.append(compiled(x[:, t : t + 1], static, dyn[:, t : t + 1], cache=compiled_cache))
-    torch.testing.assert_close(torch.cat(got, 1), torch.cat(want, 1), **TOLERANCES[torch.bfloat16][0])
-    torch.testing.assert_close(torch.cat(got, 1), reference(x, static, dyn), **TOLERANCES[torch.bfloat16][0])
+                got = compiled(x[:, t], compiled_state, static, dyn[:, t])
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+    torch.testing.assert_close(compiled_state, eager_state, rtol=0, atol=0)
