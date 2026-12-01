@@ -1,0 +1,50 @@
+recipe version=1
+
+// The input is the native build output, see `sdk.nix`.
+
+prune keep="flydsl/**"
+
+// The package is the variant directory, so it cannot import itself by its
+// upstream name.
+relativize_imports in="flydsl/**" package_root="flydsl" changes=2
+
+replace in="flydsl/autotune.py" count=1 find="            import flydsl\n\n            return str(getattr(flydsl, \"__version__\", \"\"))" with="            from . import __version__\n\n            return str(__version__)"
+replace in="flydsl/compiler/_aot.py" count=1 find="        import flydsl\n" with="        from .. import __version__\n"
+replace in="flydsl/compiler/_aot.py" count=1 find="flydsl_version=flydsl.__version__" with="flydsl_version=__version__"
+replace in="flydsl/compiler/jit_function.py" count=1 find="    import flydsl\n\n    contents = []" with="    from .. import __version__\n\n    contents = []"
+
+// Hub snapshots are symlinks into `blobs/`, so use an absolute path (see
+// below) to find the package root.
+replace in="flydsl/compiler/jit_function.py" count=1 find="Path(flydsl.__file__).resolve().parent" with="Path(__file__).absolute().parent.parent"
+replace in="flydsl/compiler/jit_function.py" count=1 find="f\"flydsl:{flydsl.__version__}-\"" with="f\"flydsl:{__version__}-\""
+
+// Hub snapshots are symlinks into `blobs/`, resolving them loses the SDK
+// directory structure. Use absolute paths instead.
+replace in="flydsl/runtime/_libraries.py" count=1 find="    import flydsl\n\n    root = Path(flydsl.__file__).resolve().parent" with="    root = Path(__file__).absolute().parent.parent"
+replace in="flydsl/runtime/_libraries.py" count=1 find="[d.resolve() for d in candidates if d.is_dir()]" with="[d.absolute() for d in candidates if d.is_dir()]"
+replace in="flydsl/runtime/_libraries.py" count=1 find="return path.resolve()" with="return path.absolute()"
+replace in="flydsl/compiler/jit_executor.py" count=1 find="Path(__file__).resolve().parent.parent" with="Path(__file__).absolute().parent.parent"
+
+// Load the modules eagerly, so that they are accessible through `get_kernel`.
+ensure_import in="flydsl/__init__.py" from="." name="compiler"
+ensure_import in="flydsl/__init__.py" from="." name="expr"
+ensure_import in="flydsl/__init__.py" from="." name="runtime"
+ensure_import in="flydsl/__init__.py" from="." name="utils"
+ensure_import in="flydsl/__init__.py" from=".compiler" name="protocol"
+ensure_import in="flydsl/__init__.py" from=".compiler.backends" name="rocm"
+ensure_import in="flydsl/__init__.py" from=".expr" name="meta"
+ensure_import in="flydsl/__init__.py" from=".expr" name="typing"
+ensure_import in="flydsl/__init__.py" from=".expr.utils" name="arith"
+ensure_import in="flydsl/__init__.py" from=".runtime" name="device"
+ensure_import in="flydsl/__init__.py" from="._mlir" name="ir"
+ensure_import in="flydsl/__init__.py" from="._mlir" name="passmanager"
+ensure_import in="flydsl/__init__.py" from="._mlir.extras" name="types"
+ensure_import in="flydsl/__init__.py" from="._mlir._mlir_libs" name="_mlirDialectsFly"
+ensure_import in="flydsl/__init__.py" from="._mlir.dialects" name="arith"
+ensure_import in="flydsl/__init__.py" from="._mlir.dialects" name="builtin"
+ensure_import in="flydsl/__init__.py" from="._mlir.dialects" name="fly"
+ensure_import in="flydsl/__init__.py" from="._mlir.dialects" name="gpu"
+ensure_import in="flydsl/__init__.py" from="._mlir.dialects" name="llvm"
+ensure_import in="flydsl/__init__.py" from="._mlir.dialects" name="rocdl"
+
+move from="flydsl" to="."
