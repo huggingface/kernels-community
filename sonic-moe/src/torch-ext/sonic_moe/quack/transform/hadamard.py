@@ -15,8 +15,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Boolean, Float32, Int32, const_expr
 
-from . import copy_utils
-from . import layout_utils
+from .. import copy_utils, layout_utils
 from ..cache import jit_cache
 from ..compile_utils import make_fake_tensor as fake_tensor
 from ..cute_dsl_utils import get_device_multiprocessor_count, torch2cute_dtype_map

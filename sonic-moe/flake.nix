@@ -12,7 +12,7 @@
     }:
     kernel-builder.lib.genKernelFlakeOutputs {
       inherit self;
-      path = ./.;
+      path = ./src;
 
       # aarch64 get-kernel fails because it cannot load libcuda.so when
       # loading cutlass. We have to look into this, but we can filter out

@@ -48,10 +48,8 @@ from cutlass.utils import LayoutEnum
 import cutlass.utils.blackwell_helpers as sm100_utils
 
 
-from . import copy_utils
-from . import layout_utils
-from . import pipeline
-from . import sm90_utils
+from .. import copy_utils, layout_utils, pipeline
+from .. import sm90_utils
 from . import mma as spec_mma
 from . import smem as spec_smem
 from . import tmem as spec_tmem
