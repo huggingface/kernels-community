@@ -14,62 +14,49 @@
 
 """Bayesian-optimization autotuner: benches a budgeted sample of the config grid instead of
 the full grid, via a Tree-structured Parzen Estimator (TPE) over the config *dimensions*
-(``num_warps`` / ``num_stages`` / tile sizes / flags). After a short random seed phase it
-models the good (top-``gamma`` by measured time) vs bad per-dimension value densities and
-benches the unmeasured config that maximizes ``l(x)/g(x)`` — the Expected-Improvement proxy
-— then a coordinate-descent pass polishes the best. Subclasses Triton's ``Autotuner`` and
-uses only the Python stdlib (no external optimizer dependency).
+(``num_warps`` / ``num_stages`` / tile sizes / flags). Subclasses Triton's ``Autotuner`` and
+uses only the Python stdlib (no external optimizer dependency). Grids smaller than ``n_trials``
+defer to the stock exhaustive bench-all.
 
-Each new key's search is warm-started from the most recently tuned key's best config (nearby
-workloads share tile-shape preferences). Grids smaller than ``n_trials`` defer to the stock
-exhaustive bench-all.
+This module is the Triton-facing tuner: the launch path (``run``), pruning and forced configs,
+parallel precompile, per-config timing (cold through ``timing``) and the disk cache. The search
+itself is ``search.ConfigSearch``, failure handling ``failures.CompileFailures``.
 """
 
 from __future__ import annotations
 
 import copy
-import hashlib
-import logging
 import json
-import math
-import os
-import traceback
-import random
+import logging
 import time
+import traceback
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from pathlib import Path
-
-import torch
-
 from typing import Dict, List
 
+import torch
 from triton.runtime._async_compile import AsyncCompileMode
-from triton.runtime.errors import OutOfResources
-from triton.tools.tensor_descriptor import TensorDescriptor
 from triton.runtime.autotuner import (
     Autotuner,
     Config,
     JITFunction,
     driver,
     get_cache_invalidating_env_vars,
-    get_cache_manager,
     knobs,
     triton_key,
 )
+from triton.runtime.errors import OutOfResources
+from triton.tools.tensor_descriptor import TensorDescriptor
 
-from .autotune_config import load_autotune_config
-from .bench import do_bench
+from .cache import TUNER_SOURCE_HASH, tune_once, tuner_cache
+from .config import load_autotune_config
+from .failures import CompileFailures
+from .search import ConfigSearch
+from .timing import do_bench
 
 HOST_TMA_DESCRIPTORS = (TensorDescriptor,)
 
 logger = logging.getLogger(__name__)
-
-# Include timing and tuner implementations alongside Triton's kernel-source hash.
-_TUNER_SOURCE_HASH = hashlib.sha256(
-    Path(__file__).read_bytes() + Path(__file__).with_name("bench.py").read_bytes()
-).hexdigest()
 
 # Host-execution counter (``call_count_path`` in FINEGRAINED_AUTOTUNE_CONFIG): every
 # BayesianAutotuner.run() call increments its kernel's tally, dumped to that path at exit.
@@ -88,7 +75,7 @@ if load_autotune_config().get("call_count_path"):
     atexit.register(_dump_call_counts)
 
 
-class BayesianAutotuner(Autotuner):
+class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
     """Drop-in replacement for ``triton.runtime.autotuner.Autotuner`` that
     benches ~``n_trials`` configs per key via TPE Bayesian optimization +
     coordinate-descent refinement, instead of the full grid."""
@@ -258,13 +245,6 @@ class BayesianAutotuner(Autotuner):
         except Exception:  # the bench records it
             return None
 
-    def known_failure(self, config, nargs) -> str | None:
-        """The memoized failure of ``config`` for the launch ``nargs`` (a compile error, or a shared-memory
-        overflow ``precompile`` measured), or None when it has none on record."""
-        return self._failed_compile_memo().get(
-            self._compile_signature(config, {k: v for k, v in nargs.items() if k not in ("grid", "warmup")})
-        )
-
     def _owns_timing(self) -> bool:
         """Whether this tuner may time on rotated cold weights: on CUDA, with no user ``do_bench`` or
         hooks (those keep Triton's stock timing)."""
@@ -280,17 +260,6 @@ class BayesianAutotuner(Autotuner):
         if s is None:
             s = self._dtype_str_cache[dtype] = str(dtype)
         return s
-
-    # substrings marking a COMPILE-stage failure — the only class safe to memoize on
-    # disk (a benching/CUDA error can be transient or sticky-context contamination;
-    # persisting one would permanently fence a healthy config for this source version)
-    _COMPILE_FAILURE_MARKS = (
-        "PassManager",
-        "CompilationError",
-        "MLIR",
-        "ConvertTritonGPUToLLVM",
-        "TritonGPUAccelerateMatmul",
-    )
 
     def _bench(self, *args, config, **meta):
         """Score any failing config as inf instead of raising — a compile failure is data
@@ -356,95 +325,6 @@ class BayesianAutotuner(Autotuner):
                 self._persist_failed_compile_memo()
             return [float("inf")] * 3
 
-    def _nonfinite_output(self, meta=None) -> str | None:
-        """Name of the first declared output arg holding NaN/inf after a bench, else None.
-        fp8 tensors byte-check the E4M3 NaN pattern (no ``isfinite`` kernel for fp8);
-        integer/packed outputs are skipped (every bit pattern is a value)."""
-        if not self.finite_check_args:
-            return None
-        nargs = {**(getattr(self, "nargs", None) or {}), **(meta or {})}
-        for name in self.finite_check_args:
-            v = nargs.get(name)
-            if not isinstance(v, torch.Tensor) or v.numel() == 0:
-                continue
-            if v.dtype == torch.float8_e4m3fn:
-                flat = v.reshape(-1).view(torch.uint8)
-                bad = bool(((flat & 0x7F) == 0x7F).any())
-            elif v.is_floating_point():
-                bad = bool((~v.reshape(-1).float().isfinite()).any())
-            else:
-                continue
-            if bad:
-                return name
-        return None
-
-    def _compile_signature(self, config, meta=None) -> str | None:
-        """Hash of the compile determinants for one config: the config itself plus the
-        constexpr argument VALUES and tensor argument dtypes from this launch (both feed
-        specialization — e.g. GATE flips arms, a uint8 A packs the loads). Source/env
-        live in the memo FILE's key, not here.
-
-        ``meta`` carries the launch kwargs: every constexpr is kwarg-passed at the call
-        sites, so ``self.nargs`` (positional-only) alone would hash GATE/format flags as
-        None and collide memo entries across arms."""
-        nargs = {**(getattr(self, "nargs", None) or {}), **(meta or {})}
-        if not nargs:
-            return None
-        fn = self.fn
-        while not isinstance(fn, JITFunction):
-            fn = fn.fn
-        parts = [str(sorted(config.all_kwargs().items()))]
-        for param in fn.params:
-            v = nargs.get(param.name)
-            if hasattr(v, "dtype"):
-                parts.append(f"{param.name}:{v.dtype}")
-            elif param.is_constexpr and isinstance(v, (bool, int, float, str, type(None))):
-                parts.append(f"{param.name}={v}")
-            elif isinstance(v, int) and not isinstance(v, bool):
-                # non-constexpr ints feed Triton's specialization (==1 / %16 divisibility),
-                # which is (shape, config)-dependent for WS lowering failures — hashing the
-                # bucket keeps one shape's PassManager failure from fencing every shape
-                parts.append(f"{param.name}:i{1 if v == 1 else (16 if v % 16 == 0 else 0)}")
-        return hashlib.sha256("-".join(parts).encode("utf-8")).hexdigest()
-
-    def _failed_compile_memo(self) -> dict:
-        """The per-(kernel source, backend, env) failed-compile dict, loaded from
-        Triton's on-disk cache once per autotuner instance."""
-        if getattr(self, "_failed_memo", None) is not None:
-            return self._failed_memo
-        try:
-            from triton.compiler.compiler import make_backend
-
-            fn = self.fn
-            while not isinstance(fn, JITFunction):
-                fn = fn.fn
-            group = hashlib.sha256(
-                "-".join(
-                    [
-                        triton_key(),
-                        make_backend(driver.active.get_current_target()).hash(),
-                        fn.cache_key,
-                        str(sorted(get_cache_invalidating_env_vars().items())),
-                    ]
-                ).encode("utf-8")
-            ).hexdigest()
-            self._failed_memo_cache = get_cache_manager(group)
-            self._failed_memo_file = f"{fn.__name__[:150]}.failed_compiles.json"
-            path = self._failed_memo_cache.get_file(self._failed_memo_file)
-            self._failed_memo = json.load(open(path)) if path else {}
-        except Exception:
-            self._failed_memo_cache = None
-            self._failed_memo = {}
-        return self._failed_memo
-
-    def _persist_failed_compile_memo(self):
-        if getattr(self, "_failed_memo_cache", None) is None:
-            return
-        try:
-            self._failed_memo_cache.put(json.dumps(self._failed_memo), self._failed_memo_file, binary=False)
-        except Exception:
-            pass  # persistence is best-effort; the in-memory memo still holds
-
     def _bench_rotating(self, *args, config, **meta):
         """Cold timing: one CUDA graph replays the launch over every argument set ``cold_banks``
         returns (built once per tune), each reading its inputs from beyond L2; the time is per call.
@@ -476,30 +356,6 @@ class BayesianAutotuner(Autotuner):
 
         timing = do_bench(run, quantiles=(0.5, 0.2, 0.8), cudagraph=True, rep=5)
         return [value / len(calls) for value in timing]
-
-    def _report_bench_failures(self):
-        """After every tune, report every UNIQUE failure — a failure is never silent:
-        inf-scoring keeps the search alive, but a human must see what broke (e.g. a code
-        change that kills one compute path would otherwise silently degrade into "the other
-        path wins"). Distinct errors are deduped with a count and an example config; the
-        JSONL autotune log has per-config detail."""
-        if not self._failures:
-            return
-        by_err = defaultdict(list)
-        for c, err in self._failures:
-            by_err[err].append(c)
-        for err, cfgs in by_err.items():
-            c = cfgs[0]
-            example = ", ".join(f"{k}={v}" for k, v in c.kwargs.items())
-            logger.warning(
-                "[autotune] %s: %d config(s) failed to compile/run — %s  (e.g. %s, w%d s%d)",
-                self.fn_name,
-                len(cfgs),
-                err,
-                example,
-                c.num_warps,
-                c.num_stages,
-            )
 
     def run(self, *args, **kwargs):
         # FP fusion on, also for kernels launched directly (see ``compat._FusedLaunch``)
@@ -644,328 +500,10 @@ class BayesianAutotuner(Autotuner):
         self.nargs = None
         return ret
 
-    def _search_signatures(self, configs: List[Config]):
-        signatures = []
-        for config in configs:
-            values = config.all_kwargs()
-            signature = {(name,): value for name, value in values.items() if name not in self._coupled_names}
-            for group in self.coupled_axes:
-                # a field some grid families leave at the kernel default (e.g. SWAP_AB) couples as None there
-                signature[group] = tuple(values.get(name) for name in group)
-            signatures.append(tuple(sorted(signature.items())))
-        return signatures
-
-    def _bayesian_search(self, configs: List[Config], args, kwargs, key) -> Config:
-        timings: Dict[int, float] = {}
-        sigs = self._search_signatures(configs)
-
-        def bench_idx(idx: int) -> float:
-            if idx in timings:
-                return timings[idx]
-            try:
-                ms = self._bench(*args, config=configs[idx], **kwargs)
-                if isinstance(ms, (tuple, list)):
-                    ms = ms[0]
-                timings[idx] = float(ms)
-            except Exception:
-                timings[idx] = float("inf")
-            self._log_result(key, configs[idx], timings[idx])
-            return timings[idx]
-
-        # Distinct values per config dimension, for the TPE's Laplace smoothing.
-        dim_vals: Dict = defaultdict(set)
-        for sig in sigs:
-            for d, v in sig:
-                dim_vals[d].add(v)
-
-        # Seed phase: one BASIN ANCHOR per (COMPUTE_MODE, SWAP_AB) group, the most recent
-        # cached key's best (warm start), then seeded-random fill. The anchors guarantee every
-        # categorical basin gets at least one real measurement — without them the TPE's
-        # per-dimension model can write off a whole axis it never saw succeed (two dsv4 tunes
-        # shipped 25-60% slow winners because their random seeds only sampled a basin's dead
-        # configs), and coordinate descent can't recover a winner two coupled flips away.
-        n_startup = min(self.n_trials, max(2, self.n_startup_trials))
-        anchors = self._basin_anchor_indices(configs) if self.basin_probes else []
-        order = list(range(len(configs)))
-        random.Random(0).shuffle(order)
-        warm_idx = self._warm_start_index(configs, key)
-        head = anchors + ([warm_idx] if warm_idx is not None else [])
-        order = list(dict.fromkeys(head + order))
-        for idx in order[: max(n_startup, len(head))]:
-            bench_idx(idx)
-
-        # TPE: split measured configs into good (top-gamma) / bad, build per-dimension value
-        # densities for each, and bench the unmeasured config maximizing log l(x) - log g(x)
-        # (Expected-Improvement proxy), updating the model after each measurement.
-        # inf (failed-to-compile) configs are EXCLUDED from the densities: a compile failure is
-        # evidence about that one joint shape (usually shared memory), not about its dimension
-        # values — counting them as "bad" buried SWAP_AB under a wall of BN=256 smem failures
-        # and made the tuner ship a 53µs winner while the 41µs swap config sat unbenched.
-        # They don't consume the trial budget either (n_trials = MEASURED configs; a failure
-        # stays in ``timings`` only as a skip-list entry) — the compile it burned is the one
-        # cost that can't be refunded here, which is what the smem/compile-guard pruners avoid.
-        warned_failures = False
-        while sum(1 for t in timings.values() if t != float("inf")) < self.n_trials:
-            # Failures don't consume the trial budget (above), which is right for a handful of
-            # smem/regs rejects but unbounded if a launch is broadly broken: the loop keeps
-            # picking, each pick costs an O(configs) TPE rescan, and the tune degenerates into a
-            # silent multi-hour spin instead of a diagnosable error. Cap the failures at the same
-            # budget as the measurements and fail loudly.
-            if not warned_failures and sum(1 for t in timings.values() if t == float("inf")) >= self.max_failures:
-                # Loud, once, and non-fatal. Aborting here would break tunes that DO find a winner
-                # after many rejects (mxfp4 W4A4 at a non-128 N burns >100), trading a silent
-                # inefficiency for a hard failure. Warning keeps the waste visible — this is how
-                # ~100 dead compiles per mx tune (an IndexError in load_act_mx's inline-quant arm)
-                # were found at all — without gating the kernel on a diagnostic.
-                warned_failures = True
-                self._report_bench_failures()
-                logger.warning(
-                    "[autotune] %s: %d config(s) scored inf before the trial budget was met "
-                    "(%d of them UNEXPECTED failures — the rest are deliberate guard rejections: "
-                    "OutOfResources and tl.static_assert fences, which stock inf's internally). "
-                    "The unexpected ones are dead compile time every tune, and a pruner gap "
-                    "worth closing.",
-                    self.fn_name,
-                    sum(1 for t in timings.values() if t == float("inf")),
-                    len(self._failures),
-                )
-            ranked = sorted((i for i, t in timings.items() if t != float("inf")), key=timings.get)
-            if not ranked:  # nothing compiled yet — keep seeding in shuffled order
-                nxt = next((i for i in order if i not in timings), None)
-                if nxt is None:
-                    break
-                bench_idx(nxt)
-                continue
-            n_good = max(1, round(self.gamma * len(ranked)))
-            good_c: Dict = defaultdict(lambda: defaultdict(int))
-            bad_c: Dict = defaultdict(lambda: defaultdict(int))
-            for j, i in enumerate(ranked):
-                tgt = good_c if j < n_good else bad_c
-                for d, v in sigs[i]:
-                    tgt[d][v] += 1
-            n_bad = len(ranked) - n_good
-            best_i, best_score = None, -math.inf
-            for i in range(len(configs)):
-                if i in timings:
-                    continue
-                score = 0.0
-                for d, v in sigs[i]:
-                    V = len(dim_vals[d])
-                    lp = (good_c[d][v] + 1.0) / (n_good + V)  # P(v | good), Laplace-smoothed
-                    gp = (bad_c[d][v] + 1.0) / (n_bad + V)  # P(v | bad)
-                    score += math.log(lp) - math.log(gp)
-                if score > best_score:
-                    best_score, best_i = score, i
-            if best_i is None:
-                break
-            bench_idx(best_i)
-
-        # Coordinate descent from the best config (of ``within``, the whole grid by default) until no neighbor
-        # improves. Where the pruners dropped a one-axis neighbor, the step lands on the nearest admitted config with
-        # the new value (fewest other axes changed, then nearest stage count): e.g. BK512 admits fewer stages than
-        # BK128, so a strict one-axis step stalled one move from a BK512 s3 winner (Qwen2.5 AWQ qkv M=64, 11.1
-        # vs 9.9 us).
-        stage_dim = next((d for d, _ in sigs[0] if d == ("num_stages",)), None) if sigs else None
-
-        def refine(within=None):
-            for _ in range(self.max_refine_iters):
-                best_idx = min((i for i in timings if within is None or i in within), key=timings.get)
-                best_sig = sigs[best_idx]
-                best_ms = timings[best_idx]
-                best_stages = dict(best_sig).get(stage_dim)
-                steps, nearest = set(), {}
-                for i, s in enumerate(sigs):
-                    if within is not None and i not in within:
-                        continue
-                    changed = [(d, b) for (d, a), (_, b) in zip(best_sig, s) if a != b]
-                    if len(changed) == 1:
-                        steps.add(i)
-                    elif len(changed) <= 3:
-                        rank = (len(changed), 0 if stage_dim is None else abs(dict(s)[stage_dim] - best_stages))
-                        for step in changed:
-                            if step[0] != stage_dim and (step not in nearest or rank < nearest[step][0]):
-                                nearest[step] = (rank, i)
-                exact = {next((d, b) for (d, a), (_, b) in zip(best_sig, sigs[i]) if a != b) for i in steps}
-                steps |= {i for step, (_, i) in nearest.items() if step not in exact}
-                improved = False
-                for i in sorted(steps):
-                    if i not in timings and bench_idx(i) < best_ms:
-                        improved = True
-                if not improved:
-                    break
-
-        refine()
-        # Pair step: descent stops where the winner is two coupled flips away and each flip alone is slower (Qwen3
-        # INT4 gate|up T=64 crowned BN=256 / 8 warps at 83 us over BN=128 / 4 warps at 67 us). Bench the two-axis
-        # neighbors whose new values both won somewhere, best first, then descend again from any winner.
-        if self.max_pair_trials:
-            best_by_value: Dict = defaultdict(lambda: float("inf"))
-            for i, t in timings.items():
-                for dv in sigs[i]:
-                    best_by_value[dv] = min(best_by_value[dv], t)
-            best_idx = min(timings, key=timings.get)
-            best_sig, best_ms = sigs[best_idx], timings[best_idx]
-            pairs = []
-            for i, s in enumerate(sigs):
-                if i in timings:
-                    continue
-                changed = [b for a, b in zip(best_sig, s) if a != b]
-                if len(changed) == 2:
-                    pairs.append((max(best_by_value[dv] for dv in changed), i))
-            pairs.sort()
-            improved = False
-            for _, i in pairs[: self.max_pair_trials]:
-                if bench_idx(i) < best_ms:
-                    improved = True
-            if improved:
-                refine()
-
-        # Branch refinement: descend inside every other declared path branch from its own best, since the search
-        # judges a branch by its few configs (Qwen2.5 AWQ qkv M=64: a 2.7 ms swapped anchor got SWAP_AB written off
-        # for a 12.0 us tile while a swapped 9.85 us tile sat one step from the branch's best).
-        if self.path_anchor_axes and self.max_refine_iters:
-            branch_of = [tuple(c.all_kwargs().get(k) for k in self.path_anchor_axes) for c in configs]
-            winner = branch_of[min(timings, key=timings.get)]
-            for branch in sorted({branch_of[i] for i, t in timings.items() if t != float("inf")} - {winner}, key=str):
-                refine({i for i, b in enumerate(branch_of) if b == branch})
-
-        # Crown RUNOFF: the search's single-shot timings carry enough noise to flip crowns
-        # between same-code tune rolls (gpt-oss prefill grouped rolled 1727-2150us on identical
-        # grids; the tuner's one RNG site is seeded, so noise is the only roll source). Re-time
-        # the top candidates back-to-back — same warmed process, adjacent in time, so they see
-        # the same clocks — and crown the winner of THAT comparison. Costs ~3 extra benches.
-        finite = sorted((t, i) for i, t in timings.items() if t != float("inf"))
-        finalists = list(timings)
-        if self.runoff and len(finite) > 1:
-            finalists = [i for _, i in finite[:3]]
-            for i in finalists:
-                timings.pop(i, None)
-                bench_idx(i)  # memoizing closure: re-benches and re-records the popped entry
-
-        self.configs_timings = {configs[i]: t for i, t in timings.items()}
-        # Other candidates still carry search-time samples, not comparable runoff measurements.
-        best = min(finalists, key=timings.get)
-        if timings[best] == float("inf"):
-            # crowning an arbitrary broken config would persist it as `best` on disk and
-            # every later healthy process would replay it without re-tuning — the exact
-            # sticky-contaminated-context scenario inf-forgiveness exists to survive
-            self._report_bench_failures()
-            raise RuntimeError(
-                f"[bayesian-autotune] {self.fn_name}: every final candidate failed "
-                "— nothing correct to crown or persist; the context may "
-                "be trap-contaminated (retry in a fresh process) or the grid is broken "
-                "for this launch (see the failure report above)."
-            )
-        return configs[best]
-
-    def _log_result(self, key, config: Config, ms: float):
-        """Append one ``(key, config, ms)`` record as JSONL for offline analysis —
-        e.g. pruning configs that are consistently far off the per-key best. ``inf`` ms
-        marks a config that failed to compile/run (out of resources, etc.)."""
-        if not self.log_path:
-            return
-        try:
-            rec = {
-                "timestamp": time.time(),
-                "fn_name": getattr(self.fn, "__name__", str(self.fn)),
-                "key": list(key),
-                "kwargs": config.kwargs,
-                "num_warps": config.num_warps,
-                "num_stages": config.num_stages,
-                "ms": ms,
-            }
-            with open(self.log_path, "a") as f:
-                f.write(json.dumps(rec, default=str) + "\n")
-        except Exception:
-            pass
-
-    def _basin_anchor_indices(self, configs: List[Config]) -> List[int]:
-        """Interior representatives of categorical basins, plus a wide output tile
-        per declared compute path. All anchors come from the pruned grid."""
-        # Basin axes are DERIVED, not declared: a config kwarg with string or boolean
-        # values is a branch axis (different code path — compute mode, operand swap,
-        # warp specialization), which partitions the grid into disjoint performance
-        # basins. Numeric kwargs (tiles/warps/stages) are ordinal — the TPE's densities
-        # and coordinate descent handle those.
-        basin_axes = sorted({k for c in configs for k, v in c.kwargs.items() if isinstance(v, (bool, str))})
-        if not basin_axes:
-            return []
-
-        # A basin = the compute-path axes (constexprs selecting different compiled code).
-        groups: Dict = {}
-        for i, c in enumerate(configs):
-            basin = tuple(c.kwargs.get(k) for k in basin_axes)
-            groups.setdefault(basin, []).append(i)
-
-        if len(groups) <= 1:
-            return []
-
-        anchors = []
-        coarse_seen = set()
-        coarse_axes = [k for k in self.path_anchor_axes if k in basin_axes]
-        for basin, idxs in groups.items():
-            # Choose the middle of every ordinal axis together. Lexicographic sorting
-            # ignores M and can put the "median" at extreme K/warps/stages. Each axis is
-            # scored by its value's rank normalized to [0, 1], so axes with many values
-            # do not outweigh axes with few; the anchor is the config closest to 0.5 on
-            # all of them (smallest squared distance), i.e. the basin's interior.
-            values = [configs[i].all_kwargs() for i in idxs]
-            # only the axes every config of the basin carries: a grid concatenated from several
-            # generators can leave an axis (e.g. K_SLICES) off the configs of the others
-            shared = set(values[0]).intersection(*values[1:])
-            axes = {
-                k: sorted({v[k] for v in values})
-                for k, value in values[0].items()
-                if k in shared and isinstance(value, (int, float)) and not isinstance(value, bool)
-            }
-
-            def distance(i):
-                args = configs[i].all_kwargs()
-                return sum(
-                    (options.index(args[k]) / max(1, len(options) - 1) - 0.5) ** 2 for k, options in axes.items()
-                )
-
-            anchors.append(min(idxs, key=distance))
-            if not self.path_anchor_axes:
-                continue
-            coarse = tuple(basin[basin_axes.index(k)] for k in coarse_axes)
-            if coarse not in coarse_seen:
-                coarse_seen.add(coarse)
-                # The existing wide-tile anchor protects coupled output-tile ridges,
-                # with interior contraction/warps/stages rather than their largest corner.
-
-                def wide_order(i):
-                    # largest output tile first; interior on the other axes breaks ties
-                    kwargs = configs[i].kwargs
-                    return -kwargs.get("BLOCK_SIZE_M", 1) * kwargs.get("BLOCK_SIZE_N", 1), distance(i)
-
-                wide = min(idxs, key=wide_order)
-                if wide != anchors[-1]:
-                    anchors.append(wide)
-        return anchors
-
-    def _warm_start_index(self, configs: List[Config], key=None):
-        """Return the index in ``configs`` matching the best config of the cached key closest to
-        ``key`` — the most equal positions, the most recent on a tie — or ``None`` if no prior tune
-        or no match in the current pruned list. A variant of a tuned call (the same GEMM without its
-        gather, say) then starts from that call's winner rather than whatever was tuned last."""
-        if not self.cache:
-            return None
-        cached = list(self.cache.items())  # insertion order: last entry = most recent tune
-
-        def closeness(i):
-            return (sum(a == b for a, b in zip(cached[i][0], key or ())), i)
-
-        prev_kwargs = cached[max(range(len(cached)), key=closeness)][1].all_kwargs()
-        for i, c in enumerate(configs):
-            if c.all_kwargs() == prev_kwargs:
-                return i
-        return None
-
     def check_disk_cache(self, tuning_key, configs, bench_fn):
-        """Persist the tuned best config to Triton's on-disk cache so a later run (or process)
+        """Persist the tuned best config in the tuner cache (``cache.tuner_cache``) so a later run (or process)
         skips the whole minutes-long search+compile — most of which is Triton codegen, not
-        benching. Keyed exactly like Triton's own autotune cache (triton version + backend +
+        benching. Keyed like Triton's own autotune cache (triton version + backend +
         kernel/tuner source hashes + invalidating env + key + the full config grid), so any
         of those changing re-tunes.
 
@@ -983,11 +521,11 @@ class BayesianAutotuner(Autotuner):
         while not isinstance(fn, JITFunction):
             fn = fn.fn
         env_vars = get_cache_invalidating_env_vars()
-        cache_key = [
+        cache = tuner_cache(
             triton_key(),
             make_backend(driver.active.get_current_target()).hash(),
             fn.cache_key,
-            _TUNER_SOURCE_HASH,
+            TUNER_SOURCE_HASH,
             str(sorted(env_vars.items())),
             # Key NAMES and the search budget are determinants too: tuning_key holds
             # values only (renaming a key or swapping two same-typed keys would collide),
@@ -999,129 +537,55 @@ class BayesianAutotuner(Autotuner):
             f"max_pair_trials={self.max_pair_trials},"
             f"coupled_axes={self.coupled_axes},cold_banks={self.cold_banks is not None}",
             str(tuning_key),
-        ] + [str(c) for c in configs]  # str(Config) is pre_hook-free and process-stable
-        cache_key = hashlib.sha256("-".join(cache_key).encode("utf-8")).hexdigest()
-        cache = get_cache_manager(cache_key)
+            *(str(c) for c in configs),  # str(Config) is pre_hook-free and process-stable
+        )
         file_name = f"{fn.__name__[:150]}.bayes_autotune.json"
-        keylog = self.key_log_path
-        if keylog:
-            with open(keylog, "a") as f:
-                f.write(
-                    json.dumps(
-                        {
-                            "fn": fn.__name__,
-                            "hit": cache.get_file(file_name) is not None,
-                            "tuning_key": str(tuning_key),
-                            "keys": str(self.keys),
-                            "n_configs": len(configs),
-                            "env": str(sorted(env_vars.items())),
-                            "fn_cache_key": fn.cache_key[:16],
-                            "hash": cache_key[:16],
-                        }
-                    )
-                    + "\n"
-                )
+        if self.key_log_path:
+            with open(self.key_log_path, "a") as f:
+                record = {
+                    "fn": fn.__name__,
+                    "hit": cache.get_file(file_name) is not None,
+                    "tuning_key": str(tuning_key),
+                    "keys": str(self.keys),
+                    "n_configs": len(configs),
+                    "env": str(sorted(env_vars.items())),
+                    "fn_cache_key": fn.cache_key[:16],
+                    "cache_dir": cache.cache_dir,
+                }
+                f.write(json.dumps(record) + "\n")
 
         # signature -> live Config (carries the pre_hook); used to re-match the cached winner
         by_sig = {tuple(sorted(c.all_kwargs().items())): c for c in configs}
 
-        def load_crown() -> bool:
+        def load_crown():
             path = cache.get_file(file_name)
             if not path:
-                return False
+                return None
             try:
                 with open(path) as f:
                     data = json.load(f)
                 best = by_sig.get(tuple(sorted(data["best"].items())))
                 if best is None:
-                    return False
+                    return None
                 self.cache[tuning_key] = best
                 self.configs_timings = {
                     by_sig[s]: t for kw, t in data["timings"] for s in (tuple(sorted(kw.items())),) if s in by_sig
                 }
                 return True
             except Exception:
-                return False  # corrupt/stale cache file → re-tune
+                return None  # corrupt/stale cache file → re-tune
 
-        if load_crown():
-            return True
-
-        # Cross-process tuning lock. Without it, TP/EP ranks sharing this cache dir all tune the
-        # same key CONCURRENTLY and each crowns its own winner: the search is seeded-random and
-        # near-ties break on measurement noise, so ranks end up on different tiles, round
-        # differently, and greedy decoding turns that into different tokens (measured: an 8-rank
-        # MXFP8 run where 3 ranks emitted a different token). Serializing means one rank tunes and
-        # the rest read the same crown — identical configs, and ~world_size less tuning wall-clock.
-        # Best-effort: any lock failure falls through to tuning locally (correct, just redundant).
-        with _tuning_lock(cache, file_name):
-            if load_crown():  # another rank tuned this key while we waited
-                return True
+        def tune():
             bench_fn()
             if self._tmp_cold_banks is not None and not self._tmp_cold_banks[1]:
-                return False
-            # publish INSIDE the lock: a rank released to an empty cache would tune again
-            try:
-                cache.put(
-                    json.dumps(
-                        {
-                            "best": self.cache[tuning_key].all_kwargs(),
-                            "timings": [(c.all_kwargs(), t) for c, t in self.configs_timings.items()],
-                        }
-                    ),
-                    file_name,
-                    binary=False,
-                )
-            except Exception:
-                pass
-        return False
+                return False, None  # partly warm timing: not stored
+            best = self.cache[tuning_key].all_kwargs()
+            return False, {"best": best, "timings": [(c.all_kwargs(), t) for c, t in self.configs_timings.items()]}
 
-
-@contextmanager
-def _tuning_lock(cache, file_name: str):
-    """Serialize tuning of ONE key across every process sharing the Triton cache directory.
-
-    Held while a key is tuned and its crown published, so concurrent TP/EP ranks converge on the
-    same config instead of each crowning its own (see ``check_disk_cache``). Advisory ``flock`` on
-    a sidecar file next to the crown; entirely best-effort — no cache dir, no ``fcntl``, or a lock
-    that cannot be taken within ``lock_timeout`` seconds (FINEGRAINED_AUTOTUNE_CONFIG; default 30 min, since the holder
-    is doing a real tune) all fall through to tuning locally. Losing the lock costs redundant work,
-    never correctness."""
-    lock_file = None
-    try:
-        import fcntl
-
-        cache_dir = getattr(cache, "cache_dir", None)
-        if cache_dir:
-            os.makedirs(cache_dir, exist_ok=True)
-            deadline = time.time() + load_autotune_config().get("lock_timeout", 1800.0)
-            lock_file = open(os.path.join(cache_dir, f"{file_name}.lock"), "w")
-            while True:
-                try:
-                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.time() > deadline:
-                        logger.warning(
-                            "[autotune] %s: tuning lock held elsewhere for >%.0fs — tuning locally",
-                            file_name,
-                            time.time() - (deadline - 1800),
-                        )
-                        lock_file.close()
-                        lock_file = None
-                        break
-                    time.sleep(1.0)
-    except Exception:
-        lock_file = None
-    try:
-        yield
-    finally:
-        if lock_file is not None:
-            try:
-                import fcntl
-
-                fcntl.flock(lock_file, fcntl.LOCK_UN)
-            finally:
-                lock_file.close()
+        # One rank tunes a key and the others load its crown (``tune_once``): concurrent TP/EP ranks would each crown
+        # their own near-tie winner, round differently, and greedy decoding turns that into different tokens
+        # (measured: an 8-rank MXFP8 run where 3 ranks emitted a different token).
+        return tune_once(cache, file_name, load_crown, tune)
 
 
 def bayesian_autotune(
@@ -1168,7 +632,7 @@ def bayesian_autotune(
                               refinement, including Config fields such as num_stages
     cold_banks:               ``nargs -> ([launch args, ...], complete)``: argument sets that together
                               read more than L2, timed as one CUDA graph per candidate so each call
-                              runs cold (e.g. ``bench.gemm_cold_banks``); an incomplete rotation is
+                              runs cold (e.g. ``timing.gemm_cold_banks``); an incomplete rotation is
                               still timed this way but its crown is not cached
     max_failures:             abort the tune once this many configs fail to compile/run before
                               the measured budget is met (default n_trials; runtime override

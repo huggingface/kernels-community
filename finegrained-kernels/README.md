@@ -191,7 +191,7 @@ that fence compiler bugs and can't-win regions per (arch, format), and failed-co
 
 > [!NOTE]
 > Kernels are tuned on cold weights, as in a model where each layer's weights come from HBM. A
-> kernel declaring `cold_banks` (the forward GEMMs, through `bench.gemm_cold_banks`) is timed in a
+> kernel declaring `cold_banks` (the forward GEMMs, through `autotune.timing.gemm_cold_banks`) is timed in a
 > CUDA graph that cycles through more than twice L2 of distinct weights: a routed call is rerouted
 > to other experts of its stack, a dense weight is copied. When memory runs short, the tune runs
 > partly warm and its result is not cached. Other kernels, non-CUDA devices and user timing hooks
@@ -209,9 +209,16 @@ Unknown modes or keys raise. Keys are the tuner's options:
 - `runoff`: remeasure the finalists before crowning one (default `true`).
 - `basin_probes`: measure one anchor per categorical basin before the TPE (default `true`).
 - `max_refine_iters`: coordinate-refinement iterations (default `5`; `0` disables it).
+- `max_pair_trials`: two-axis neighbors of the winner measured after the refinement (default `24`;
+  `0` disables it).
 - `log_path`: append every measured config's timing as JSONL.
-- `rotate_weights`: rotate weight banks so tuning sees cold weights (default `true`);
-  `false` times warm graph replay instead. The two keep separate on-disk tuning results.
+- `compile_workers`: threads compiling a tune's configs ahead of timing (default `0`: compile on first
+  launch).
+- `force`: restrict tuning to configs with these values, e.g. `{"num_ctas": 2}` for every kernel (axes a
+  kernel lacks are ignored), or `{"<kernel name>": {...}}` for one kernel; `{"<function name>": "<path>"}`
+  pins a path tuner choice.
+- `cache_dir`: where tuned results are stored (default: Triton's cache directory, `TRITON_CACHE_DIR` or
+  `~/.triton/cache`, one hash-named directory per tuning key next to the compiled kernels).
 - Debugging: `key_log_path` (tune-cache key decisions), `call_count_path` (per-kernel host launch
   counts, written at exit), `tracebacks` (full failure tracebacks), `lock_timeout` (seconds to wait
   for another rank's tune, default `1800`).

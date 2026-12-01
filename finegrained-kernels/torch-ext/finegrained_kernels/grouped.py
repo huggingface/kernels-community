@@ -22,9 +22,9 @@ import triton.language as tl
 
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from .bayesian_autotuner import bayesian_autotune
+from .autotune import bayesian_autotune
 from ._ops import add_op_namespace_prefix
-from .bench import gemm_cold_banks
+from .autotune.timing import gemm_cold_banks
 from .compat import (
     FP8_DTYPE,
     NIBBLES_PER_BYTE,

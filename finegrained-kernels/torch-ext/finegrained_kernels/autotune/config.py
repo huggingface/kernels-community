@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``FINEGRAINED_AUTOTUNE_CONFIG``: the one runtime control over every tuned kernel.
+"""``FINEGRAINED_AUTOTUNE_CONFIG``: the one runtime control over both tuners.
 
 Its value is a mode name (``fast``), inline JSON, or a path to a JSON file. JSON keys are the
-tuner's own options; ``"mode"`` there applies a preset whose keys explicit ones override.
+tuners' options (documented in the README); ``"mode"`` there applies a preset whose keys explicit ones override.
 
-The tuner reads this when each kernel is decorated, i.e. when the package is imported.
+The tuners read this when each kernel or function is decorated, i.e. when the package is imported.
 """
 
 import json
@@ -26,8 +26,6 @@ from pathlib import Path
 
 ENV_VAR = "FINEGRAINED_AUTOTUNE_CONFIG"
 
-# Tuner kwargs by name, plus the debugging outputs (``key_log_path``, ``call_count_path``,
-# ``tracebacks``) and the cross-rank tune lock wait.
 KEYS = {
     "n_trials": int,
     "strict": bool,
@@ -41,10 +39,8 @@ KEYS = {
     "tracebacks": bool,
     "lock_timeout": float,
     "compile_workers": int,
-    # restrict tuning to configs with these values: {"num_ctas": 2, "PIPELINE": "tile_loop"} for every kernel
-    # (axes a kernel does not have are ignored), or {"<kernel name>": {...}} for one kernel
-    # {"<function name>": "<path>"} pins a path_autotune choice (e.g. {"int_weight_only_matmul_2d": "offline_dequant"})
     "force": dict,
+    "cache_dir": str,
 }
 
 MODES = {

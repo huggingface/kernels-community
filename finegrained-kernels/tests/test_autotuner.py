@@ -31,14 +31,14 @@ import triton.language as tl
 
 from utils import finegrained_kernels, internals, make_weights, TEST_DEVICE  # type: ignore
 
-bayesian_autotune = internals.bayesian_autotuner.bayesian_autotune
+bayesian_autotune = internals.bayesian.bayesian_autotune
 is_sm10x = internals.compat.is_sm10x
 block_within_dim_pruner = internals.pruners.block_within_dim_pruner
 mx_config_pruner = internals.pruners.mx_config_pruner
-gemm_cold_banks = internals.bench.gemm_cold_banks
-routed_banks = internals.bench.routed_banks
-active_experts = internals.bench.active_experts
-path_autotune = internals.path_autotuner.path_autotune
+gemm_cold_banks = internals.timing.gemm_cold_banks
+routed_banks = internals.timing.routed_banks
+active_experts = internals.timing.active_experts
+path_autotune = internals.path.path_autotune
 
 
 @pytest.fixture
@@ -212,7 +212,7 @@ def test_autotuner_survives_and_reports_failing_configs(caplog, full_search):
 
     x = torch.randn(64, device=TEST_DEVICE)
     y = torch.empty_like(x)
-    with caplog.at_level(logging.WARNING, logger=internals.bayesian_autotuner.__name__):
+    with caplog.at_level(logging.WARNING, logger=internals.bayesian.__package__):
         _copy_kernel[(1,)](x, y, 64)
     torch.accelerator.synchronize()
     assert torch.equal(x, y)  # the good config won
@@ -292,14 +292,14 @@ def test_cold_banks_reroute_inside_copies(monkeypatch):
     Without memory for copies the rotation shrinks and reports itself incomplete."""
     weight = torch.zeros(8, 16, 16, device=TEST_DEVICE)
     nargs = {"B": weight, "ExpertIds": torch.tensor([0, 1, 1, -1], device=TEST_DEVICE, dtype=torch.int32), "N": 16}
-    monkeypatch.setattr(internals.bench, "rotation_count", lambda active_bytes, device: 10)
+    monkeypatch.setattr(internals.timing, "rotation_count", lambda active_bytes, device: 10)
     banks, complete = gemm_cold_banks(nargs)
     assert complete and len(banks) == 10
     assert len({bank["B"].data_ptr() for bank in banks}) == 3  # 4 rerouted banks per stack, 3 stacks
     assert all(bank.keys() == nargs.keys() and bank["N"] is nargs["N"] for bank in banks)
     assert len({tuple(bank["ExpertIds"].tolist()) + (bank["B"].data_ptr(),) for bank in banks}) == 10
 
-    monkeypatch.setattr(internals.bench, "free_device_bytes", lambda device: 0)
+    monkeypatch.setattr(internals.timing, "free_device_bytes", lambda device: 0)
     banks, complete = gemm_cold_banks(nargs)
     assert not complete and len(banks) == 4 and all(bank["B"] is weight for bank in banks)
 
@@ -311,7 +311,7 @@ def test_rotating_weights_are_reused_and_released(monkeypatch, n_trials, full_se
     """Cold graph tuning reuses identical banks across configs and frees them after the search."""
     weight = torch.randn(256, device=TEST_DEVICE)
     output = torch.empty_like(weight)
-    monkeypatch.setattr(internals.bench, "rotation_count", lambda active_bytes, device: 3)
+    monkeypatch.setattr(internals.timing, "rotation_count", lambda active_bytes, device: 3)
     pointers, references = {}, {}
 
     def observe(arguments):
@@ -425,7 +425,7 @@ def test_compile_failures_are_memoized_across_keys(caplog, full_search):
             offs = offs + tl.arange(0, 3)  # non-power-of-2 arange -> CompilationError
         tl.store(Y + offs, tl.load(X + offs, mask=offs < N), mask=offs < N)
 
-    with caplog.at_level(logging.WARNING, logger=internals.bayesian_autotuner.__name__):
+    with caplog.at_level(logging.WARNING, logger=internals.bayesian.__package__):
         for n in (32, 64):  # two shapes -> two tuning keys, same compile signature
             x = torch.randn(n, device=TEST_DEVICE)
             y = torch.empty_like(x)
@@ -559,9 +559,11 @@ def _matmul_chain(x, rounds):
 
 
 @pytest.mark.kernels_ci
-def test_path_tuner_takes_and_keeps_the_faster_path():
+def test_path_tuner_takes_and_keeps_the_faster_path(monkeypatch, tmp_path):
     """A size-threshold branch turned into a measured choice: an untuned key times every offered path and keeps the
-    faster one; later calls take it without timing again, and a single offered path needs no timing."""
+    faster one, stored under ``cache_dir``; later calls take it without timing again, and a single offered path needs
+    no timing."""
+    monkeypatch.setenv("FINEGRAINED_AUTOTUNE_CONFIG", json.dumps({"cache_dir": str(tmp_path)}))
     taken = []
 
     @path_autotune(("slow", "fast"))
@@ -573,6 +575,7 @@ def test_path_tuner_takes_and_keeps_the_faster_path():
     x = torch.randn(1024, 1024, device=TEST_DEVICE) / 32
     chain(x)
     assert chain.paths.cache == {(1024, "slow", "fast"): "fast"}
+    assert [path.name for path in tmp_path.glob("*/*.json")] == ["chain.path_autotune.json"]
     taken.clear()
     chain(x)
     chain(x, offered=("slow",))

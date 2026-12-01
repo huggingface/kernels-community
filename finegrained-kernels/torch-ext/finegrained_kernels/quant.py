@@ -17,7 +17,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
-from .bayesian_autotuner import bayesian_autotune
+from .autotune import bayesian_autotune
 from .formats import global_scale_stride, is_per_expert_global
 from ._ops import add_op_namespace_prefix
 from .compat import (

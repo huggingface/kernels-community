@@ -45,7 +45,7 @@ from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
 from .grouped import matmul_grouped
 from .batched import GATE_UNSTACK_MAX_S, matmul_batched
-from .bayesian_autotuner import bayesian_autotune
+from .autotune import bayesian_autotune
 from ._ops import add_op_namespace_prefix
 from .compat import (
     MX_SCALE_GROUP_K,

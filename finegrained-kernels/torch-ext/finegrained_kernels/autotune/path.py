@@ -24,44 +24,14 @@ import logging
 from pathlib import Path
 
 import torch
-from triton.runtime.autotuner import get_cache_invalidating_env_vars, get_cache_manager, triton_key
+from triton.runtime.autotuner import get_cache_invalidating_env_vars, triton_key
 
-from .autotune_config import load_autotune_config
-from .bayesian_autotuner import _TUNER_SOURCE_HASH, _tuning_lock
-from .bench import do_bench, free_device_bytes, rotation_count
-from .compat import launches_skipped
+from ..compat import launches_skipped
+from .cache import TUNER_SOURCE_HASH, tune_once, tuner_cache
+from .config import load_autotune_config
+from .timing import call_cold_banks, do_bench
 
 logger = logging.getLogger(__name__)
-
-# The timing and lock implementations alongside this file's own.
-_PATH_TUNER_SOURCE_HASH = hashlib.sha256(Path(__file__).read_bytes() + _TUNER_SOURCE_HASH.encode()).hexdigest()
-
-
-def _cold_banks(args, kwargs, min_bytes=1 << 20):
-    """The call's arguments plus fresh copies of its large tensors (weights, and activations at prefill), enough
-    that one pass over them reads more than twice L2 (``rotation_count``), within half the free memory: a path is
-    timed reading its operands from memory, as a model step does, not from the L2 a replayed single call leaves
-    warm. A call whose operands already exceed that (a MoE weight stack) is timed as it is."""
-    tensors = {
-        id(t): t
-        for t in (*args, *kwargs.values())
-        if isinstance(t, torch.Tensor) and t.is_cuda and t.untyped_storage().nbytes() >= min_bytes
-    }
-    if not tensors:
-        return [(args, kwargs)]
-    nbytes = sum(t.untyped_storage().nbytes() for t in tensors.values())
-    device = next(iter(tensors.values())).device
-    count = min(rotation_count(nbytes, device), max(1, free_device_bytes(device) // 2 // nbytes + 1))
-
-    def bank():
-        copies = {key: t.clone() for key, t in tensors.items()}
-
-        def swap(v):
-            return copies.get(id(v), v) if isinstance(v, torch.Tensor) else v
-
-        return tuple(swap(a) for a in args), {k: swap(v) for k, v in kwargs.items()}
-
-    return [(args, kwargs)] + [bank() for _ in range(count - 1)]
 
 
 def _run_banks(run, path, banks):
@@ -85,12 +55,16 @@ class PathAutotuner:
         assert self.forced is None or self.forced in self.paths, (
             f"force {self.name}={self.forced!r}: not one of {self.paths}"
         )
-        self._call = contextvars.ContextVar(f"{self.name}_call", default=None)  # the arguments of the running call
-        self._pinned = contextvars.ContextVar(f"{self.name}_pinned", default=None)  # the path being timed
-        self._tuning = contextvars.ContextVar(f"{self.name}_tuning", default=False)  # inside a timing run
-        # the path bodies decide the timings: their source keys the disk cache along with the tuner's
+
+        # per call (one per thread or task): the running call's arguments, the path being timed, and whether this is
+        # a timing run
+        self._call = contextvars.ContextVar(f"{self.name}_call", default=None)
+        self._pinned = contextvars.ContextVar(f"{self.name}_pinned", default=None)
+        self._tuning = contextvars.ContextVar(f"{self.name}_tuning", default=False)
+
+        # the path bodies decide the timings: their source keys the disk cache along with the tuners'
         self._source_hash = hashlib.sha256(
-            (inspect.getsource(inspect.unwrap(fn)) + _PATH_TUNER_SOURCE_HASH).encode("utf-8")
+            (inspect.getsource(inspect.unwrap(fn)) + TUNER_SOURCE_HASH).encode("utf-8")
         ).hexdigest()
 
     def __call__(self, *args, **kwargs):
@@ -112,14 +86,17 @@ class PathAutotuner:
             return offered[0]
         if self.forced in offered:
             return self.forced
+
         key = key + offered
         if torch.compiler.is_compiling():  # a traced caller (e.g. a MoE forward): the tuned decision or the default
             if any(isinstance(k, torch.SymInt) for k in key):  # a dynamic dim has no tuned decision (nor a hash)
                 return offered[0]
             return self.cache.get(key, offered[0])
+
         pinned = self._pinned.get()
         if pinned in offered:  # the decision being timed; another decision of the call resolves as usual
             return pinned
+
         path = self.cache.get(key)
         if path is None:
             if launches_skipped() or torch.cuda.is_current_stream_capturing() or self._tuning.get():
@@ -137,18 +114,14 @@ class PathAutotuner:
 
     def _tune(self, key, offered):
         args, kwargs = self._call.get()
-        cache_key = hashlib.sha256(
-            "-".join(
-                [
-                    triton_key(),
-                    self._source_hash,
-                    str(sorted(get_cache_invalidating_env_vars().items())),
-                    torch.cuda.get_device_name(),
-                    str(key),
-                ]
-            ).encode("utf-8")
-        ).hexdigest()
-        cache = get_cache_manager(cache_key)
+        # keyed by the function's source (``_source_hash``): two functions share a file only with identical code
+        cache = tuner_cache(
+            triton_key(),
+            self._source_hash,
+            str(sorted(get_cache_invalidating_env_vars().items())),
+            torch.cuda.get_device_name(),
+            str(key),
+        )
         file_name = f"{self.name[:150]}.path_autotune.json"
 
         def load():
@@ -159,33 +132,26 @@ class PathAutotuner:
                 return None  # corrupt or stale: tune again
             return best if best in offered else None
 
-        best = load()
-        if best is not None:
-            return best
-        with _tuning_lock(cache, file_name):
-            best = load()  # another rank tuned this key while we waited
-            if best is not None:
-                return best
+        def tune():
+            banks = call_cold_banks(args, kwargs)
             timings = {}
-            banks = _cold_banks(args, kwargs)
             for path in offered:
                 self._run(path, args, kwargs)  # tunes the path's own kernels before it is timed
+
                 # - graph replay: eager timing at decode sizes measures host dispatch (FP8 rowwise N=7168 K=5120 M=1,
                 #   B200: cuBLAS 62 vs Triton 102 us eager, 11.8 vs 8.7 us replayed);
                 # - cold operand copies: one replayed call keeps a 50 MB FP8 weight in L2 (Mistral-4 qkv M=1: Triton
                 #   9.4 vs cuBLAS 11.6 us warm, 15.1 vs 14.0 cold)
-                timings[path] = do_bench(
-                    functools.partial(_run_banks, self._run, path, banks), quantiles=(0.5,), cudagraph=True, rep=100
-                ) / len(banks)
+                step = functools.partial(_run_banks, self._run, path, banks)
+                timings[path] = do_bench(step, quantiles=(0.5,), cudagraph=True, rep=100) / len(banks)
+
             best = min(timings, key=timings.get)
             logger.info(
                 "[autotune] %s %s: %s -> %s", self.name, key, {p: f"{t * 1e3:.1f}us" for p, t in timings.items()}, best
             )
-            try:
-                cache.put(json.dumps({"best": best, "timings_ms": timings}), file_name, binary=False)
-            except Exception as e:
-                logger.warning("[autotune] %s %s: could not cache the path choice: %s", self.name, key, e)
-        return best
+            return best, {"best": best, "timings_ms": timings}
+
+        return tune_once(cache, file_name, load, tune)
 
 
 def path_autotune(paths):
