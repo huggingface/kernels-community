@@ -23,10 +23,10 @@ Peak memory of one forward and backward at Inkling 2's size (8 heads of 128 chan
 
 | tokens | PyTorch | this kernel | saving |
 |---|---|---|---|
-| 2k | 136 MiB | 25 MiB | 5.4x |
-| 8k | 544 MiB | 101 MiB | 5.4x |
-| 32k | 2,176 MiB | 438 MiB | 5.0x |
-| 128k | 8,704 MiB | 1,680 MiB | 5.2x |
+| 2k | 176 MiB | 17 MiB | 10.2x |
+| 8k | 544 MiB | 69 MiB | 7.9x |
+| 32k | 2,176 MiB | 404 MiB | 5.4x |
+| 128k | 8,704 MiB | 1,232 MiB | 7.1x |
 
 That's per call, and Inkling 2 makes two (keys and values) in every full-attention layer.
 
