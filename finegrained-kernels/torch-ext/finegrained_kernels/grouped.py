@@ -182,8 +182,10 @@ def _mx_grouped_configs():
         pre_hook=grouped_mx_pre_hook,
         warp_spec=True,  # dot_scaled+WS+TMA compiles+wins on a clean context (was a num_warps=2 misread)
     )  # prefill: no scalar branch; TMA descriptor vs pointer loads on both operands
+
     for config in configs:
         config.kwargs["PIPELINE"] = "k_loop"
+
     seeds = (
         [
             c
@@ -199,8 +201,10 @@ def _mx_grouped_configs():
         if is_sm10x()
         else []
     )
+
     for config in configs:
         config.kwargs["SWAP_AB"] = False
+
     # BK=512 halves the swapped tile's K steps: GLM-5.2 NVFP4 T=64 (E256 H6144 I2048) 762 -> 713 us at 2 stages.
     # No warp-specialized swapped tile: they fail TritonGPU lowering (PassManager::run failed, Triton 3.9).
     swapped = (
@@ -1725,9 +1729,11 @@ def _full_precision_grouped_configs():
     rows on the tcgen05 M side and a 16-128-row token tile on N, for experts holding a few dozen rows
     (``grouped_swap_scope_pruner``)."""
     configs = _grouped_dot_configs()
+
     for config in configs:
         config.kwargs["PIPELINE"] = "k_loop"
         config.kwargs["SWAP_AB"] = False
+
     if is_sm10x():
         seeds = [
             c
@@ -1774,6 +1780,7 @@ def _full_precision_grouped_configs():
             and c.kwargs["PIPELINE"] == "k_loop"
             and not c.kwargs["SWAP_AB"]
         )
+
     return configs
 
 

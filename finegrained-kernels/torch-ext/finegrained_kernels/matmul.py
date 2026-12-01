@@ -2853,29 +2853,42 @@ def _torch_scaled_mm_2d_block(A, B, Bs, block_size, out_dtype, paths):
       swizzled group-32 slots, the weight's ``128 x 128`` grid expands to one row per weight row), bit-identical;
       DeepSeek-V4 qkv prefill (B200, M=8192 N=12288 K=4096) GEMM 489 -> 288 us. Blackwell has no cuBLAS fp32-scale
       block GEMM."""
+
     if os.environ.get("FINEGRAINED_DISABLE_SCALED_MM"):
         return _smm_reject("env-disabled")
+
     if not (is_sm10x() or is_sm90()):
         return _smm_reject("arch")
+
     if not (hasattr(torch.nn.functional, "scaled_mm") and hasattr(torch.nn.functional, "ScalingType")):
         return _smm_reject("no-F.scaled_mm")
+
     bs_u8 = ue8m0_as_uint8(Bs)
+
     if is_sm10x() and bs_u8.dtype != torch.uint8:
         return _smm_reject("fp32 block scale")  # not a power of two: no MX form
+
     if list(block_size) != [128, 128]:
         return _smm_reject("block")
+
     if out_dtype is not torch.bfloat16:
         return _smm_reject("out-dtype")
+
     N, K = B.shape
     M = A.numel() // K
+
     if K % 128 or N % 128:
         return _smm_reject("shape")
+
     if B.stride(-1) != 1:
         return _smm_reject("weight-layout")
+
     if is_sm90() and M < 16:
         return _smm_reject("rows")
+
     if paths.choose((N, K, M.bit_length(), str(A.dtype))) != "cublas":
         return _smm_reject("tuned to Triton")
+
     if is_sm90():
         Aq, As = fp8_act_quant_block_dynamic(A.reshape(M, K), 128)
         F = torch.nn.functional
@@ -2891,6 +2904,7 @@ def _torch_scaled_mm_2d_block(A, B, Bs, block_size, out_dtype, paths):
             output_dtype=torch.bfloat16,
         )
         return out.reshape(*A.shape[:-1], N)
+
     Aq, As = fp8_act_quant_block_dynamic(A.reshape(M, K), 128, use_ue8m0=True, swizzled=True)
     weight_rows = torch.arange(N, device=B.device, dtype=torch.int32) // 128
     Bs_mx = swizzle_mx_scales(bs_u8.repeat_interleave(4, dim=1), gather_idx=weight_rows)

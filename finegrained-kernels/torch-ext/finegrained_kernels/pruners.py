@@ -1946,21 +1946,26 @@ def mx_grouped_smem(c, args) -> int:
     rows = _weight_rows(args, k["BLOCK_SIZE_N"])
     bm, bk, stages, warps = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
     per_set = bm * _k_bytes(args["A"], bk) + rows * _k_bytes(args["B"], bk)
+
     if k.get("COMPUTE_MODE") != "dot_scaled":
         return (stages - 1) * per_set
+
     group = 16 if args["Bs"].dtype == torch.float8_e4m3fn else 32
     sb = bk // group
     swap, swizzled = k.get("SWAP_AB"), args.get("SWIZZLED_SCALES")
     tc = tcgen05_dot(64, warps)
     native = tc and not swap and bm >= 128
+
     if (native or (tc and swap)) and args["B"].dtype in _FP4_STORAGE and args["A"].dtype not in _FP4_STORAGE:
         # a mixed FP8 x FP4 tcgen05 MMA (kind::f8f6f4) reads FP4 padded to a byte per value
         per_set += rows * bk // 2
+
     if swizzled:
         per_set += (bm + rows) * sb
     else:
         affine = ((args.get("As"), bm), (args["Bs"], rows))
         per_set += sum(n * sb for t, n in affine if _affine_scales_stream(t, n, sb, warps))
+
     sets = stages if native and swizzled else stages - 1
     # its decoded weight tile and the scale-broadcast scratch (<= 8 B a thread, measured)
     upcast = 2 * bk * rows + 256 * warps if tc and not swap and bm == 64 else 0
@@ -2082,15 +2087,19 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
     native_scaled = tc and bm >= 128 and getattr(args.get("As"), "dtype", None) == torch.uint8
     b_sets = stages if tc and not native_scaled else stages - 1
     a_sets = b_sets if a_es == 1 else stages - 1
+
     if ws and not tc and not (tma_a or tma_b):
         a_sets, b_sets = 1, (1 if a_es == 1 else 0)
     elif ws and tc and not (tma_a or tma_b) and pointer_ws_extra_set:
         a_sets = b_sets = stages + 1
+
     barriers = _mbarrier_bytes(a_sets, tma_a, b_sets, tma_b, tc)
     epilogue = 0
+
     if k.get("PIPELINE", "k_loop") != "k_loop":
         out = args["C"]
         epilogue = bm * (config_dim(c, args, "BLOCK_SIZE_N") * out.shape[-1] // args["N"]) * out.element_size() // 4
+
     return a_sets * bm * bk * a_es + b_sets * rows * bk + barriers + epilogue
 
 
@@ -2129,8 +2138,10 @@ def mx_dynamic_2d_smem(c, args) -> int:
     bm, bk, stages, warps = config_dim(c, args, "BLOCK_SIZE_M"), k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
     a, b = args["A"], args["B"]
     tma_a, tma_b = _tma_operands(c)
+
     if k.get("COMPUTE_MODE") != "dot_scaled":
         return rows * _k_bytes(b, bk) if tma_b else 0
+
     fp4_acts = args.get("ACTIVATION_FORMAT") in ("mxfp4", "nvfp4")
     raw = a.dtype in (torch.bfloat16, torch.float16)
     a_k = bk // 2 if fp4_acts else bk  # the quantized A's bytes a row
@@ -2140,28 +2151,38 @@ def mx_dynamic_2d_smem(c, args) -> int:
     sb = bk // (16 if args["Bs"].dtype == torch.float8_e4m3fn else 32)
     a_set = bm * (bk * a.element_size() if raw else a_k)
     b_set = rows * _k_bytes(b, bk)
+
     if native and b.dtype in _FP4_STORAGE and not fp4_acts:
         b_set += rows * bk // 2  # a mixed FP8 x FP4 tcgen05 MMA (kind::f8f6f4) reads FP4 padded to a byte per value
+
     if swizzled:
         scales = (bm + rows) * sb
     else:
         affine = ((None if raw else args.get("As"), bm), (args["Bs"], rows))
         scales = sum(n * sb for t, n in affine if _affine_scales_stream(t, n, sb, warps))
+
     if ws and warps == 16 and not (tma_a or tma_b):
         if rows * bk >= 65536 and (raw or bm * bk >= 65536) or (raw and rows * bk < 16384):
             return max(bm * a_k + b_set + scales, bm * rows * 4)
+
     full = native and swizzled and not raw
     a_sets = stages if (ws and tma_a) or full else stages - 1
     b_sets = stages if (ws and tma_b) or full else stages - 1
     restaged = 0
+
     if raw and not tc and (fp4_acts or warps > 2) and not (rows == 32 and bm == 8 * warps):
         restaged += bm * a_k
+
     if raw and native:
         restaged += bm * sb
+
     if tc and bm == 64:
         restaged += 2 * bk * rows + (256 * warps if not ws or tma_a or tma_b else 0)
+
     barriers = _mbarrier_bytes(a_sets, tma_a, b_sets, tma_b, tc)
+
     if ws and tc and (tma_a or tma_b):  # the partitions' hand-off barriers, and a pointer weight's row offsets
         barriers += 128 + (512 if tma_a and not tma_b else 0)
+
     loop = a_sets * a_set + b_sets * b_set + (stages - 1) * scales + restaged + barriers
     return loop if tc else max(loop, bm * rows * 4)
