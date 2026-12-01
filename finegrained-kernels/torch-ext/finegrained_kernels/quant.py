@@ -1801,8 +1801,10 @@ def _repack_modelopt_int(qweight, scales, bits):
     N = qweight.shape[-2] * (2 if bits == 4 else 1)
     K = qweight.shape[-1]
     leading = qweight.shape[:-2]
+
     if bits == 8 and scales.shape == (*leading, N):
         scales = scales.unsqueeze(-1)
+
     assert scales.ndim == qweight.ndim and scales.shape[:-1] == (*leading, N), (
         f"ModelOpt weight scales must have shape {(*leading, N, 'K/group')}, got {tuple(scales.shape)}"
     )
@@ -1814,6 +1816,7 @@ def _repack_modelopt_int(qweight, scales, bits):
     assert bits == 4 or groups == 1, "ModelOpt INT8 weight-only uses one scale per output channel"
     W = torch.empty(*leading, N, K // vpw, dtype=torch.uint32, device=qweight.device)
     experts = qweight.shape[0] if qweight.ndim == 3 else 1
+
     with device_context(qweight.device):
         _repack_modelopt_int_kernel[(triton.cdiv(N, 16), triton.cdiv(K // vpw, 16), experts)](
             qweight,
@@ -1827,6 +1830,7 @@ def _repack_modelopt_int(qweight, scales, bits):
             BLOCK_W=16,
             num_warps=4,
         )
+
     return W, scales.contiguous(), None
 
 

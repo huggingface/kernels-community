@@ -2824,12 +2824,15 @@ def int_weight_only_matmul_batched(
     a_scale = normalize_global_scale(a_scale, B.shape[0])
     b_scale2 = normalize_global_scale(b_scale2, B.shape[0])
     output_dtype = resolve_output_dtype(output_dtype, A, None)
+
     # per-row group scales make the raw gate|up output (act_fn=None) just the plain GEMM over the interleaved rows
     if gate and act_fn is None:
         gate = False
+
     K = A.shape[1]
     S = expert_ids.shape[0]
     num_experts, N, _ = B.shape
+
     if (
         a_scale is not None
         or a_pre_quant_scale is not None
@@ -2853,6 +2856,7 @@ def int_weight_only_matmul_batched(
             quant_dtype=torch.int8 if smoothquant else FP8_DTYPE,
         )
         b_perm = None
+
     C = A.new_empty(S, N // 2 if gate else N, dtype=output_dtype)
 
     def grid(META):

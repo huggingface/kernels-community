@@ -1743,12 +1743,14 @@ def mx_weight_only_matmul_grouped_kernel(
 
 def _int_grouped_configs():
     configs = _grouped_dot_configs()
+
     for config in configs:
         # the small-tile oversubscription was measured on SM10x only; elsewhere one program per SM
         config.kwargs["PROGRAMS_PER_SM"] = (
             persistent_programs_per_sm(config.kwargs["BLOCK_SIZE_M"]) if is_sm10x() else 1
         )
         config.kwargs["SWAP_AB"] = False
+
     # These narrower tiles fit twice per SM when the initial WS register reservation is capped.
     # Without the cap the vector partition reserves the whole register file, even with no spills.
     if is_sm10x():
@@ -1828,8 +1830,10 @@ def _int_grouped_configs():
                             )
                             for group in (1, 8)
                         )
+
     for config in configs:
         config.kwargs["PIPELINE"] = "k_loop"
+
     # Tile overlap and flattening are separate choices: GLU register pressure can favor preserving the K loop.
     for config in list(configs):
         if config.kwargs["SWAP_AB"] and config.num_stages == 2:
@@ -1840,8 +1844,10 @@ def _int_grouped_configs():
             elif config.kwargs["PACKED_SCHEDULE"]:
                 # More epilogue warps relieve FP32 register pressure when the down projection adds bias.
                 configs.extend(pipeline_autotuning_configs([config], ("flattened",), num_warps=8))
+
     for config in configs:
         config.kwargs["COMPUTE_MODE"] = "dot"
+
     scalar = narrow_scalar_autotuning_configs(
         block_ms=(1, 2, 4),
         block_ns=(8, 16, 32),
@@ -1854,8 +1860,10 @@ def _int_grouped_configs():
         B_MEMORY_MODE="pointer",
         PROGRAMS_PER_SM=8,
     )
+
     for config in scalar:
         config.pre_hook = grouped_pre_hook
+
     return int_scale_mode_configs(configs) + scalar
 
 
@@ -3864,6 +3872,7 @@ def int_weight_only_matmul_grouped(
     N = rows // 2 if gate else rows
     S = routed_rows(A, gather_idx, scatter_idx, expert_start, num_experts)
     output_dtype = resolve_output_dtype(output_dtype, A, None)
+
     if (
         b_perm is None
         and a_pre_quant_scale is None
@@ -3887,6 +3896,7 @@ def int_weight_only_matmul_grouped(
             scatter_idx,
             bias=bias,
         )
+
     if b_perm is not None or a_pre_quant_scale is not None or a_scale is not None:
         A = permute_routed_rows(
             A,
@@ -3900,10 +3910,12 @@ def int_weight_only_matmul_grouped(
             quant_dtype=torch.int8 if smoothquant else FP8_DTYPE,
         )
         gather_idx = None
+
     C = A.new_empty(S, gate_out_cols(N, gate, act_fn), dtype=output_dtype)
     num_sms = persistent_program_count(A.device.index)
     a_descriptor, b_descriptor = build_grouped_operand_descriptors(A, B)
     schedule = packed_schedule_buffer(S, num_experts, expert_start.device)
+
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(int_weight_only_matmul_grouped_kernel)[

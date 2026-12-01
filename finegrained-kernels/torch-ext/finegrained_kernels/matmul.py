@@ -3416,17 +3416,22 @@ def int_weight_only_matmul_2d(
         )
         == "offline_dequant"
     )
+
     if (b_perm is not None or a_pre_quant_scale is not None or a_scale is not None) and (
         offline_dequant or not quantize_on_load
     ):
         A = permute_act_cols(A, b_perm, a_pre_quant_scale, a_scale, torch.int8 if smoothquant else FP8_DTYPE)
+
     assert A.is_contiguous(), "A must be contiguous (the host-TMA descriptor arm reads its box)"
+
     if offline_dequant and a_scale is None:
         return _cublas_linear(A, dequantize_int_weight(B, Bs, K, b_zero, dtype=A.dtype))
+
     if offline_dequant:
         weight = dequantize_int_weight(B, Bs, K, b_zero, dtype=FP8_DTYPE, global_scale=b_scale2)
         out = _scaled_mm_2d(A.view(M, K), a_scale, weight, b_scale2, None, None, "fp8")
         return [out.view(*A.shape[:-1], N)]
+
     C = A.new_empty(A.shape[:-1] + (gate_out_cols(N, gate, act_fn),), dtype=output_dtype)
     # placeholder boxes, rebound per tuned config by rebind_tiled_descriptors
     a_descriptor = maybe_descriptor(A.view(M, K), [1, 32])
