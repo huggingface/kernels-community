@@ -757,3 +757,5 @@ user asks to sync a sonic-moe release:
 - QuACK's ops go through `quack/_ops_compat.py` (overlay), which prefixes
   their names with `quack__` on top of `add_op_namespace_prefix`, since
   sonic-moe and QuACK both define ops such as `_topk_fwd`.
+- Releases go to the versioned Hub branches; do not add a `hub_branch` to the
+  `manifest` op.

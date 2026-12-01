@@ -816,6 +816,6 @@ replace in="torch-ext/sonic_moe/functional/triton_kernels/bitmatrix.py" count=1 
 overlay from="overlay"
 
 manifest name="sonic-moe" backends="cuda" noarch=#true version=3 edition=6 license="Apache-2.0" \
-    upstream="https://github.com/Dao-AILab/sonic-moe" repo_id="kernels-community/sonic-moe" hub_branch="ep-support" \
+    upstream="https://github.com/Dao-AILab/sonic-moe" repo_id="kernels-community/sonic-moe" \
     python_depends="tvm-ffi" kernel_depends="kernels-community/einops=1" \
     cuda_minver="12.9" cuda_python_depends="nvidia-cutlass-dsl"

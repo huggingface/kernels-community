@@ -16,7 +16,6 @@ python-depends = ["nvidia-cutlass-dsl"]
 
 [general.hub]
 repo-id = "kernels-community/sonic-moe"
-branch = "ep-support"
 
 [torch-noarch]
 
