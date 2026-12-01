@@ -15,8 +15,14 @@
 import triton
 import triton.language as tl
 
-from .quant import e2m1_cols_to_e4m3, e2m1_cols_to_f32, e2m1_to_bf16, e2m1_to_e4m3, e2m1_to_f32
+from .quant import e2m1_cols_to_bf16, e2m1_cols_to_e4m3, e2m1_cols_to_f32, e2m1_to_bf16, e2m1_to_e4m3, e2m1_to_f32
 from .loading.scales import decode_group_scale
+from .compat import is_nvidia
+from .ptx import (
+    e2m1x8_to_f16x2,
+    e4m3x4_to_f16x2,
+    f16x2_dot4_f32,
+)
 
 
 @triton.jit
@@ -53,6 +59,22 @@ def mx_dot_scaled(
     else:
         acc = tl.dot_scaled(a, a_scale, a_fmt, w, w_scale, w_fmt, acc)
     return acc
+
+
+@triton.jit
+def mx_dot_scaled_tokens(acc, a, a_scale, w, w_scale):
+    """Swapped scaled MMA over a token tile: the weight ``w`` ``[ROWS, BK]`` (``ROWS`` = 128, the native microscaled
+    M operand) is the lhs and the ``[BM, BK]`` token tile the transposed rhs, so a batch with a few rows per expert
+    fills N=BM instead of padding the tokens to a 128-row M (DeepSeek-V4 W4A8 at T=64: ~1.5 rows per expert). The
+    scales keep their ``[rows, K // group]`` shape on either side. ``acc`` is ``[ROWS, BM]``."""
+    a_fmt: tl.constexpr = "e2m1" if a.dtype == tl.uint8 else "e4m3"
+    w_fmt: tl.constexpr = "e2m1" if w.dtype == tl.uint8 else "e4m3"
+    if w_scale.dtype == tl.float8e4nv:
+        # NVFP4: the activation scales arrive as their E4M3 bytes. Type them like the weight's, or a warp-specialized
+        # loop copies the bytes to tensor memory as-is and issues the MMA without its 4X scale vector: an illegal
+        # instruction (GLM-5 NVFP4 T=64, swapped BM16, Triton 3.9)
+        a_scale = a_scale.to(tl.float8e4nv, bitcast=True)
+    return tl.dot_scaled(w, w_scale, w_fmt, tl.trans(a), a_scale, a_fmt, acc)
 
 
 @triton.jit
@@ -114,11 +136,13 @@ def mx_weight_upcast(
     N: tl.constexpr,
     SCALE_GROUP_K: tl.constexpr,
     OUT_DTYPE: tl.constexpr = tl.bfloat16,
+    ROWS_MAJOR: tl.constexpr = False,
 ):
     """Upcast one MXFP4/MXFP8 weight K-tile ``[BK, N]`` to ``OUT_DTYPE`` for the weight-only path: unpack
     E2M1 -> bf16 directly (fp8 passes through a cast) and apply each ``SCALE_GROUP_K``-row K-group's
-    UE8M0 group scale. ``w_scale`` is ``[N, BK // SCALE_GROUP_K]`` (per-N-row, per-group); transposed
-    and broadcast across each group's rows to ``[BK, N]``. Unlike the ``dot`` arm (BK == group, scale
+    UE8M0 group scale. ``w_scale`` is ``[N, BK // SCALE_GROUP_K]`` (per-N-row, per-group), broadcast over each group's
+    K values. ``ROWS_MAJOR`` takes ``w`` output-rows-major and returns the ``[N, BK]`` swapped MMA lhs; the default
+    returns ``[BK, N]``. Unlike the ``dot`` arm (BK == group, scale
     folded onto the [M,N] product) this dequantizes IN the tile, so BK spans any number of groups — a
     full-BK bf16 ``tl.dot`` (the matmul_ogs format: fp4 weight, bf16 acts).
 
@@ -127,15 +151,16 @@ def mx_weight_upcast(
     into the bits as an int add + zero-mask ``tl.where`` measured ~13% SLOWER (gate_up 4.68->5.29ms) —
     the mask + uint16<->int32 bitcast chain costs more than the multiply it replaces."""
     ng: tl.constexpr = BLOCK_SIZE_K // SCALE_GROUP_K
-    wq = e2m1_to_bf16(w) if w.dtype == tl.uint8 else w.to(tl.bfloat16)  # [BK, N] bf16 (direct, no E4M3)
-    # Reshape the (real, contiguous) weight to [ng, g, N] and broadcast the group scale [ng, 1, N]
-    # across each group's g rows in the multiply, then reshape back to [BK, N]. (Reshaping a
-    # broadcasted stride-0 tensor doesn't lower, so broadcast happens IN the op, not before it.)
-    ws = tl.trans(decode_group_scale(w_scale)).to(tl.bfloat16)[:, None, :]  # [ng, 1, N]
-    w3 = wq.reshape(ng, SCALE_GROUP_K, N) * ws
-    # dequant + scale happen in bf16 (exact: E2M1/E4M3 codes and power-of-two UE8M0 scales all fit),
-    # then widen if the activation is wider — bf16->fp32 is lossless and keeps the multiply cheap.
-    return w3.reshape(BLOCK_SIZE_K, N).to(OUT_DTYPE)
+    if ROWS_MAJOR:
+        wq = e2m1_cols_to_bf16(w) if w.dtype == tl.uint8 else w.to(tl.bfloat16)
+        ws = decode_group_scale(w_scale).to(tl.bfloat16)[:, :, None]
+        out = (wq.reshape(N, ng, SCALE_GROUP_K) * ws).reshape(N, BLOCK_SIZE_K)
+    else:
+        wq = e2m1_to_bf16(w) if w.dtype == tl.uint8 else w.to(tl.bfloat16)
+        ws = tl.trans(decode_group_scale(w_scale)).to(tl.bfloat16)[:, None, :]
+        out = (wq.reshape(ng, SCALE_GROUP_K, N) * ws).reshape(BLOCK_SIZE_K, N)
+    # Decode and group scaling round in bf16 before the activation-dtype cast, in either orientation.
+    return out.to(OUT_DTYPE)
 
 
 @triton.jit
@@ -150,17 +175,15 @@ def mx_weight_only_compute(
     SCALE_GROUP_K: tl.constexpr,
     SWAP_AB: tl.constexpr = False,
 ):
-    """Weight-only (W4A16/W8A16) MMA step: raw bf16/fp16 activations against an MXFP4/MXFP8 weight
-    tile, dispatched on ``COMPUTE_MODE``. ``"dot_scaled"`` hands the packed weight and its UE8M0
-    group scales straight to the tcgen05 scaled MMA with an UNSCALED activation operand (the
-    ``lhs_scale=None`` / bf16-format form), so the tensor core does the fp4 decode and the group
-    rescale; ``"dot"`` upcasts the tile to the activation dtype in-loop and runs a plain
-    ``tl.dot`` (the matmul_ogs Hopper format). Both are correct everywhere and the tuner picks per
-    workload — the two differ by arm: measured on gpt-oss K=2880, ``dot_scaled`` wins the down
-    projection by 18.5% while the stacked gate|up tile prefers ``dot`` by 7.3``%``. ``SWAP_AB``
-    is the decode form: weight output rows lead the tile and the FMA reduce replaces the MMA
-    (both dot arms keep the token in M). Single return — only the taken branch compiles."""
-    if SWAP_AB:
+    """Weight-only MMA step with raw activations and MXFP4/MXFP8 weights.
+
+    ``dot_scaled`` delegates weight upcasting and group scaling to Triton; an unscaled
+    BF16 activation does not imply native block-scaled MMA. ``dot`` explicitly upcasts
+    the weight tile before ``tl.dot``; the tuner chooses between these lowerings.
+    ``SWAP_AB`` puts weight rows on the MMA lhs; scalar decode instead reduces
+    each weight row against one token. Callers restore output orientation after the K loop.
+    """
+    if SWAP_AB and COMPUTE_MODE == "scalar":
         acc = mx_weight_only_scalar_swapped(
             acc,
             tl.reshape(a, (BLOCK_SIZE_K,)),
@@ -172,6 +195,9 @@ def mx_weight_only_compute(
         )
     elif COMPUTE_MODE == "dot_scaled":
         acc = mx_dot_scaled(acc, a, None, w, w_scale)
+    elif SWAP_AB:
+        lhs = mx_weight_upcast(w, w_scale, BLOCK_SIZE_K, N_WIDTH, SCALE_GROUP_K, a.dtype, ROWS_MAJOR=True)
+        acc = tl.dot(lhs, tl.trans(a), acc)
     else:
         acc = acc + tl.dot(a, mx_weight_upcast(w, w_scale, BLOCK_SIZE_K, N_WIDTH, SCALE_GROUP_K, a.dtype))
     return acc
@@ -203,6 +229,90 @@ def mx_weight_only_scalar_swapped(
     return acc + tl.reshape(tl.sum(grp * decode_group_scale(w_scale), axis=1), (1, ROWS_W))
 
 
+# ptx.py's inline asm needs an NVIDIA target; elsewhere plain Triton
+_PTX = tl.constexpr(is_nvidia())
+# Keep architecture-specific integer fast paths on the measured sm_10x target.
+
+
+@triton.jit
+def bytes_to_words(x):
+    """A ``[R, C]`` tile of a byte dtype as ``[R, C // 4]`` uint32 words, four consecutive values a word, the first in
+    the low byte."""
+    R: tl.constexpr = x.shape[0]
+    C: tl.constexpr = x.shape[1]
+    b = x.to(tl.uint8, bitcast=True).to(tl.uint32).reshape(R, C // 4, 4)
+    return tl.sum(b << (tl.arange(0, 4) * 8)[None, None, :], axis=2)
+
+
+@triton.jit
+def e4m3_word_products(a_words, w_words):
+    """The CUDA-core dot of E4M3 rows held four K values a word: ``[BM, C]`` activation words against ``[R, C]``
+    weight words gives ``[BM, R, C]`` fp32, each word pair's four products summed (``f16x2_dot4_f32``). Both sides
+    widen to exact fp16 pairs once, before the broadcast, so the inner loop is one fused multiply-add per value
+    instead of a convert to fp32 and a multiply."""
+    BM: tl.constexpr = a_words.shape[0]
+    R: tl.constexpr = w_words.shape[0]
+    C: tl.constexpr = w_words.shape[1]
+    a01, a23 = e4m3x4_to_f16x2(a_words.reshape(BM, 1, C))
+    w01, w23 = e4m3x4_to_f16x2(w_words.reshape(1, R, C))
+    shape: tl.constexpr = (BM, R, C)
+    return f16x2_dot4_f32(
+        tl.broadcast_to(a01, shape),
+        tl.broadcast_to(a23, shape),
+        tl.broadcast_to(w01, shape),
+        tl.broadcast_to(w23, shape),
+    )
+
+
+@triton.jit
+def e2m1_e4m3_word_products(a_words, w_words):
+    """``e4m3_word_products`` for E2M1 weights, eight K values a weight word: ``[BM, 2C]`` E4M3 activation words
+    against ``[R, C]`` E2M1 weight words gives ``[BM, R, C]`` fp32, each weight word's eight products summed. Every
+    E2M1 and E4M3 value is exact in fp16, so the products are too."""
+    BM: tl.constexpr = a_words.shape[0]
+    R: tl.constexpr = w_words.shape[0]
+    C: tl.constexpr = w_words.shape[1]
+    a_lo, a_hi = tl.split(a_words.reshape(BM, 1, C, 2))  # K 0-3 and 4-7 of each weight word
+    a01, a23 = e4m3x4_to_f16x2(a_lo)
+    a45, a67 = e4m3x4_to_f16x2(a_hi)
+    w01, w23, w45, w67 = e2m1x8_to_f16x2(w_words.reshape(1, R, C))
+    shape: tl.constexpr = (BM, R, C)
+    low = f16x2_dot4_f32(
+        tl.broadcast_to(a01, shape),
+        tl.broadcast_to(a23, shape),
+        tl.broadcast_to(w01, shape),
+        tl.broadcast_to(w23, shape),
+    )
+    high = f16x2_dot4_f32(
+        tl.broadcast_to(a45, shape),
+        tl.broadcast_to(a67, shape),
+        tl.broadcast_to(w45, shape),
+        tl.broadcast_to(w67, shape),
+    )
+    return low + high
+
+
+@triton.jit
+def word_group_dot(a, w, GROUPS: tl.constexpr):
+    """CUDA-core dot of one E4M3 token row ``a`` (``BK`` values) against weight rows ``w`` ``[R, BK // VPB]`` (E4M3,
+    or E2M1 two to a byte), as ``[R, GROUPS]`` fp32 sums over equal K spans (the scale groups), reduced a word at a
+    time (``e4m3_word_products``, ``e2m1_e4m3_word_products``); off NVIDIA, value by value in fp32."""
+    R: tl.constexpr = w.shape[0]
+    BK: tl.constexpr = a.numel
+    if _PTX:
+        a_words = bytes_to_words(tl.reshape(a, (1, BK)))
+        w_words = bytes_to_words(w)
+        if w.dtype == tl.uint8:
+            products = e2m1_e4m3_word_products(a_words, w_words)
+        else:
+            products = e4m3_word_products(a_words, w_words)
+        products = tl.reshape(products, (R, w_words.shape[1]))
+    else:
+        wf = e2m1_cols_to_f32(w) if w.dtype == tl.uint8 else w.to(tl.float32)
+        products = tl.reshape(a, (1, BK)).to(tl.float32) * wf
+    return tl.sum(tl.reshape(products, (R, GROUPS, products.shape[1] // GROUPS)), axis=2)
+
+
 @triton.jit
 def mx_scalar_reduce(
     acc,
@@ -224,15 +334,21 @@ def mx_scalar_reduce(
     (act x weight) scale per group — ``SCALE_GROUP_K``x fewer scale-muls (~18% faster, bit-identical
     to the expanded form). Plain: ``a`` [BM, BK] against ``w`` [BK, ROWS_W]. ``SWAP_AB`` (decode):
     ``w`` output-rows-major [ROWS_W, BK] against the [BK] token, MXFP4 unpacked along columns (K),
-    no transposes. Both return ``acc + [1, ROWS_W]``."""
+    no transposes. Both return ``acc + [1, ROWS_W]``. E4M3 activations against E4M3 or E2M1 weights (MXFP8 W8A8,
+    MXFP4 W4A8) reduce a word at a time (``e4m3_word_products``, ``e2m1_e4m3_word_products``) in either orientation."""
     NG: tl.constexpr = BLOCK_SIZE_K // SCALE_GROUP_K
-    aq = e2m1_cols_to_f32(a) if a.dtype == tl.uint8 else a.to(tl.float32)
-    if SWAP_AB:
+    if a.dtype == tl.float8e4nv:
+        grp = word_group_dot(a, w if SWAP_AB else tl.trans(w), NG)
+        scale = tl.reshape(decode_group_scale(a_scale), (1, NG)) * tl.reshape(decode_group_scale(w_scale), (ROWS_W, NG))
+        acc = acc + tl.reshape(tl.sum(grp * scale, axis=1), (1, ROWS_W))
+    elif SWAP_AB:
+        aq = e2m1_cols_to_f32(a) if a.dtype == tl.uint8 else a.to(tl.float32)
         wq = e2m1_cols_to_f32(w) if w.dtype == tl.uint8 else w.to(tl.float32)  # [ROWS_W, BK]
         grp = tl.sum(tl.reshape(aq[None, :] * wq, (ROWS_W, NG, SCALE_GROUP_K)), axis=2)
         scale = decode_group_scale(a_scale)[None, :] * decode_group_scale(w_scale)  # [ROWS_W, NG]
         acc = acc + tl.reshape(tl.sum(grp * scale, axis=1), (1, ROWS_W))
     else:
+        aq = e2m1_cols_to_f32(a) if a.dtype == tl.uint8 else a.to(tl.float32)
         wq = e2m1_to_f32(w) if w.dtype == tl.uint8 else w.to(tl.float32)  # [BK, ROWS_W]
         grp = tl.sum(tl.reshape(tl.trans(aq) * wq, (NG, SCALE_GROUP_K, ROWS_W)), axis=1)
         scale = tl.trans(decode_group_scale(a_scale)) * tl.trans(decode_group_scale(w_scale))
@@ -315,6 +431,39 @@ def swap_pad_rhs(a, BLOCK_SIZE_K: tl.constexpr):
 
 
 @triton.jit
+def plain_dot(
+    acc, a, b, SWAP_AB: tl.constexpr = False, K_SLICES: tl.constexpr = 1, OUT_DTYPE: tl.constexpr = tl.float32
+):
+    """Plain GEMM step with a logical [M, N] accumulator in either operand orientation.
+
+    Swapping uses row-major weights [N, K] as the MMA lhs and transposes the
+    [M, K] activations, avoiding the padded token columns of single-token helpers.
+    ``K_SLICES`` > 1 splits the K tile across warps: one batched dot over ``[S, M, BK / S]`` and
+    ``[S, BK / S, N]`` into the ``[S, M, N]`` accumulator ``acc_init`` gives it, summed once by ``k_slices_sum``.
+    """
+    if K_SLICES > 1:
+        M: tl.constexpr = a.shape[0]
+        N: tl.constexpr = b.shape[1]
+        KS: tl.constexpr = a.shape[1] // K_SLICES
+        a3 = tl.permute(tl.reshape(a, (M, K_SLICES, KS)), (1, 0, 2))
+        out = tl.dot(a3, tl.reshape(b, (K_SLICES, KS, N)), acc, out_dtype=OUT_DTYPE)
+    elif SWAP_AB:
+        out = tl.trans(tl.dot(b, tl.trans(a), tl.trans(acc), out_dtype=OUT_DTYPE))
+    else:
+        out = tl.dot(a, b, acc, out_dtype=OUT_DTYPE)
+    return out
+
+
+@triton.jit
+def k_slices_sum(acc, K_SLICES: tl.constexpr = 1):
+    """The ``[M, N]`` accumulator of an in-CTA K split (``plain_dot``): its K slices summed, through shared memory
+    across the warps that own them; the plain accumulator passes through."""
+    if K_SLICES > 1:
+        acc = tl.sum(acc, axis=0)
+    return acc
+
+
+@triton.jit
 def fp8_dot(a, b, SWAP_AB: tl.constexpr, BLOCK_SIZE_K: tl.constexpr):
     """Swap-aware plain ``tl.dot`` for the fp8 (block/tensor-dynamic) paths — no scaling; the caller
     applies its own per-block/per-tensor scales. Swap: weight ``b`` ``[N, BK]`` × the single token
@@ -339,6 +488,8 @@ def block_dynamic_dot(
     SWAP_AB: tl.constexpr,
     USE_DOT_SCALED: tl.constexpr,
     FAKE_BATCH: tl.constexpr = False,
+    B_SCALE_UNIFORM: tl.constexpr = False,
+    B_SCALE_GROUPS: tl.constexpr = 1,
 ):
     """Accumulate one block-dynamic (1x128/128x128) fp8 K-tile into ``acc``, oriented by
     ``SWAP_AB``. ``USE_DOT_SCALED`` (UE8M0 scales on a native-M tile): fold the group scales
@@ -349,7 +500,12 @@ def block_dynamic_dot(
     UE8M0). ``FAKE_BATCH`` (single-token decode): ``fp8_dot`` pads the lone token to the MMA N
     atom and both scales broadcast down the weight-row (M) dim. Single-exit if/else so only the
     taken arm type-checks (a trailing fall-through arm would be checked even when an earlier
-    branch is taken)."""
+    branch is taken). ``B_SCALE_UNIFORM`` (the weight tile inside one scale block, every ``b_s`` equal):
+    the software rescale folds the weight scale into the per-row activation scale, one FMA per
+    partial value instead of two multiplies — the rescale, not the fp8 MMA, bounds the K loop on
+    tcgen05. ``B_SCALE_GROUPS`` > 1: the tile spans that many contiguous scale blocks, folded the
+    same way per block (DeepSeek-V3 qkv N=21504 K=7168 M=8192 on B200: 2025 -> 1247 us at BN=256;
+    folding the gate|up stack's column-interleaved scales measured no gain)."""
     if USE_DOT_SCALED:
         reps: tl.constexpr = block_k // 32
         a_sg = a_s[:, None].broadcast_to(a_s.shape[0], reps)
@@ -369,6 +525,18 @@ def block_dynamic_dot(
                 acc = tl.fma(d * a_sd[:, None], b_sd[:, None], acc)
             else:  # no-swap [BM, BN] GEVM: act scale down M, weight-N scale across N (upstream form)
                 acc = tl.fma(d * a_sd[:, None], b_sd[None, :], acc)
+        elif B_SCALE_UNIFORM and SWAP_AB:
+            acc = acc + tl.dot(b, a) * (a_sd * tl.max(b_sd, 0))[None, :]
+        elif B_SCALE_UNIFORM:
+            acc = acc + tl.dot(a, b) * (a_sd * tl.max(b_sd, 0))[:, None]
+        elif B_SCALE_GROUPS > 1 and not SWAP_AB:
+            # the tile spans B_SCALE_GROUPS contiguous scale blocks -> [BM, G, BN / G] with one per-row factor each
+            BM: tl.constexpr = a.shape[0]
+            BN: tl.constexpr = b.shape[1]
+            G: tl.constexpr = B_SCALE_GROUPS
+            bg = tl.max(b_sd.reshape(G, BN // G), 1)
+            s = a_sd[:, None] * bg[None, :]
+            acc = acc + (tl.dot(a, b).reshape(BM, G, BN // G) * s[:, :, None]).reshape(BM, BN)
         elif SWAP_AB:
             acc = tl.fma(tl.dot(b, a) * b_sd[:, None], a_sd[None, :], acc)
         else:

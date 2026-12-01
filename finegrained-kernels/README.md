@@ -6,7 +6,7 @@ tags:
 
 # finegrained-kernels
 
-Triton GEMM + MoE kernels for fine-grained quantization — block/tensor FP8, MXFP8, MXFP4, and
+Triton GEMM + MoE kernels for fine-grained quantization — block/tensor FP8, MXFP8, MXFP4 and
 two-level NVFP4 weights, with fused gate|up GLU epilogues, fused intermediate requantization, and
 expert routing — developed as part of the HuggingFace Transformers FP8 + MoE optimization effort.
 
@@ -18,9 +18,11 @@ unvalidated.
 
 ![MoE bench: finegrained-kernels vs references on B200](https://huggingface.co/datasets/IlyasMoutawwakil/benchmarks/resolve/main/finegrained-kernels/cold-weight-timing/bench_moe.png)
 
-Real model shapes on an NVIDIA B200, against upstream `finegrained-fp8`, DeepGEMM, vLLM's fused
-MoE, FlashInfer's TRT-LLM routed-MoE kernels, transformers `grouped_mm`/`batched_mm`, SonicMoE,
-OpenAI `triton_kernels`, and `torch.scaled_grouped_mm`.
+Real model shapes on an NVIDIA B200, against `transformers@main` (its `finegrained-fp8` hub kernel
+integration), DeepGEMM, vLLM (`fused_moe`, CUTLASS, Marlin, humming), FlashInfer (TRT-LLM
+routed MoE, CUTLASS MoE, dense FP4/MXFP8 GEMMs), FBGEMM, transformers
+`grouped_mm`/`batched_mm`, SonicMoE, OpenAI `triton_kernels`, megablocks, nvfp4-gemm and
+`torch.nn.functional.scaled_(grouped_)mm`.
 Decode is cudagraph-captured, prefill eager; a red ✕ marks a configuration that raised. Every
 baseline's output is parity-checked against the finegrained-kernels anchor in the same run. See
 [`bench/README.md`](bench/README.md) to reproduce.
@@ -93,6 +95,15 @@ matmul_grouped(A, B, As, Bs, *, expert_start, gather_idx=None, scatter_idx=None,
 | MXFP8 | `float8_e4m3fn` | UE8M0 `(N, K/32)` (raw `uint8` accepted) | — |
 | MXFP4 | packed E2M1 (`int8`, 2/byte) | UE8M0 `(N, K/32)` | — |
 | NVFP4 | packed E2M1 (`int8`, 2/byte) | E4M3 `(N, K/16)` | fp32 global(s) |
+
+AWQ `pre_quant_scale` (NVFP4 AWQ on the MX/FP4 activation-quantized paths):
+
+- Pass it as `a_pre_quant_scale`, or fuse it upstream. It multiplies the raw input columns, rounded in the
+  activation dtype.
+- Dense scales are contiguous `(K,)`; routed scales are shared `(K,)` / `(1, K)` or per expert `(E, K)`, on the
+  activation's device and in its dtype.
+- MoE forwards accept `gate_up_proj_pre_quant_scale` and `down_proj_pre_quant_scale`, the down's optionally per
+  expert. A fused gate/up stack uses one input transform for both halves, as after ModelOpt's resmoothing.
 
 ### Gate|up layout contract
 
@@ -173,7 +184,117 @@ the rows. `rms_norm_rows` exposes the standalone kernel.
 `nvfp4_quantize_two_level(weight)` returns `(packed_e2m1, e4m3_block_scales, fp32_global)` — the
 canonical two-level NVFP4 weight quant (`global = amax / (6·448)`). The `*_act_quant` helpers are
 the offline activation quants the ops use internally, exposed for pre-quantized (`As`) pipelines;
-`fp8_act_quant_block_dynamic` / `fp8_act_quant_tensor_wide` are their block-FP8 siblings.
+`fp8_act_quant_block_dynamic` / `fp8_act_quant_tensor_wide` are their block-FP8 siblings;
+`fp8_act_quant_tensor_wide(x, K, amax_upper_bound=...)` is the per-token quant of the tensor-wide format, the
+optional bound capping each row's amax.
+
+## Optimization coverage
+
+Which optimizations each kernel can use, grouped by what they improve. Rows are the kernels per family (the recipes they serve are in the format matrix above); a cell is what the kernel's tuning grid, constexprs and pruners allow. Where a cell is 🟠, the fencing pruner's docstring says where and why.
+
+🟢 available (a tuner axis or config; 🟢* always on) · 🟠 fenced or partial: pruned in some regime · 🔴 not implemented where it would plausibly apply · ⚪ not applicable (⚪† deliberately absent, measured not to win)
+
+Where a kernel has alternative launch paths (prefill dequantization or staging against the in-loop conversion, a cuBLAS route against the Triton kernel), the path tuner (`path_autotune`) times the valid ones per shape bucket and keeps the fastest, cached like a kernel config; there are no fixed size thresholds. A 🟠 there means the path is only valid for some recipes (e.g. no fused GLU or bias). The 2D MX and static FP8 activation quantization (inline on load or one offline pass) is timed the same way.
+
+#### Scheduling and launch
+
+How work is spread over the GPU and how launches overlap.
+
+| Family | Kernel | warp spec. | persistent | small-tile grid | tile order | packed schedule | PDL |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2D | block FP8 (dynamic act) | 🟠 | ⚪† | ⚪ | 🟢 | ⚪ | 🟢* |
+| 2D | block FP8 (static act) | 🟠 | ⚪† | ⚪ | 🟢 | ⚪ | 🟢* |
+| 2D | tensor FP8 | 🟠 | 🟢 | ⚪ | 🟢 | ⚪ | 🟢* |
+| 2D | MXFP8 / MXFP4 / NVFP4 | 🟢 | 🔴 | ⚪ | 🟢 | ⚪ | 🟢* |
+| 2D | MX weight-only (W4A16 / W8A16) | 🟢 | ⚪† | ⚪ | 🟢 | ⚪ | 🟢* |
+| 2D | BF16 / FP16 | 🟢 | ⚪† | ⚪ | 🟢 | ⚪ | 🟢* |
+| batched | block FP8 (dynamic act) | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
+| batched | block FP8 (static act) | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
+| batched | tensor FP8 | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
+| batched | MXFP8 / MXFP4 / NVFP4 | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
+| batched | MX weight-only (W4A16 / W8A16) | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
+| batched | BF16 / FP16 | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ | 🟢* |
+| grouped | block FP8 (dynamic act) | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
+| grouped | block FP8 (static act) | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
+| grouped | tensor FP8 | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
+| grouped | MXFP8 / MXFP4 / NVFP4 | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
+| grouped | MX weight-only (W4A16 / W8A16) | 🟠 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
+| grouped | BF16 / FP16 | 🟢 | 🟢* | 🟢* | 🟠 | 🟠 | ⚪ |
+
+#### Memory and data movement
+
+How operands and scales are read.
+
+| Family | Kernel | TMA A | TMA B | TMA gather | row padding | swizzled scales | prefill dequant |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2D | block FP8 (dynamic act) | 🟠 | 🟠 | ⚪ | 🟢* | ⚪ | ⚪ |
+| 2D | block FP8 (static act) | 🟠 | 🟠 | ⚪ | 🔴 | ⚪ | ⚪ |
+| 2D | tensor FP8 | 🟠 | 🟠 | ⚪ | 🟢* | ⚪ | ⚪ |
+| 2D | MXFP8 / MXFP4 / NVFP4 | 🟢 | 🟢 | ⚪ | 🟢* | 🟠 | ⚪ |
+| 2D | MX weight-only (W4A16 / W8A16) | 🟢 | 🟢 | ⚪ | ⚪ | ⚪ | 🔴 |
+| 2D | BF16 / FP16 | 🟠 | 🟠 | ⚪ | ⚪ | ⚪ | ⚪ |
+| batched | block FP8 (dynamic act) | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
+| batched | block FP8 (static act) | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
+| batched | tensor FP8 | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
+| batched | MXFP8 / MXFP4 / NVFP4 | ⚪ | 🟢 | ⚪ | ⚪ | 🟠 | ⚪ |
+| batched | MX weight-only (W4A16 / W8A16) | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
+| batched | BF16 / FP16 | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ |
+| grouped | block FP8 (dynamic act) | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | ⚪ |
+| grouped | block FP8 (static act) | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | ⚪ |
+| grouped | tensor FP8 | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | ⚪ |
+| grouped | MXFP8 / MXFP4 / NVFP4 | 🟢 | 🟢 | 🟠 | ⚪ | 🟠 | ⚪ |
+| grouped | MX weight-only (W4A16 / W8A16) | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | 🟠 |
+| grouped | BF16 / FP16 | 🟢 | 🟢 | 🟠 | ⚪ | ⚪ | ⚪ |
+
+#### Compute
+
+How much of the MMA each tile uses. *Scale off weight tile*: a coarse weight scale lands on the K step's partial, the activation tile or the output instead of every decoded weight value (the FP8 and integer weight-only `SCALE_MODE` axes; the W8A8 recipes always scale the partial or the output).
+
+| Family | Kernel | native scaled MMA | swap-AB decode | scalar GEMV | split-K | tile pipeline | weight on MMA lhs | cuBLAS route | scale off weight tile |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2D | block FP8 (dynamic act) | 🟠 | ⚪† | 🔴 | 🟢 | 🟠 | ⚪ | 🟠 | 🟢* |
+| 2D | block FP8 (static act) | ⚪ | 🔴 | 🔴 | ⚪† | ⚪ | ⚪ | 🔴 | 🟢* |
+| 2D | tensor FP8 | ⚪ | 🟠 | 🔴 | ⚪† | 🟢 | ⚪ | 🟠 | 🟢* |
+| 2D | MXFP8 / MXFP4 / NVFP4 | 🟠 | 🟠 | 🟠 | 🟢 | 🟢 | ⚪ | 🟠 | ⚪ |
+| 2D | MX weight-only (W4A16 / W8A16) | 🟠 | 🔴 | 🔴 | 🔴 | ⚪ | 🟢 | 🔴 | ⚪ |
+| 2D | BF16 / FP16 | ⚪ | 🟠 | ⚪ | ⚪ | ⚪ | ⚪ | 🟠 | ⚪ |
+| batched | block FP8 (dynamic act) | 🔴 | 🟠 | 🔴 | ⚪† | ⚪ | ⚪ | ⚪ | 🟢* |
+| batched | block FP8 (static act) | ⚪ | 🟠 | 🔴 | ⚪† | ⚪ | ⚪ | ⚪ | 🟢* |
+| batched | tensor FP8 | ⚪ | 🟠 | 🔴 | ⚪† | ⚪ | ⚪ | ⚪ | 🟢* |
+| batched | MXFP8 / MXFP4 / NVFP4 | 🟠 | 🟠 | 🟢 | ⚪† | ⚪ | ⚪ | ⚪ | ⚪ |
+| batched | MX weight-only (W4A16 / W8A16) | 🟠 | 🟠 | 🟢 | 🔴 | ⚪ | ⚪ | ⚪ | ⚪ |
+| batched | BF16 / FP16 | ⚪ | 🟢 | ⚪ | ⚪ | ⚪ | ⚪ | ⚪ | ⚪ |
+| grouped | block FP8 (dynamic act) | 🟠 | 🟢 | ⚪ | ⚪ | 🟢 | ⚪ | ⚪ | 🟢* |
+| grouped | block FP8 (static act) | ⚪ | ⚪ | ⚪ | ⚪ | 🟢 | ⚪ | ⚪ | 🟢* |
+| grouped | tensor FP8 | ⚪ | ⚪ | ⚪ | ⚪ | 🟢 | 🟢 | ⚪ | 🟢* |
+| grouped | MXFP8 / MXFP4 / NVFP4 | 🟠 | ⚪ | ⚪ | ⚪ | 🟢 | 🟢 | ⚪† | ⚪ |
+| grouped | MX weight-only (W4A16 / W8A16) | 🟠 | ⚪ | 🟠 | ⚪ | 🟢 | 🟢 | ⚪ | ⚪ |
+| grouped | BF16 / FP16 | ⚪ | ⚪ | ⚪ | ⚪ | 🟢 | 🟢 | ⚪ | ⚪ |
+
+#### Fusion
+
+Work done without an extra pass or launch.
+
+| Family | Kernel | act quant | fused GLU | unstacked gate | raw gate\|up | fused requant |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2D | block FP8 (dynamic act) | 🟢* | 🟢 | ⚪ | 🟢 | 🔴 |
+| 2D | block FP8 (static act) | 🟢 | 🟢 | ⚪ | 🟢 | 🔴 |
+| 2D | tensor FP8 | 🟢* | 🟢 | ⚪ | 🟢 | ⚪ |
+| 2D | MXFP8 / MXFP4 / NVFP4 | 🟢 | 🟢 | ⚪ | 🟢 | 🟠 |
+| 2D | MX weight-only (W4A16 / W8A16) | ⚪ | 🟢 | ⚪ | 🟢 | ⚪ |
+| 2D | BF16 / FP16 | ⚪ | 🟢 | ⚪ | 🟢 | ⚪ |
+| batched | block FP8 (dynamic act) | 🟢* | 🟢 | 🟢 | 🟢 | 🟢 |
+| batched | block FP8 (static act) | 🟢 | 🟢 | 🔴 | 🟢 | 🟢 |
+| batched | tensor FP8 | 🟢 | 🟢 | 🔴 | 🟢 | ⚪ |
+| batched | MXFP8 / MXFP4 / NVFP4 | 🟢 | 🟢 | ⚪ | 🟢 | 🟢 |
+| batched | MX weight-only (W4A16 / W8A16) | ⚪ | 🟢 | 🟢* | 🟢 | ⚪ |
+| batched | BF16 / FP16 | ⚪ | 🟢 | 🔴 | 🟢 | ⚪ |
+| grouped | block FP8 (dynamic act) | 🟢* | 🟢 | ⚪ | 🟢 | 🟢 |
+| grouped | block FP8 (static act) | 🟢 | 🟢 | ⚪ | 🟢 | 🟢 |
+| grouped | tensor FP8 | 🟢 | 🟢 | ⚪ | 🟢 | ⚪ |
+| grouped | MXFP8 / MXFP4 / NVFP4 | 🟢* | 🟢 | ⚪ | 🟢 | 🟢 |
+| grouped | MX weight-only (W4A16 / W8A16) | ⚪ | 🟢 | ⚪ | 🟢 | ⚪ |
+| grouped | BF16 / FP16 | ⚪ | 🟢 | ⚪ | 🟢 | ⚪ |
 
 CSF-compressed NVFP4 weight scales (a checkpoint's losslessly compressed E4M3 scale bytes) are
 prepared once at load: `prepare_nvfp4_csf_scales(fixed, exceptions)` validates the streams and
@@ -209,23 +330,19 @@ Unknown modes or keys raise. Keys are the tuner's options:
 - `runoff`: remeasure the finalists before crowning one (default `true`).
 - `basin_probes`: measure one anchor per categorical basin before the TPE (default `true`).
 - `max_refine_iters`: coordinate-refinement iterations (default `5`; `0` disables it).
-- `max_pair_trials`: two-axis neighbors of the winner measured after the refinement (default `24`;
-  `0` disables it).
-- `log_path`: append every measured config's timing as JSONL.
-- `compile_workers`: threads compiling a tune's configs ahead of timing (default `0`: compile on first
-  launch).
+- `max_pair_trials`: two-axis neighbors of the refined winner measured after refinement (default `24`;
+  `0` disables the pair step).
+- `compile_workers`: threads that compile a tune's configs ahead of timing when it measures every pruned
+  config (default `0`: compile on first launch).
 - `force`: restrict tuning to configs with these values, e.g. `{"num_ctas": 2}` for every kernel (axes a
-  kernel lacks are ignored), or `{"<kernel name>": {...}}` for one kernel; `{"<function name>": "<path>"}`
-  pins a path tuner choice (e.g. `{"mx_dynamic_matmul": "offline_quant"}`).
+  kernel lacks are ignored) or `{"<kernel name>": {...}}` for one kernel; `{"<function name>": "<path>"}`
+  pins a path choice (e.g. `{"int_weight_only_matmul_2d": "offline_dequant"}`).
+- `log_path`: append every measured config's timing as JSONL.
 - `cache_dir`: where tuned results are stored (default: Triton's cache directory, `TRITON_CACHE_DIR` or
   `~/.triton/cache`, one hash-named directory per tuning key next to the compiled kernels).
 - Debugging: `key_log_path` (tune-cache key decisions), `call_count_path` (per-kernel host launch
   counts, written at exit), `tracebacks` (full failure tracebacks), `lock_timeout` (seconds to wait
   for another rank's tune, default `1800`).
-
-Where a kernel has alternative launch paths, the path tuner (`path_autotune`) times the valid ones per
-shape bucket and keeps the fastest, cached like a kernel config, instead of a fixed size threshold. The
-2D MX and static FP8 activation quantization (inline on load or one offline pass) is chosen this way.
 
 ## Tests
 

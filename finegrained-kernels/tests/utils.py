@@ -59,6 +59,32 @@ DTYPE_TO_TOL = {
 }
 
 
+# Axes that leave the generated kernel's structure alone: a tile-order remap, the persistent grid size (the tile
+# loop's trip count) and a register cap. The forced-config sweeps keep one value of each per otherwise-identical config.
+SWEEP_COLLAPSED_AXES = ("GROUP_SIZE_M", "PROGRAMS_PER_SM", "maxnreg")
+
+
+def sweep_configs(configs):
+    """``configs`` with ``SWEEP_COLLAPSED_AXES`` collapsed, keeping the value furthest from the default (the deepest
+    group, the most programs per SM, the register cap), so the remapped, looped and capped paths are the ones run."""
+
+    def collapsed(config):
+        return tuple(-1 if (v := config.all_kwargs().get(axis)) is None else v for axis in SWEEP_COLLAPSED_AXES)
+
+    kept = {}
+    for config in configs:
+        rest = tuple(sorted((k, repr(v)) for k, v in config.all_kwargs().items() if k not in SWEEP_COLLAPSED_AXES))
+        if rest not in kept or collapsed(config) > collapsed(kept[rest]):
+            kept[rest] = config
+    return list(kept.values())
+
+
+def is_memory_overflow(err: str) -> bool:
+    """A compiled config that exceeds the device's shared / tensor memory: the compiler's per-shape choice, not a
+    pruner gap, so the forced-config sweeps report it instead of failing."""
+    return "out of resource: shared memory" in err or "out of resource: tensor memory" in err
+
+
 def maybe_compile(fn, enabled):
     """Wrap ``fn`` in ``torch.compile`` (max-autotune, fullgraph) when ``enabled``,
     resetting the compiler and clearing the allocator cache first; otherwise return
@@ -212,7 +238,8 @@ def quant_dequant_a(
         return A_fp8.float() * scale
     M, K = A.shape
     groups = A.float().reshape(M, K // block_k, block_k)
-    s = groups.abs().amax(dim=-1, keepdim=True) / 448.0
+    amax = groups.abs().amax(dim=-1, keepdim=True)
+    s = amax / 448.0
     if pow2_scale:
         s = (_ue8m0_exp(s) << 23).view(torch.float32)
     A_fp8 = (groups / s.clamp(min=1e-12)).to(FP8_DTYPE)
