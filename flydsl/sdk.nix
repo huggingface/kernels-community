@@ -3,8 +3,6 @@
   stdenv,
 
   closureInfo,
-  jq,
-  patchelf-old,
   removeReferencesTo,
 
   # The native FlyDSL build (Python package with the extensions), and the LLVM it
@@ -40,8 +38,6 @@ stdenv.mkDerivation {
   dontFixup = true;
 
   nativeBuildInputs = [
-    jq
-    patchelf-old
     removeReferencesTo
   ];
 
@@ -135,24 +131,6 @@ stdenv.mkDerivation {
         for lib in $libsDir/*.so $libsDir/*.so.*; do
           remove-references-to "''${removeRefs[@]}" $lib
         done
-
-        # FlyDSL generates device code at runtime. These are the GPUs that its
-        # README lists as tested (MI300X, MI350/MI355X, Radeon AI PRO R9700, gfx1250).
-        archs='["gfx942", "gfx950", "gfx1201", "gfx1250"]'
-
-        jq -n \
-          --arg id "$sdkId" \
-          --argjson archs "$archs" \
-          '{
-            name: "${kernelName}",
-            id: $id,
-            version: 1,
-            license: "Apache-2.0",
-            upstream: "https://github.com/ROCm/FlyDSL",
-            "python-depends": [],
-            "kernel-depends": [],
-            backend: { type: "rocm", archs: $archs }
-          }' > $variantDir/metadata.json
 
         runHook postInstall
   '';
