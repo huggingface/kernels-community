@@ -131,6 +131,48 @@ def test_apply_rotary_transformers_cos_without_batch_dim():
         torch.testing.assert_close(k_out, k_ref, atol=5e-3, rtol=5e-3)
 
 @pytest.mark.kernels_ci
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA/ROCm device")
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("unsqueeze_dim", [1, 2])
+def test_apply_rotary_transformers_backward(batch, unsqueeze_dim):
+    # Gradients must flow back to q / k (and match the PyTorch reference), not be silently dropped.
+    torch.manual_seed(0)
+    S, H, D = 32, 8, 64
+    shape = (batch, H, S, D) if unsqueeze_dim == 1 else (batch, S, H, D)
+    kv_shape = (batch, 2, S, D) if unsqueeze_dim == 1 else (batch, S, 2, D)
+    q = torch.randn(shape, device="cuda", dtype=torch.float32, requires_grad=True)
+    k = torch.randn(kv_shape, device="cuda", dtype=torch.float32, requires_grad=True)
+    positions = torch.stack([torch.arange(S, device="cuda") + 5 * i for i in range(batch)])
+    cos, sin = _full_head_dim_cos_sin(positions, D, torch.float32)
+    grad_q, grad_k = torch.randn_like(q), torch.randn_like(k)
+
+    q_ref, k_ref = (
+        _apply_rotary_pos_emb_ref(x, cos.unsqueeze(unsqueeze_dim), sin.unsqueeze(unsqueeze_dim)) for x in (q, k)
+    )
+    q_ref_grad, k_ref_grad = torch.autograd.grad((q_ref, k_ref), (q, k), (grad_q, grad_k))
+
+    for fn in (aiter_rope.apply_rotary_transformers, aiter_rope.layers.apply_rotary_transformers()):
+        q_out, k_out = fn(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+        q_grad, k_grad = torch.autograd.grad((q_out, k_out), (q, k), (grad_q, grad_k))
+        torch.testing.assert_close(q_grad, q_ref_grad, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(k_grad, k_ref_grad, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA/ROCm device")
+def test_apply_rotary_transformers_backward_cos_sin_raises():
+    # Gradients w.r.t. cos / sin are not implemented: error out instead of silently dropping them.
+    S, D = 16, 64
+    q = torch.randn(1, 4, S, D, device="cuda", requires_grad=True)
+    k = torch.randn(1, 2, S, D, device="cuda", requires_grad=True)
+    cos, sin = _full_head_dim_cos_sin(torch.arange(S, device="cuda")[None], D, torch.float32)
+    cos.requires_grad_()
+    q_out, _ = aiter_rope.apply_rotary_transformers(q, k, cos, sin)
+    with pytest.raises(RuntimeError, match="cos"):
+        q_out.sum().backward()
+
+
+@pytest.mark.kernels_ci
 def test_layer_signature_matches_function():
     # `kernels` rejects a layer whose forward signature differs from the function it replaces.
     layer_params = list(
