@@ -490,12 +490,9 @@ template <typename Policy, typename T, bool Paged>
 void kc_dispatch_flags(sycl::queue& queue, const chunk_prefill_args_t& args) {
   const bool lse = args.softmax_lse != nullptr;
   if (args.is_local) {
-    // vllm-xpu-kernels builds Local without LSE only.
-    if (args.is_causal) {
-      kc_launch<Policy, T, Paged, true, true, false>(queue, args);
-    } else {
-      kc_launch<Policy, T, Paged, false, true, false>(queue, args);
-    }
+    // vllm-xpu-kernels builds Local without LSE only, and runs a causal window
+    // as a non-causal one with window_size_right = 0.
+    kc_launch<Policy, T, Paged, false, true, false>(queue, args);
   } else if (args.is_causal) {
     if (lse) kc_launch<Policy, T, Paged, true, false, true>(queue, args);
     else     kc_launch<Policy, T, Paged, true, false, false>(queue, args);

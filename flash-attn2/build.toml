@@ -404,7 +404,6 @@ src = [
     "flash_attn_xpu/src/prefill/chunk_prefill_kernel.hpp",
     "flash_attn_xpu/src/prefill/chunk_prefill_mainloop.hpp",
     "flash_attn_xpu/src/prefill/xe35/chunk_prefill_mainloop.hpp",
-    "flash_attn_xpu/src/prefill/xe35/xe2d_payloads.hpp",
     "flash_attn_xpu/src/prefill/chunk_prefill_epilogue.hpp",
     "flash_attn_xpu/src/prefill/chunk_prefill_scheduler.hpp",
     "flash_attn_xpu/src/decode/paged_decode_kernel.hpp",
