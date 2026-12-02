@@ -13,7 +13,7 @@ class dynamic_causal_conv1d_fn(nn.Module):
         state) followed by the tokens; fewer than `kernel_size - 1` history inputs are zero-padded
     static_weight: (kernel_size, channels)
     dynamic_weights: (batch, seq_len, num_heads, kernel_size)
-    seq_idx: (batch, seq_len), optional, keeps packed sequences apart; the history counts as the first token's sequence
+    seq_idx (kwarg): (batch, seq_len), optional, keeps packed sequences apart; the history counts as the first token's sequence
 
     out: (batch, seq_len, channels), float32
     """
@@ -25,9 +25,9 @@ class dynamic_causal_conv1d_fn(nn.Module):
         hidden_states: torch.Tensor,
         static_weight: torch.Tensor,
         dynamic_weights: torch.Tensor,
-        seq_idx: torch.Tensor | None = None,
         **kwargs,
     ):
+        seq_idx = kwargs.pop("seq_idx", None)
         return dynamic_causal_conv1d(
             hidden_states, static_weight, dynamic_weights, seq_idx
         )
