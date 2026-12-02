@@ -24,7 +24,7 @@ BUILDER_DAYS = 14
 SEVERITIES = ("error", "warn", "info")
 FLAGS = {
     "release-failed": ("error", "last release build failed on at least one platform"),
-    "abi-fail": ("error", "nightly `kernel-builder check-abi` failed"),
+    "abi-fail": ("error", "nightly `kernel-tool check-abi` failed"),
     "missing-torch": ("error", "Hub has no variant for one of the current Torch versions"),
     "pending-merge": ("warn", "current Torch variants only exist in an open Hub PR on the vendor repo"),
     "needs-rebuild": ("warn", "published build used a different builder than main's flake.lock"),
