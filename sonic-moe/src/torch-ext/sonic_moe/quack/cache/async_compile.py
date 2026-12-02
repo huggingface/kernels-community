@@ -41,9 +41,12 @@ from __future__ import annotations
 import base64
 import contextlib
 import fcntl
+import functools
 import importlib
 import os
 import pickle
+import sys
+import warnings
 from concurrent.futures import Future, ProcessPoolExecutor
 from multiprocessing import get_context
 from typing import NamedTuple, Optional
@@ -311,7 +314,30 @@ def _make_executor(jobs: int) -> ProcessPoolExecutor:
     return ProcessPoolExecutor(
         max_workers=jobs,
         mp_context=ctx,
-        initializer=_pool_initializer,
+        initializer=functools.partial(exec, _WORKER_BOOTSTRAP, _worker_bootstrap_globals()),
+    )
+
+
+# Vendored in a kernel: register the kernel package (without running its `__init__`, which
+# resolves kernel dependencies and only works while `kernels` loads it) under the name it was
+# loaded as, so job references to its modules resolve, then run the real initializer.
+_WORKER_BOOTSTRAP = """
+import importlib, importlib.util, sys
+if root not in sys.modules:
+    spec = importlib.util.spec_from_file_location(
+        root, path + "/__init__.py", submodule_search_locations=[path]
+    )
+    sys.modules[root] = importlib.util.module_from_spec(spec)
+importlib.import_module(module)._pool_initializer(*initargs)
+"""
+
+
+def _worker_bootstrap_globals() -> dict:
+    root = __name__.split(".", 1)[0]
+    return dict(
+        root=root,
+        path=list(sys.modules[root].__path__)[0],
+        module=__name__,
         initargs=_detect_arch_env(),
     )
 
@@ -538,6 +564,22 @@ def get_active_pool() -> Optional[CompilePool]:
     return None if _suppress_depth > 0 else _active_pool
 
 
+_pool_ok: Optional[bool] = None
+
+
+def _pool_starts() -> bool:
+    """Check once that a pool worker starts; otherwise compile in-process."""
+    global _pool_ok
+    if _pool_ok is None:
+        try:
+            get_shared_executor().submit(int).result(timeout=600)
+            _pool_ok = True
+        except Exception as e:
+            warnings.warn(f"quack: compile pool unavailable ({type(e).__name__}: {e}), compiling in-process")
+            _pool_ok = False
+    return _pool_ok
+
+
 @contextlib.contextmanager
 def pool_scope():
     """Activate a compile pool for the duration of the block.
@@ -557,5 +599,13 @@ def pool_scope():
     if _active_pool is not None:
         yield _active_pool
         return
-    # Vendored in a kernel: pool workers cannot import its generated module name.
-    yield None
+    if not _pool_starts():
+        yield None
+        return
+    pool = CompilePool(executor=get_shared_executor())
+    _active_pool = pool
+    try:
+        yield pool
+    finally:
+        _active_pool = None
+        pool.shutdown()

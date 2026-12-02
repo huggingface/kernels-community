@@ -171,27 +171,87 @@ replace in="torch-ext/sonic_moe/quack/cache/async_compile.py" count=1 \
 """#
 
 // The autotuner compiles candidate configs in a process pool, whose workers unpickle each job
-// by module name. The kernel is loaded under a generated module name that the workers cannot
-// import, so they die on every job: QuACK then recompiles in-process, after first timing most
-// configs as failed (QuACK v0.6.1 picked an untuned config). Compile in-process from the start.
+// by module name. The kernel is loaded under a generated module name that only exists in the
+// parent's `sys.modules`, so the workers died on every job (QuACK v0.6.1 then timed every config
+// as failed and ran an untuned one). Each worker registers the kernel package under that name
+// first; the initializer is a stdlib callable, since the worker cannot unpickle one of ours yet.
+// If the workers still fail to start, compile in-process.
+replace in="torch-ext/sonic_moe/quack/cache/async_compile.py" count=1 \
+    find=#"""
+        initializer=_pool_initializer,
+        initargs=_detect_arch_env(),
+    )
+"""# \
+    with=#"""
+        initializer=functools.partial(exec, _WORKER_BOOTSTRAP, _worker_bootstrap_globals()),
+    )
+
+
+# Vendored in a kernel: register the kernel package (without running its `__init__`, which
+# resolves kernel dependencies and only works while `kernels` loads it) under the name it was
+# loaded as, so job references to its modules resolve, then run the real initializer.
+_WORKER_BOOTSTRAP = """
+import importlib, importlib.util, sys
+if root not in sys.modules:
+    spec = importlib.util.spec_from_file_location(
+        root, path + "/__init__.py", submodule_search_locations=[path]
+    )
+    sys.modules[root] = importlib.util.module_from_spec(spec)
+importlib.import_module(module)._pool_initializer(*initargs)
+"""
+
+
+def _worker_bootstrap_globals() -> dict:
+    root = __name__.split(".", 1)[0]
+    return dict(
+        root=root,
+        path=list(sys.modules[root].__path__)[0],
+        module=__name__,
+        initargs=_detect_arch_env(),
+    )
+"""#
 replace in="torch-ext/sonic_moe/quack/cache/async_compile.py" count=1 \
     find=#"""
         yield _active_pool
         return
     pool = CompilePool(executor=get_shared_executor())
-    _active_pool = pool
-    try:
-        yield pool
-    finally:
-        _active_pool = None
-        pool.shutdown()
 """# \
     with=#"""
         yield _active_pool
         return
-    # Vendored in a kernel: pool workers cannot import its generated module name.
-    yield None
+    if not _pool_starts():
+        yield None
+        return
+    pool = CompilePool(executor=get_shared_executor())
 """#
+replace in="torch-ext/sonic_moe/quack/cache/async_compile.py" count=1 \
+    find=#"""
+@contextlib.contextmanager
+def pool_scope():
+"""# \
+    with=#"""
+_pool_ok: Optional[bool] = None
+
+
+def _pool_starts() -> bool:
+    """Check once that a pool worker starts; otherwise compile in-process."""
+    global _pool_ok
+    if _pool_ok is None:
+        try:
+            get_shared_executor().submit(int).result(timeout=600)
+            _pool_ok = True
+        except Exception as e:
+            warnings.warn(f"quack: compile pool unavailable ({type(e).__name__}: {e}), compiling in-process")
+            _pool_ok = False
+    return _pool_ok
+
+
+@contextlib.contextmanager
+def pool_scope():
+"""#
+replace in="torch-ext/sonic_moe/quack/cache/async_compile.py" count=1 \
+    find="\nimport fcntl\nimport importlib\nimport os\nimport pickle\n" \
+    with="\nimport fcntl\nimport functools\nimport importlib\nimport os\nimport pickle\nimport sys\nimport warnings\n"
 
 replace in="torch-ext/sonic_moe/quack/sort/generate_sorting_networks.py" count=1 \
     find=#"""
