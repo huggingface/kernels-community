@@ -10,7 +10,7 @@ ORG = "kernels-community"
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description=("Run `kernel-builder check-abi` for every top-level directory in the current repository.")
+        description=("Run `kernel-tool check-abi` for every top-level directory in the current repository.")
     )
     parser.add_argument(
         "--root",
@@ -26,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--clear-cache",
         action="store_true",
-        help="Whether to clear the cache after running `kernel-builder check-abi`.",
+        help="Whether to clear the cache after running `kernel-tool check-abi`.",
     )
     parser.add_argument(
         "--dry-run",
@@ -110,7 +110,7 @@ def _list_build_variants(repo_id: str) -> list[str]:
 def _download_kernel_build(repo_id: str, variant: str) -> Path:
     """Download one build variant of a Hub kernel and return the snapshot path.
 
-    `kernel-builder check-abi` operates on a local kernel directory containing a
+    `kernel-tool check-abi` operates on a local kernel directory containing a
     `build/` folder with the compiled variants, so we fetch a snapshot from the
     Hub before handing the path to the checker. Variants are fetched one at a
     time since all of them together (e.g. 70 GB for `layer-norm`) do not fit on
@@ -137,7 +137,7 @@ def _check_variant(directory: str, variant: str) -> str | None:
         logging.error(f"❌ Failed to download {variant} for {target}: {err}")
         return "error"
 
-    command = ["kernel-builder", "check-abi", str(kernel_dir)]
+    command = ["kernel-tool", "check-abi", str(kernel_dir)]
     logging.info("🧪 Running %s", " ".join(command))
     try:
         completed = subprocess.run(command, check=False)
@@ -154,7 +154,7 @@ def run_kernels_checks(directories: list[str], dry_run: bool, clear_cache: bool 
     for directory in directories:
         target = f"{ORG}/{directory}"
         if dry_run:
-            logging.info("🧪 Would run `kernel-builder check-abi` for %s", target)
+            logging.info("🧪 Would run `kernel-tool check-abi` for %s", target)
             continue
 
         try:

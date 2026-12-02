@@ -279,7 +279,7 @@ jobs:
           KERNEL: ${{ needs.setup.outputs.kernel }}
         run: |
           if [ -f "$KERNEL/CARD.md" ]; then
-            nix run -L github:huggingface/kernels#kernel-builder -- fill-card "$KERNEL" "$KERNEL/build/CARD.md"
+            nix run -L github:huggingface/kernels#kernel-tool -- fill-card "$KERNEL" "$KERNEL/build/CARD.md"
           fi
 
       - name: Set up Python for signing

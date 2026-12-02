@@ -16,6 +16,7 @@ KERNEL_SOURCE_MAPPING = {
     "aiter-rope": "https://github.com/ROCm/aiter",
     "causal-conv1d": "https://github.com/Dao-AILab/causal-conv1d",
     "deformable-detr": "",
+    "dynamic-conv1d": "",
     "einops": "https://github.com/arogozhnikov/einops",
     "finegrained-fp8": "",
     "flydsl": "https://github.com/ROCm/FlyDSL",
