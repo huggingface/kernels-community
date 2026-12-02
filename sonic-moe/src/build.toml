@@ -1,6 +1,6 @@
 [general]
 name = "sonic-moe"
-version = 3
+version = 4
 edition = 6
 license = "Apache-2.0"
 upstream = "https://github.com/Dao-AILab/sonic-moe"

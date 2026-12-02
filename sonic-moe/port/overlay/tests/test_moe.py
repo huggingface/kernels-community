@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(
     reason="SonicMoE requires Hopper (SM90) or newer GPU",
 )
 
-sonic_moe = kernels.get_kernel("kernels-community/sonic-moe", version=3)
+sonic_moe = kernels.get_kernel("kernels-community/sonic-moe", version=4)
 KernelBackendMoE = sonic_moe.KernelBackendMoE
 MoE = sonic_moe.MoE
 ActivationType = sonic_moe.enums.ActivationType
