@@ -1,13 +1,34 @@
 #include "torch_binding.h"
+#if defined(CPU_KERNEL)
+#include <ATen/ops/empty.h>
+#include <torch/library.h>
+#include <c10/util/Exception.h>
+#else
 #include <torch/csrc/stable/library.h>
 #include <torch/csrc/stable/ops.h>
 #include <torch/headeronly/util/Exception.h>
+#endif
 #include <vector>
 
 #include "registration.h"
 
 namespace {
 
+#if defined(CPU_KERNEL)
+activation_tensor contiguous_input(const activation_tensor& input) {
+  return input.contiguous();
+}
+
+activation_tensor allocate(const activation_tensor& input, bool gated) {
+  TORCH_CHECK(input.dim() > 0, "activation input must have rank >= 1");
+  auto shape = input.sizes().vec();
+  if (gated) {
+    TORCH_CHECK(shape.back() % 2 == 0, "gated input width must be even");
+    shape.back() /= 2;
+  }
+  return at::empty(shape, input.options());
+}
+#else
 activation_tensor contiguous_input(const activation_tensor& input) {
   return torch::stable::contiguous(input);
 }
@@ -22,6 +43,7 @@ activation_tensor allocate(const activation_tensor& input, bool gated) {
   }
   return torch::stable::new_empty(input, shape);
 }
+#endif
 
 template <auto Kernel, bool Gated, typename... Args>
 activation_tensor forward_impl(const activation_tensor& input, Args... args) {
@@ -38,6 +60,12 @@ activation_tensor silu_and_mul_forward(const activation_tensor& input) {
 }
 
 
+#if defined(CPU_KERNEL)
+activation_tensor silu_and_mul_backward(const activation_tensor&,
+                                        const activation_tensor&) {
+  TORCH_CHECK_NOT_IMPLEMENTED(false, "activation backward is not supported on CPU");
+}
+#else
 template <int64_t Kind>
 activation_tensor backward_impl(const activation_tensor& grad_output,
                                 const activation_tensor& input,
@@ -47,6 +75,11 @@ activation_tensor backward_impl(const activation_tensor& grad_output,
   auto grad_input = allocate(x, false);
   activation_backward(grad_input, grad, x, Kind, threshold);
   return grad_input;
+}
+
+activation_tensor silu_and_mul_backward(const activation_tensor& grad_output,
+                                 const activation_tensor& input) {
+  return backward_impl<6>(grad_output, input);
 }
 
 activation_tensor silu_forward(const activation_tensor& input) {
@@ -103,10 +136,6 @@ activation_tensor gelu_quick_backward(const activation_tensor& grad_output,
   return backward_impl<5>(grad_output, input);
 }
 
-activation_tensor silu_and_mul_backward(const activation_tensor& grad_output,
-                                 const activation_tensor& input) {
-  return backward_impl<6>(grad_output, input);
-}
 
 activation_tensor mul_and_silu_forward(const activation_tensor& input) {
   return forward_impl<&mul_and_silu, true>(input);
@@ -144,10 +173,15 @@ activation_tensor fatrelu_and_mul_backward(const activation_tensor& grad_output,
   return backward_impl<10>(grad_output, input, threshold);
 }
 
+#endif
 
 }  // namespace
 
+#if defined(CPU_KERNEL)
+TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
+#else
 STABLE_TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
+#endif
   ops.def("silu(Tensor! out, Tensor input) -> ()");
   ops.def("silu_forward(Tensor input) -> Tensor");
   ops.def("silu_backward(Tensor grad_output, Tensor input) -> Tensor");
@@ -184,6 +218,15 @@ STABLE_TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 }
 
 
+#if defined(CPU_KERNEL)
+#define ACTIVATION_CPU_IMPL(ns, key, m) TORCH_LIBRARY_IMPL(ns, key, m)
+ACTIVATION_CPU_IMPL(TORCH_EXTENSION_NAME, CPU, ops) {
+  ops.impl("silu_and_mul", &silu_and_mul);
+  ops.impl("silu_and_mul_forward", &silu_and_mul_forward);
+  ops.impl("silu_and_mul_backward", &silu_and_mul_backward);
+}
+#undef ACTIVATION_CPU_IMPL
+#else
 #if defined(CUDA_KERNEL) || defined(ROCM_KERNEL)
 STABLE_TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, ops) {
 #elif defined(XPU_KERNEL)
@@ -227,5 +270,7 @@ STABLE_TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, MPS, ops) {
   ops.impl("fatrelu_and_mul_forward", TORCH_BOX(&fatrelu_and_mul_forward));
   ops.impl("fatrelu_and_mul_backward", TORCH_BOX(&fatrelu_and_mul_backward));
 }
+
+#endif  // CPU_KERNEL
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

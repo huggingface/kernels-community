@@ -352,37 +352,45 @@ __device__ __forceinline__ float activation_grad(float x, float threshold) {
 // Reuse the expensive terms for both gated gradients. Keep the activation
 // and the upstream product rounded to T, matching the forward/eager contract.
 template <ActivationKind K, typename T>
-__device__ __forceinline__ void gated_backward(T a, T b, T grad, float threshold,
-                                                T& da, T& db) {
+__device__ __forceinline__ void gated_backward(
+    T a, T b, T grad, float threshold, T& da, T& db) {
   const float x = static_cast<float>(a);
   const float g = static_cast<float>(grad);
   const T g_act = static_cast<T>(g * static_cast<float>(b));
-  float value, derivative;
+
   if constexpr (K == ActivationKind::FatreluAndMul) {
     const bool active = x > threshold;
     da = active ? g_act : static_cast<T>(0.0f);
     db = static_cast<T>(g * (active ? x : 0.0f));
-    return;
-  } else if constexpr (K == ActivationKind::SiluAndMul || K == ActivationKind::MulAndSilu) {
-    const float denom = 1.0f + expf(-x);
-    const float sigmoid = 1.0f / denom;
-    value = x / denom;
-    derivative = sigmoid * (1.0f + x * (1.0f - sigmoid));
-  } else if constexpr (K == ActivationKind::GeluAndMul) {
-    const float cdf2 = 1.0f + erff(x * 0.7071067811865475f);
-    value = x * 0.5f * cdf2;
-    derivative = 0.5f * cdf2 + x * 0.3989422804014327f * expf(-0.5f * x * x);
   } else {
-    constexpr float beta = M_SQRT2 * M_2_SQRTPI * 0.5f;
-    constexpr float kappa = 0.044715f;
-    const float t = tanhf(beta * (x + kappa * (x * x * x)));
-    value = 0.5f * x * (1.0f + t);
-    derivative = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) *
-                 beta * (1.0f + 3.0f * kappa * (x * x));
+    float value, derivative;
+
+    if constexpr (K == ActivationKind::SiluAndMul ||
+                  K == ActivationKind::MulAndSilu) {
+      const float denom = 1.0f + expf(-x);
+      const float sigmoid = 1.0f / denom;
+      value = x / denom;
+      derivative = sigmoid * (1.0f + x * (1.0f - sigmoid));
+    } else if constexpr (K == ActivationKind::GeluAndMul) {
+      const float cdf2 = 1.0f + erff(x * 0.7071067811865475f);
+      value = x * 0.5f * cdf2;
+      derivative = 0.5f * cdf2 +
+                   x * 0.3989422804014327f * expf(-0.5f * x * x);
+    } else {
+      constexpr float beta = M_SQRT2 * M_2_SQRTPI * 0.5f;
+      constexpr float kappa = 0.044715f;
+      const float t = tanhf(beta * (x + kappa * (x * x * x)));
+      value = 0.5f * x * (1.0f + t);
+      derivative = 0.5f * (1.0f + t) +
+                   0.5f * x * (1.0f - t * t) *
+                       beta * (1.0f + 3.0f * kappa * (x * x));
+    }
+
+    da = static_cast<T>(static_cast<float>(g_act) * derivative);
+    db = static_cast<T>(g * static_cast<float>(static_cast<T>(value)));
   }
-  da = static_cast<T>(static_cast<float>(g_act) * derivative);
-  db = static_cast<T>(g * static_cast<float>(static_cast<T>(value)));
 }
+
 
 // A flat, coalesced grid-stride loop. Only gated activations need d for indexing.
 template <typename T, ActivationKind K>
