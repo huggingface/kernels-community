@@ -296,7 +296,7 @@ class DynamicCausalConv1dUpdateFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        raise RuntimeError(
+        raise NotImplementedError(
             "dynamic_causal_conv1d_update has no backward, use dynamic_causal_conv1d for training"
         )
 

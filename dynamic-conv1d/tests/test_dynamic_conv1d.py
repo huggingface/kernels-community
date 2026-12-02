@@ -180,7 +180,7 @@ def test_prefill_then_update():
     torch.testing.assert_close(torch.cat(out, 1), reference(x, static, dyn), **TOLERANCES[torch.float32][0])
 
     leaf = static.clone().requires_grad_()
-    with pytest.raises(RuntimeError, match="no backward"):
+    with pytest.raises(NotImplementedError, match="no backward"):
         UPDATE(torch.cat([state, x[:, -1, :, None]], -1), leaf, dyn[:, -1:]).sum().backward()
 
 
