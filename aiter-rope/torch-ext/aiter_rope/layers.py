@@ -1,51 +1,7 @@
 import torch
 import torch.nn as nn
 
-from .rope import (
-    RotateStyle,
-    rope_cached_bwd,
-    rope_cached_fwd,
-    rope_cached_positions_bwd,
-    rope_cached_positions_fwd,
-)
-
-
-_COMMON = dict(
-    rotate_style=int(RotateStyle.NEOX),
-    reuse_freqs_front_part=True,
-    nope_first=False,
-)
-
-
-class _RoPECachedFunction(torch.autograd.Function):
-    """RoPE on a `(seq, batch, heads, head_dim)` tensor, with AITER's backward kernels.
-
-    The rotation is linear in `x`, so its gradient is the inverse rotation of the output gradient. Gradients
-    w.r.t. `cos` / `sin` are not computed: they come from the rotary embedding, which has no trainable
-    parameters, so we error out instead of silently dropping them if they are ever needed.
-    """
-
-    @staticmethod
-    def forward(ctx, x, cos, sin, positions):
-        ctx.save_for_backward(cos, sin, positions)
-        if positions is None:
-            return rope_cached_fwd(x, cos, sin, **_COMMON)
-        return rope_cached_positions_fwd(x, cos, sin, positions, **_COMMON)
-
-    @staticmethod
-    def backward(ctx, grad_out):
-        if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
-            raise RuntimeError(
-                "aiter-rope does not compute gradients w.r.t. `cos` / `sin`. Detach them, or use the "
-                "PyTorch implementation of the rotary embedding."
-            )
-        cos, sin, positions = ctx.saved_tensors
-        grad_out = grad_out.contiguous()
-        if positions is None:
-            grad_x = rope_cached_bwd(grad_out, cos, sin, **_COMMON)
-        else:
-            grad_x = rope_cached_positions_bwd(grad_out, cos, sin, positions, **_COMMON)
-        return grad_x, None, None, None
+from .rope import RoPECachedPositions
 
 
 def _to_sbhd(t: torch.Tensor) -> torch.Tensor:
@@ -77,8 +33,8 @@ def _apply_rotary(q, k, cos, sin):
         positions = (
             torch.arange(batch * seq_len, device=cos.device).view(batch, seq_len).t()
         )
-    q_out_sbhd = _RoPECachedFunction.apply(q_sbhd, cos_freqs, sin_freqs, positions)
-    k_out_sbhd = _RoPECachedFunction.apply(k_sbhd, cos_freqs, sin_freqs, positions)
+    q_out_sbhd = RoPECachedPositions.apply(q_sbhd, cos_freqs, sin_freqs, positions)
+    k_out_sbhd = RoPECachedPositions.apply(k_sbhd, cos_freqs, sin_freqs, positions)
 
     return _to_bhsd(q_out_sbhd), _to_bhsd(k_out_sbhd)
 
