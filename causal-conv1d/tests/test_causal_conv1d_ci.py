@@ -67,5 +67,8 @@ def test_causal_conv1d_varlen_ci(itype):
 # Forward + backward with dilation, with and without seq_idx.
 @pytest.mark.parametrize("itype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("has_seq_idx", [False, True])
-def test_causal_conv1d_dilation_ci(itype, has_seq_idx):
-    upstream.test_causal_conv1d_dilation(seqlen=151, width=4, dilation=3, has_seq_idx=has_seq_idx, itype=itype)
+@pytest.mark.parametrize("batch", [1, 3])
+def test_causal_conv1d_dilation_ci(batch, itype, has_seq_idx):
+    upstream.test_causal_conv1d_dilation(
+        batch=batch, seqlen=150, width=4, dilation=3, has_seq_idx=has_seq_idx, itype=itype
+    )

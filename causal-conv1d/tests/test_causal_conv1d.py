@@ -374,12 +374,13 @@ def test_causal_conv1d_varlen(dim, seqlen, width, has_bias, silu_activation, ity
 @pytest.mark.parametrize("dilation", [2, 3])
 @pytest.mark.parametrize("width", [2, 4])
 @pytest.mark.parametrize("seqlen", [8, 151, 1024])
-def test_causal_conv1d_dilation(seqlen, width, dilation, has_seq_idx, itype):
+@pytest.mark.parametrize("batch", [1, 3])
+def test_causal_conv1d_dilation(batch, seqlen, width, dilation, has_seq_idx, itype):
     device = DEVICE
     rtol, atol = (3e-4, 1e-3) if itype == torch.float32 else (1e-2, 5e-2)
     rtolw, atolw = (1e-3, 1e-3)
     torch.random.manual_seed(seqlen + width + dilation)
-    batch, dim = 3, 64
+    dim = 64
     seqlens = []
     for b in range(batch):
         nsplits = torch.randint(1, 5, (1,)).item() if has_seq_idx else 0

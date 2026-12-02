@@ -138,7 +138,7 @@ def causal_conv1d_fn(
     phase_len = -(-seqlen // dilation)
     pad = phase_len * dilation - seqlen
     x = F.pad(x.transpose(1, 2), (0, 0, 0, pad)).reshape(batch, phase_len, dilation, dim)
-    x = x.transpose(1, 2).reshape(batch * dilation, phase_len, dim).transpose(1, 2)
+    x = x.transpose(1, 2).reshape(batch * dilation, phase_len, dim).contiguous().transpose(1, 2)
     if seq_idx is not None:
         seq_idx = F.pad(seq_idx, (0, pad)).reshape(batch, phase_len, dilation).transpose(1, 2)
         seq_idx = seq_idx.reshape(batch * dilation, phase_len).contiguous()
@@ -172,6 +172,8 @@ def causal_conv1d_ref(
     x = x.to(weight.dtype)
     seqlen = x.shape[-1]
     dim, width = weight.shape
+    if initial_states is not None and dilation != 1:
+        raise NotImplementedError("initial_states is not supported with dilation > 1")
     if initial_states is None:
         out = F.conv1d(x, weight.unsqueeze(1), bias, padding=(width - 1) * dilation, groups=dim, dilation=dilation)
     else:
