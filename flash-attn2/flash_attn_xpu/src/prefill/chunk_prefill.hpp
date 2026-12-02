@@ -490,9 +490,10 @@ template <typename Policy, typename T, bool Paged>
 void kc_dispatch_flags(sycl::queue& queue, const chunk_prefill_args_t& args) {
   const bool lse = args.softmax_lse != nullptr;
   if (args.is_local) {
-    // vllm-xpu-kernels builds Local without LSE only, and runs a causal window
-    // as a non-causal one with window_size_right = 0.
-    kc_launch<Policy, T, Paged, false, true, false>(queue, args);
+    // A causal window runs as a non-causal one with window_size_right = 0
+    // (as vllm-xpu-kernels). Local is built with LSE only (vllm-xpu-kernels
+    // builds it without), since flash-attn2 always returns the LSE.
+    kc_launch<Policy, T, Paged, false, true, true>(queue, args);
   } else if (args.is_causal) {
     if (lse) kc_launch<Policy, T, Paged, true, false, true>(queue, args);
     else     kc_launch<Policy, T, Paged, true, false, false>(queue, args);
@@ -509,7 +510,7 @@ void kc_dispatch_flags(sycl::queue& queue, const chunk_prefill_args_t& args) {
 // the standard tile only for block_size 32 or a multiple of 64.
 template <typename Policy, typename PolicyB16, typename T, bool Paged>
 bool kc_chunk_prefill(sycl::queue& queue, const chunk_prefill_args_t& args) {
-  if (args.is_local && args.softmax_lse != nullptr) return false;
+  if (args.is_local && args.softmax_lse == nullptr) return false;
   if constexpr (Paged) {
     auto kv_tile = [&](auto policy) {
       using P = decltype(policy);

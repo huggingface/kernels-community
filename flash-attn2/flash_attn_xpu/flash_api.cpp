@@ -1166,7 +1166,7 @@ mha_varlen_fwd(
           (head_size_og == 64 || head_size_og == 256)) ||
          (small_page && (head_size_og == 96 || head_size_og == 192 ||
                          head_size_og == 512))) &&
-        !needs_padding && !is_local &&
+        !needs_padding &&
         p_dropout == 0.0f && !return_softmax &&
         cu_seqlens_q.scalar_type() == at::kInt &&
         cu_seqlens_k.scalar_type() == at::kInt &&
@@ -1237,7 +1237,15 @@ mha_varlen_fwd(
         a.head_size = head_size_og;
         a.is_varlen = true;
         a.is_paged = is_paged;
-        a.is_causal = is_causal;
+        // As vllm-xpu-kernels: a causal window is a local window with
+        // right = 0. The kernel masks col < row - left and col > row + right
+        // (bottom-right aligned).
+        const int win_right = is_causal ? -1 : window_size_right;
+        const bool chunk_local = window_size_left >= 0 || win_right >= 0;
+        a.is_causal = is_causal && !chunk_local;
+        a.is_local = chunk_local;
+        a.window_size_left = window_size_left >= 0 ? window_size_left : max_seqlen_k;
+        a.window_size_right = is_causal ? 0 : win_right >= 0 ? win_right : max_seqlen_k;
         a.min_seqlen_q = skv_mixed ? 2 : 0;
         a.softmax_lse = softmax_lse.data_ptr<float>();
         a.lse_stride = total_q;
