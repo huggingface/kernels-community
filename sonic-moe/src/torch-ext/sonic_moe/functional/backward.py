@@ -9,7 +9,7 @@ import cutlass.cute as cute
 import torch
 import triton
 import triton.language as tl
-from ..quack.gemm_interface import gemm, gemm_dact
+from ..quack.gemm_interface import gemm, gemm_dgated
 
 from .._ops import add_op_namespace_prefix
 from ..utils import get_powers_of_2
@@ -69,10 +69,10 @@ def db2_and_ds_kernel(
         tk_grouped = E_count_start + tk_offsets
 
         # Gather token indices: [BLOCK_TK]
-        token_indices = tl.load(x_gather_idx_ptr + tk_grouped, mask=tk_mask, other=0).to(tl.int64)
+        token_indices = tl.load(x_gather_idx_ptr + tk_grouped, mask=tk_mask, other=0).to(tl.uint32)
 
         # Get scatter indices: [BLOCK_TK]
-        scatter_indices = tl.load(s_scatter_idx_ptr + tk_grouped, mask=tk_mask, other=0).to(tl.int64)
+        scatter_indices = tl.load(s_scatter_idx_ptr + tk_grouped, mask=tk_mask, other=0).to(tl.uint32)
 
         s = tl.load(s_ptr + scatter_indices, mask=tk_mask, other=0.0).to(tl.float32)
 
@@ -258,8 +258,13 @@ def _down_projection_backward_act(
     s_reverse_scatter_idx: torch.Tensor,
     activation_type: str,
 ) -> None:
+    assert activation_type in (
+        "swiglu",
+        "geglu",
+    ), f"QuACK gemm_gated only supports glu activations, got {activation_type}"
+
     s = topk_scores[s_scatter_idx]
-    _, _, ds_scattered = gemm_dact(
+    _, _, ds_scattered = gemm_dgated(
         dout,
         w2.permute(2, 0, 1),
         PreAct=h,

@@ -753,14 +753,8 @@ user asks to sync a sonic-moe release:
   experts on other ranks carry the sentinel id `E` and a zero routing weight,
   and must contribute nothing to the output or any gradient.
   `test_moe_ep_sentinels` checks this.
-- Drop the ported QuACK fix in `epilogue/ops.py` (Dao-AILab/quack#133) once the
-  pinned QuACK includes it (v0.6.5 and later).
-- The vendored QuACK runs on the `nvidia-cutlass-dsl` that kernel-builder ships
-  (4.6.1 at the time of writing), so check the release's `nvidia-cutlass-dsl`
-  pin in QuACK's `pyproject.toml` first: QuACK v0.6.5 needs >= 4.7 and fails to
-  import on 4.6.
-- Upstream also calls some QuACK ops as `torch.ops.quack.<name>`; the recipe
-  rewrites them to `quack_op("<name>")` from `quack/_ops_compat.py`.
+- Drop the ported QuACK fix in `gemm_act.py` (Dao-AILab/quack#133) once the
+  pinned QuACK includes it.
 - QuACK's ops go through `quack/_ops_compat.py` (overlay), which prefixes
   their names with `quack__` on top of `add_op_namespace_prefix`, since
   sonic-moe and QuACK both define ops such as `_topk_fwd`.

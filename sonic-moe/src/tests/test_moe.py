@@ -37,8 +37,7 @@ PROBLEM_SHAPES = [
 
 @pytest.mark.parametrize("problem_shape", PROBLEM_SHAPES)
 @pytest.mark.parametrize("add_bias", [False, True])
-@pytest.mark.parametrize("activation_type", [ActivationType.SWIGLU, ActivationType.RELU_SQ])
-def test_moe_forward_backward(problem_shape, add_bias, activation_type):
+def test_moe_forward_backward(problem_shape, add_bias):
     device = torch.device("cuda")
     dtype = torch.bfloat16
 
@@ -49,7 +48,7 @@ def test_moe_forward_backward(problem_shape, add_bias, activation_type):
             num_experts_per_tok=K,
             hidden_size=H,
             intermediate_size=I,
-            activation_function=activation_type,
+            activation_function=ActivationType.SWIGLU,
             add_bias=add_bias,
             std=0.02,
         ).to(dtype=dtype)
