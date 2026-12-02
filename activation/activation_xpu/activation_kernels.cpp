@@ -1,3 +1,6 @@
+#define _USE_MATH_DEFINES
+#include <cmath>
+
 #include <sycl/sycl.hpp>
 
 #include <torch/csrc/stable/tensor.h>
@@ -24,6 +27,10 @@ extern "C" AOTI_TORCH_EXPORT AOTITorchError
 namespace activation_xpu {
 
 namespace {
+
+constexpr float kInvSqrt2 = M_SQRT1_2;
+constexpr float kInvSqrt2Pi = M_SQRT1_2 * M_2_SQRTPI * 0.5f;
+constexpr float kSqrt2OverPi = M_SQRT2 * M_2_SQRTPI * 0.5f;
 
 // Aligned pack of `vec_size` elements, used to widen global memory accesses so
 // that a single work item issues one wide load/store instead of several narrow
@@ -178,7 +185,7 @@ template <typename scalar_t>
 struct GeluFn {
   // Equivalent to PyTorch GELU with 'none' approximation.
   scalar_t operator()(scalar_t x) const {
-    constexpr float kAlpha = 0.7071067811865475f;
+    constexpr float kAlpha = M_SQRT1_2;
     const float f = static_cast<float>(x);
     return static_cast<scalar_t>(f * 0.5f * (1.0f + sycl::erf(f * kAlpha)));
   }
@@ -188,7 +195,7 @@ template <typename scalar_t>
 struct GeluTanhFn {
   // Equivalent to PyTorch GELU with 'tanh' approximation.
   scalar_t operator()(scalar_t x) const {
-    constexpr float kBeta = 0.7978845608028654f;
+    constexpr float kBeta = M_SQRT2 * M_2_SQRTPI * 0.5f;
     constexpr float kKappa = 0.044715f;
     const float f = static_cast<float>(x);
     const float x_cube = f * f * f;
@@ -202,7 +209,7 @@ struct GeluNewFn {
   scalar_t operator()(scalar_t x) const {
     const float x_cube = static_cast<float>(x * x * x);
     const scalar_t inner = static_cast<scalar_t>(
-        0.79788456f *
+        kSqrt2OverPi *
         static_cast<float>(x + static_cast<scalar_t>(0.044715f * x_cube)));
     const scalar_t t =
         static_cast<scalar_t>(sycl::tanh(static_cast<float>(inner)));
@@ -214,7 +221,7 @@ template <typename scalar_t>
 struct GeluFastFn {
   scalar_t operator()(scalar_t x) const {
     const float f = static_cast<float>(x);
-    const float inner = f * 0.79788456f * (1.0f + 0.044715f * f * f);
+    const float inner = f * kSqrt2OverPi * (1.0f + 0.044715f * f * f);
     return static_cast<scalar_t>(0.5f * f * (1.0f + sycl::tanh(inner)));
   }
 };
@@ -445,13 +452,13 @@ inline float backward_derivative(float x, float threshold) {
     const float s = 1.0f / (1.0f + sycl::exp(-scale * x));
     return s * (1.0f + scale * x * (1.0f - s));
   } else if constexpr (K == 1) {
-    return 0.5f * (1.0f + sycl::erf(x * 0.7071067811865475f)) +
-           x * 0.3989422804014327f * sycl::exp(-0.5f * x * x);
+    return 0.5f * (1.0f + sycl::erf(x * kInvSqrt2)) +
+           x * kInvSqrt2Pi * sycl::exp(-0.5f * x * x);
   } else {
     const float x2 = x * x;
-    const float t = sycl::tanh(0.7978845608028654f * x * (1.0f + 0.044715f * x2));
+    const float t = sycl::tanh(kSqrt2OverPi * x * (1.0f + 0.044715f * x2));
     return 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) *
-           0.7978845608028654f * (1.0f + 3.0f * 0.044715f * x2);
+           kSqrt2OverPi * (1.0f + 3.0f * 0.044715f * x2);
   }
 }
 
@@ -460,31 +467,32 @@ inline void gated_backward(T a, T b, T grad, float threshold, T& da, T& db) {
   const float x = static_cast<float>(a);
   const float g = static_cast<float>(grad);
   const T g_act = static_cast<T>(g * static_cast<float>(b));
-  float value, derivative;
   if constexpr (K == 10) {
     const bool active = x > threshold;
     da = active ? g_act : static_cast<T>(0.0f);
     db = static_cast<T>(g * (active ? x : 0.0f));
-    return;
-  } else if constexpr (K == 6 || K == 7) {
-    const float denom = 1.0f + sycl::exp(-x);
-    const float sigmoid = 1.0f / denom;
-    value = x / denom;
-    derivative = sigmoid * (1.0f + x * (1.0f - sigmoid));
-  } else if constexpr (K == 8) {
-    const float cdf2 = 1.0f + sycl::erf(x * 0.7071067811865475f);
-    value = x * 0.5f * cdf2;
-    derivative = 0.5f * cdf2 + x * 0.3989422804014327f * sycl::exp(-0.5f * x * x);
   } else {
-    constexpr float beta = 0.7978845608028654f;
-    constexpr float kappa = 0.044715f;
-    const float t = sycl::tanh(beta * (x + kappa * (x * x * x)));
-    value = 0.5f * x * (1.0f + t);
-    derivative = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) *
-                 beta * (1.0f + 3.0f * kappa * (x * x));
+    float value, derivative;
+    if constexpr (K == 6 || K == 7) {
+      const float denom = 1.0f + sycl::exp(-x);
+      const float sigmoid = 1.0f / denom;
+      value = x / denom;
+      derivative = sigmoid * (1.0f + x * (1.0f - sigmoid));
+    } else if constexpr (K == 8) {
+      const float cdf2 = 1.0f + sycl::erf(x * kInvSqrt2);
+      value = x * 0.5f * cdf2;
+      derivative = 0.5f * cdf2 + x * kInvSqrt2Pi * sycl::exp(-0.5f * x * x);
+    } else {
+      constexpr float beta = M_SQRT2 * M_2_SQRTPI * 0.5f;
+      constexpr float kappa = 0.044715f;
+      const float t = sycl::tanh(beta * (x + kappa * (x * x * x)));
+      value = 0.5f * x * (1.0f + t);
+      derivative = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) *
+                   beta * (1.0f + 3.0f * kappa * (x * x));
+    }
+    da = static_cast<T>(static_cast<float>(g_act) * derivative);
+    db = static_cast<T>(g * static_cast<float>(static_cast<T>(value)));
   }
-  da = static_cast<T>(static_cast<float>(g_act) * derivative);
-  db = static_cast<T>(g * static_cast<float>(static_cast<T>(value)));
 }
 
 template <typename T, int K>

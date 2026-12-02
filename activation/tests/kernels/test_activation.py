@@ -9,13 +9,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from .utils import opcheck
 from .allclose_default import get_default_atol, get_default_rtol
+from .utils import opcheck
 
 DTYPES = [torch.half, torch.bfloat16, torch.float]
-NUM_TOKENS = [7, 83, 2048]  # Arbitrary values for testing
-D = [512, 13824]  # Arbitrary values for testing
-SEEDS = [0]
 
 
 def _devices() -> list[str]:
@@ -99,247 +96,220 @@ def silu(x: torch.Tensor) -> torch.Tensor:
     return F.silu(x)
 
 
-ACT_AND_MUL_NAMES = ["silu_and_mul", "mul_and_silu", "gelu", "gelu_tanh", "fatrelu"]
-
-
-def act_and_mul_check(
-    activation_name: str,
-    num_tokens: int,
-    d: int,
-    dtype: torch.dtype,
-    seed: int,
-    device: str,
-    *,
-    backward: bool = False,
-    compiled: bool = False,
-) -> None:
-    random.seed(seed)
-    torch.manual_seed(seed)
-    x = torch.randn(num_tokens, 2 * d, dtype=dtype, device=device)
-    args = ()
-    if activation_name == "silu_and_mul":
-        torch_fn = silu_and_mul
-        fn = activation.silu_and_mul
-        op = activation.ops.silu_and_mul
-        layer = activation.layers.SiluAndMul()
-    elif activation_name == "mul_and_silu":
-        torch_fn = mul_and_silu
-        fn = activation.mul_and_silu
-        op = activation.ops.mul_and_silu
-        layer = activation.layers.MulAndSilu()
-    elif activation_name == "gelu":
-        torch_fn = lambda x: gelu_and_mul(x, "none")
-        fn = activation.gelu_and_mul
-        op = activation.ops.gelu_and_mul
-        layer = activation.layers.GeluAndMul()
-    elif activation_name == "gelu_tanh":
-        torch_fn = lambda x: gelu_and_mul(x, "tanh")
-        fn = activation.gelu_tanh_and_mul
-        op = activation.ops.gelu_tanh_and_mul
-        layer = activation.layers.GeluTanhAndMul()
-    elif activation_name == "fatrelu":
-        threshold = random.uniform(0, 1)
-        torch_fn = lambda x: fatrelu_and_mul(x, threshold)
-        fn = lambda out, x: activation.fatrelu_and_mul(out, x, threshold)
-        op = activation.ops.fatrelu_and_mul
-        layer = activation.layers.FatreluAndMul(threshold)
-        args = (threshold,)
-
-    if backward:
-        backward_check(torch_fn, op, layer, x, args, compiled=compiled)
-        return
-
-    out_shape = x.shape[:-1] + (x.shape[-1] // 2,)
-    out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
-    out = fn(out, x)
-    mod_out = layer(x)
-    ref_out = torch_fn(x)
-
-    # Keep the original exact comparison outside Metal, whose shaders compute
-    # the activation and multiplication in FP32 before rounding once.
-    atol = get_default_atol(out) if x.device.type == "mps" else 0.0
-    rtol = get_default_rtol(out) if x.device.type == "mps" else 0.0
-    torch.testing.assert_close(out, ref_out, atol=atol, rtol=rtol)
-    torch.testing.assert_close(mod_out, ref_out, atol=atol, rtol=rtol)
-    torch.testing.assert_close(mod_out, out, atol=0.0, rtol=0.0)
-
-    out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
-    if activation_name == "fatrelu":
-        opcheck(op, (out, x, threshold))
-    else:
-        opcheck(op, (out, x))
-
-
-@pytest.mark.parametrize("activation_name", ACT_AND_MUL_NAMES)
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-@pytest.mark.parametrize("d", D)
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("seed", SEEDS)
-@pytest.mark.parametrize("device", DEVICES)
-@torch.inference_mode()
-def test_act_and_mul(
-    activation_name: str,
-    num_tokens: int,
-    d: int,
-    dtype: torch.dtype,
-    seed: int,
-    device: str,
-) -> None:
-    act_and_mul_check(activation_name, num_tokens, d, dtype, seed, device)
-
-
-@pytest.mark.kernels_ci
-@pytest.mark.parametrize("activation_name", ACT_AND_MUL_NAMES)
-@torch.inference_mode()
-def test_act_and_mul_ci(activation_name: str) -> None:
-    act_and_mul_check(
-        activation_name,
-        num_tokens=7,
-        d=512,
-        dtype=torch.half,
-        seed=0,
-        device=DEVICES[0],
-    )
-
-
-ACTIVATION_FNS = [
-    (
-        gelu_fast,
-        activation.gelu_fast,
-        activation.ops.gelu_fast,
-        activation.layers.FastGELU,
+# Keep the original gated and elementwise mappings separate.
+THRESHOLD = random.Random(0).uniform(0, 1)
+ACT_AND_MUL_FNS = {
+    "silu_and_mul": (silu_and_mul, activation.layers.SiluAndMul, ()),
+    "mul_and_silu": (mul_and_silu, activation.layers.MulAndSilu, ()),
+    "gelu_and_mul": (lambda x: gelu_and_mul(x, "none"), activation.layers.GeluAndMul, ()),
+    "gelu_tanh_and_mul": (lambda x: gelu_and_mul(x, "tanh"), activation.layers.GeluTanhAndMul, ()),
+    "fatrelu_and_mul": (
+        lambda x: fatrelu_and_mul(x, THRESHOLD),
+        activation.layers.FatreluAndMul,
+        (THRESHOLD,),
     ),
-    (
-        gelu_new,
-        activation.gelu_new,
-        activation.ops.gelu_new,
-        activation.layers.NewGELU,
-    ),
-    (
-        gelu_quick,
-        activation.gelu_quick,
-        activation.ops.gelu_quick,
-        activation.layers.QuickGELU,
-    ),
-    (
-        gelu_tanh,
-        activation.gelu_tanh,
-        activation.ops.gelu_tanh,
-        activation.layers.GeluTanh,
-    ),
-    (
-        silu,
-        activation.silu,
-        activation.ops.silu,
-        activation.layers.Silu,
-    ),
-    (
-        gelu,
-        activation.gelu,
-        activation.ops.gelu,
-        activation.layers.Gelu,
-    ),
+}
+ACTIVATION_FNS = {
+    "gelu_fast": (gelu_fast, activation.layers.FastGELU, ()),
+    "gelu_new": (gelu_new, activation.layers.NewGELU, ()),
+    "gelu_quick": (gelu_quick, activation.layers.QuickGELU, ()),
+    "gelu_tanh": (gelu_tanh, activation.layers.GeluTanh, ()),
+    "silu": (silu, activation.layers.Silu, ()),
+    "gelu": (gelu, activation.layers.Gelu, ()),
+}
+ACTIVATIONS = {**ACT_AND_MUL_FNS, **ACTIVATION_FNS}
+
+# Same six regular shape combinations as before, with a small CI case.
+SHAPES = [
+    pytest.param((7, 512), marks=pytest.mark.kernels_ci),
+    (7, 13824),
+    (83, 512),
+    (83, 13824),
+    (2048, 512),
+    (2048, 13824),
 ]
+CI_DTYPES = [pytest.param(torch.half, marks=pytest.mark.kernels_ci),
+             torch.bfloat16, torch.float]
 
 
-def activation_check(
-    activation_fns,
-    num_tokens: int,
-    d: int,
-    dtype: torch.dtype,
-    seed: int,
-    device: str,
-    *,
-    backward: bool = False,
-    compiled: bool = False,
-) -> None:
-    torch.manual_seed(seed)
-    x = torch.randn(num_tokens, d, dtype=dtype, device=device)
-    torch_fn, fn, op, cls = activation_fns
-    layer = cls()
-    if backward:
-        backward_check(torch_fn, op, layer, x, compiled=compiled)
-        return
+def input_shape(shape, name):
+    if name in ACT_AND_MUL_FNS:
+        return (*shape[:-1], 2 * shape[-1])
+    return shape
 
-    out = fn(torch.empty_like(x), x)
-    layer_out = layer(x)
-    ref_out = torch_fn(x)
+
+def assert_close(actual, expected):
     torch.testing.assert_close(
-        out, ref_out, atol=get_default_atol(out), rtol=get_default_rtol(out)
-    )
-    torch.testing.assert_close(
-        out, layer_out, atol=get_default_atol(out), rtol=get_default_rtol(out)
-    )
-
-    out = torch.empty_like(x)
-    opcheck(op, (out, x))
-
-
-@pytest.mark.parametrize("activation_fns", ACTIVATION_FNS)
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS)
-@pytest.mark.parametrize("d", D)
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("seed", SEEDS)
-@pytest.mark.parametrize("device", DEVICES)
-@torch.inference_mode()
-def test_activation(
-    activation_fns,
-    num_tokens: int,
-    d: int,
-    dtype: torch.dtype,
-    seed: int,
-    device: str,
-) -> None:
-    activation_check(activation_fns, num_tokens, d, dtype, seed, device)
-
-
-@pytest.mark.kernels_ci
-@pytest.mark.parametrize("activation_fns", ACTIVATION_FNS)
-@torch.inference_mode()
-def test_activation_ci(activation_fns) -> None:
-    activation_check(
-        activation_fns,
-        num_tokens=7,
-        d=512,
-        dtype=torch.half,
-        seed=0,
-        device=DEVICES[0],
+        actual, expected, atol=get_default_atol(actual), rtol=get_default_rtol(actual)
     )
 
 
-# The shapes above are all vector-width multiples over naturally aligned
-# storage; these are neither, so a vectorized backend must take its scalar path.
-@pytest.mark.parametrize("d", [1, 13, 4097])
+def reference_grad(name, x, y, grad):
+    # Fast/New GELU use the analytical tanh-GELU derivative in FP32.
+    if name in ("gelu_fast", "gelu_new"):
+        y = F.gelu(x.float(), approximate="tanh").to(x.dtype)
+    return torch.autograd.grad(y, x, grad)[0]
+
+
+@pytest.mark.parametrize("name", ACTIVATIONS)
+@pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("device", DEVICES)
 @torch.inference_mode()
-def test_act_and_mul_unaligned(d: int, dtype: torch.dtype, device: str) -> None:
+def test_activation_forward(name, shape, dtype, device):
     torch.manual_seed(0)
-    num_tokens = 5
-    base = torch.randn(num_tokens * 2 * d + 1, dtype=dtype, device=device)
-    x = base[1:].view(num_tokens, 2 * d)
+    reference, cls, args = ACTIVATIONS[name]
+    x = torch.randn(input_shape(shape, name), dtype=dtype, device=device)
+    out = torch.empty(shape, dtype=dtype, device=device)
+    y = getattr(activation, name)(out, x, *args)
+    mod_y = cls(*args)(x)
+    ref_y = reference(x)
 
-    out = torch.empty(num_tokens, d, dtype=dtype, device=device)
-    out = activation.silu_and_mul(out, x)
+    if name in ACT_AND_MUL_FNS and x.device.type != "mps":
+        torch.testing.assert_close(y, ref_y, atol=0, rtol=0)
+        torch.testing.assert_close(mod_y, ref_y, atol=0, rtol=0)
+    else:
+        assert_close(y, ref_y)
+        assert_close(mod_y, y)
+    if name in ACT_AND_MUL_FNS:
+        torch.testing.assert_close(mod_y, y, atol=0, rtol=0)
+    opcheck(getattr(activation.ops, name), (torch.empty_like(out), x, *args))
 
-    atol = get_default_atol(out) if x.device.type == "mps" else 0.0
-    rtol = get_default_rtol(out) if x.device.type == "mps" else 0.0
-    torch.testing.assert_close(out, silu_and_mul(x), atol=atol, rtol=rtol)
+
+def backward_check(name, x, *, check_ops=False):
+    reference, cls, args = ACTIVATIONS[name]
+    x = x.detach().requires_grad_(True)
+    ref_x = x.detach().clone().requires_grad_(True)
+    y, ref_y = cls(*args)(x), reference(ref_x)
+    assert_close(y, ref_y)
+    if not x.is_contiguous():
+        grad = torch.randn((*y.shape[:-1], 2 * y.shape[-1]),
+                           dtype=y.dtype, device=y.device)[..., ::2]
+    else:
+        grad = torch.randn_like(y)
+    dx = torch.autograd.grad(y, x, grad)[0]
+    assert_close(dx, reference_grad(name, ref_x, ref_y, grad))
+
+    forward_op = getattr(activation.ops, name + "_forward")
+    backward_op = getattr(activation.ops, name + "_backward")
+    with torch.no_grad():
+        direct_dx = backward_op(grad, x.detach(), *args)
+    torch.testing.assert_close(direct_dx, dx, atol=0, rtol=0)
+    if check_ops:
+        opcheck(forward_op, (x, *args))
+        opcheck(backward_op, (grad.detach(), x.detach(), *args))
+
+
+@pytest.mark.parametrize("name", ACTIVATIONS)
+@pytest.mark.parametrize("dtype", CI_DTYPES)
+@pytest.mark.parametrize("device", DEVICES)
+def test_activation_backward(name, dtype, device):
+    torch.manual_seed(0)
+    x = torch.randn(input_shape((7, 512), name), dtype=dtype, device=device)
+    backward_check(name, x, check_ops=True)
+
+
+def edge_check(name, x, shape, output_offset=0):
+    reference, _, args = ACTIVATIONS[name]
+    # Guard the mutable output to catch out-of-bounds vector-tail writes.
+    with torch.inference_mode():
+        size = math.prod(shape)
+        storage = torch.full((size + output_offset + 8,), 42.0,
+                             dtype=x.dtype, device=x.device)
+        out = storage[output_offset:output_offset + size].view(shape)
+        getattr(activation.ops, name)(out, x.contiguous(), *args)
+        assert_close(out, reference(x))
+        assert (storage[:output_offset] == 42).all()
+        assert (storage[output_offset + size:] == 42).all()
+
+    backward_check(name, x)
+
+
+@pytest.mark.parametrize("name", ACTIVATIONS)
+@pytest.mark.parametrize("dtype", CI_DTYPES)
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("shape", [(1,), (3, 13), (0, 13), (3, 0)])
+def test_activation_edge_cases(name, dtype, device, shape):
+    torch.manual_seed(0)
+    x = torch.randn(input_shape(shape, name), dtype=dtype, device=device)
+    edge_check(name, x, shape)
+
+
+@pytest.mark.parametrize("name", ACTIVATIONS)
+@pytest.mark.parametrize("dtype", CI_DTYPES)
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("misaligned", ["input", "output"])
+def test_activation_alignment(name, dtype, device, misaligned):
+    torch.manual_seed(0)
+    shape = (3, 16)
+    in_shape = input_shape(shape, name)
+    input_offset = int(misaligned == "input")
+    x = torch.randn(math.prod(in_shape) + input_offset,
+                    dtype=dtype, device=device)[input_offset:].view(in_shape)
+    edge_check(name, x, shape, output_offset=int(misaligned == "output"))
+
+
+@pytest.mark.parametrize("name", ACTIVATIONS)
+@pytest.mark.parametrize("dtype", CI_DTYPES)
+@pytest.mark.parametrize("device", DEVICES)
+def test_activation_noncontiguous(name, dtype, device):
+    torch.manual_seed(0)
+    shape = (2, 3, 13)
+    in_shape = input_shape(shape, name)
+    x = torch.randn((*in_shape[:-1], 2 * in_shape[-1]),
+                    dtype=dtype, device=device)[..., ::2]
+    edge_check(name, x, shape)
+
+
+# Reuse one compiled graph across these shapes; 0 and 1 can specialize.
+COMPILE_SHAPES = [(7, 512), (11, 512), (19, 768), (5, 13), (7, 512)]
+
+
+@pytest.mark.parametrize("name", ACTIVATIONS)
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("training", [False, True], ids=["inference", "training"])
+def test_activation_compile_fullgraph(name, dtype, device, training):
+    torch.manual_seed(0)
+    reference, cls, args = ACTIVATIONS[name]
+    layer = cls(*args).train(training)
+    # Retain graph-capture coverage on MPS at the PyTorch 2.10 baseline.
+    backend = "aot_eager" if torch.device(device).type == "mps" else "inductor"
+
+    def check(shape):
+        x = torch.randn(input_shape(shape, name), dtype=dtype, device=device,
+                        requires_grad=training)
+        ref_x = x.detach().clone().requires_grad_(training)
+        y, ref_y = compiled(x), reference(ref_x)
+        assert_close(y, ref_y)
+        if training:
+            grad = torch.randn_like(y)
+            dx = torch.autograd.grad(y, x, grad)[0]
+            assert_close(dx, reference_grad(name, ref_x, ref_y, grad))
+
+    torch.compiler.reset()
+    try:
+        compiled = torch.compile(layer, backend=backend, fullgraph=True, dynamic=True)
+        with (torch.enable_grad() if training else torch.inference_mode()):
+            check(COMPILE_SHAPES[0])  # Warm up both forward and backward.
+            with torch.compiler.set_stance("fail_on_recompile"):
+                for shape in COMPILE_SHAPES[1:]:
+                    check(shape)
+    finally:
+        torch.compiler.reset()
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("shape", [(0, 128), (3, 0)])
 @torch.inference_mode()
-def test_empty_input(dtype: torch.dtype, device: str, shape) -> None:
-    x = torch.empty(shape, dtype=dtype, device=device)
-    gated_shape = shape[:-1] + (shape[-1] // 2,)
-
-    assert activation.silu_and_mul(torch.empty(gated_shape, dtype=dtype, device=device), x).shape == gated_shape
-    assert activation.silu(torch.empty_like(x), x).shape == shape
-    assert activation.fatrelu_and_mul(torch.empty(gated_shape, dtype=dtype, device=device), x, 0.0).shape == gated_shape
-    # An invalid (empty grid) launch is only reported by the next kernel launch.
-    torch.ones(1, device=device).add_(1).cpu()
+def test_act_and_mul_large_unaligned(dtype, device):
+    torch.manual_seed(0)
+    x = torch.randn(5 * 2 * 4097 + 1, dtype=dtype, device=device)[1:].view(5, 8194)
+    out = activation.silu_and_mul(torch.empty((5, 4097), dtype=dtype, device=device), x)
+    if x.device.type == "mps":
+        assert_close(out, silu_and_mul(x))
+    else:
+        torch.testing.assert_close(out, silu_and_mul(x), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("dtype", [torch.half, torch.bfloat16])
@@ -356,78 +326,27 @@ def test_gelu_fast_rounding(dtype: torch.dtype, device: str) -> None:
     torch.testing.assert_close(out, gelu_fast(x), atol=1e-5, rtol=rtol)
 
 
-def backward_check(torch_fn, op, layer, x, args=(), *, compiled=False):
-    name = op.__name__
-    forward_op = getattr(activation.ops, f"{name}_forward")
-    backward_op = getattr(activation.ops, f"{name}_backward")
-
-    x = x.detach().requires_grad_(True)
-    ref_x = x.detach().clone().requires_grad_(True)
-    if compiled:
-        layer = torch.compile(layer, backend="aot_eager", fullgraph=True)
-
-    out = layer(x)
-    ref_out = torch_fn(ref_x)
-    torch.testing.assert_close(
-        out, ref_out, atol=get_default_atol(out), rtol=get_default_rtol(out)
-    )
-
-    grad = torch.randn_like(out)
-    # Fast/New GELU use the analytical tanh-GELU derivative in FP32.
-    if name in ("gelu_fast", "gelu_new"):
-        grad_ref = F.gelu(ref_x.float(), approximate="tanh").to(ref_x.dtype)
-    else:
-        grad_ref = ref_out
-    (ref_dx,) = torch.autograd.grad(grad_ref, ref_x, grad)
-    (dx,) = torch.autograd.grad(out, x, grad)
-    torch.testing.assert_close(
-        dx, ref_dx, atol=get_default_atol(dx), rtol=get_default_rtol(dx)
-    )
-
-    with torch.no_grad():
-        direct_dx = backward_op(grad, x.detach(), *args)
-    torch.testing.assert_close(direct_dx, dx, atol=0.0, rtol=0.0)
-
-    # Use the same repository helper as the original mutable-op tests.
-    if not compiled:
-        opcheck(forward_op, (x, *args))
-        opcheck(backward_op, (grad.detach(), x.detach(), *args))
-
-
-@pytest.mark.parametrize("activation_name", ACT_AND_MUL_NAMES)
+@pytest.mark.kernels_ci
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("device", DEVICES)
-def test_act_and_mul_backward(activation_name: str, dtype: torch.dtype, device: str) -> None:
-    act_and_mul_check(activation_name, 7, 512, dtype, 0, device, backward=True)
-
-
-@pytest.mark.parametrize("activation_fns", ACTIVATION_FNS)
-@pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("device", DEVICES)
-def test_activation_backward(activation_fns, dtype: torch.dtype, device: str) -> None:
-    activation_check(activation_fns, 7, 512, dtype, 0, device, backward=True)
+def test_fatrelu_threshold_boundary(dtype, device):
+    threshold = 0.25
+    eps = torch.finfo(dtype).eps
+    a = torch.tensor([threshold - eps, threshold, threshold + eps],
+                     dtype=dtype, device=device)
+    b = torch.tensor([2., -3., 4.], dtype=dtype, device=device)
+    x = torch.cat((a, b)).requires_grad_(True)
+    y = activation.layers.FatreluAndMul(threshold)(x)
+    (dx,) = torch.autograd.grad(y, x, torch.ones_like(y))
+    active = a.float() > threshold
+    torch.testing.assert_close(y, torch.where(active, a, 0.) * b, atol=0, rtol=0)
+    expected_dx = torch.cat((torch.where(active, b, 0.), torch.where(active, a, 0.)))
+    torch.testing.assert_close(dx, expected_dx, atol=0, rtol=0)
 
 
 @pytest.mark.kernels_ci
-@pytest.mark.parametrize("activation_name", ACT_AND_MUL_NAMES)
-def test_act_and_mul_backward_ci(activation_name: str) -> None:
-    act_and_mul_check(activation_name, 7, 512, torch.half, 0, DEVICES[0], backward=True)
-
-
-@pytest.mark.kernels_ci
-@pytest.mark.parametrize("activation_fns", ACTIVATION_FNS)
-def test_activation_backward_ci(activation_fns) -> None:
-    activation_check(activation_fns, 7, 512, torch.half, 0, DEVICES[0], backward=True)
-
-
 @pytest.mark.parametrize("device", DEVICES)
-def test_backward_compile(device: str) -> None:
-    act_and_mul_check("silu_and_mul", 7, 13, torch.float, 0, device, backward=True, compiled=True)
-    activation_check(ACTIVATION_FNS[4], 7, 13, torch.float, 0, device, backward=True, compiled=True)
-
-
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("shape", [(0, 128), (3, 0), (3, 26)])
-def test_backward_noncontiguous_or_empty(device: str, shape) -> None:
-    x = torch.randn(shape[::-1], dtype=torch.float, device=device).transpose(0, 1)
-    backward_check(silu_and_mul, activation.ops.silu_and_mul, activation.layers.SiluAndMul(), x)
+@pytest.mark.parametrize("shape", [(3, 13), (0, 13)])
+def test_odd_gated_width(shape, device):
+    with pytest.raises(RuntimeError):
+        activation.layers.SiluAndMul()(torch.empty(shape, device=device))

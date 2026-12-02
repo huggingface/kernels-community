@@ -2,6 +2,7 @@
 #include <torch/headeronly/util/Exception.h>
 #include <torch/csrc/inductor/aoti_torch/c/shim_mps.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -66,7 +67,10 @@ void encode(AOTIMetalKernelFunctionHandle function, void* context) {
   if (args.grid_rank == 1) {
     args.status = aoti_torch_mps_dispatch_single(function, args.grid[0]);
   } else {
-    args.status = aoti_torch_mps_dispatch_array(function, args.grid, args.grid_rank);
+    // Use a conservative cap rather than assuming every pipeline supports 1024.
+    const uint64_t group[2] = {std::min<uint64_t>(args.grid[0], 256), 1};
+    args.status = aoti_torch_mps_dispatch_array_with_group_size(
+        function, args.grid, args.grid_rank, group, 2);
   }
 }
 
@@ -125,14 +129,24 @@ void launch(const char* name, Tensor& out, const Tensor& input,
   args.tensors[0] = out.get();
   args.tensors[1] = input.get();
   args.num_tensors = 2;
-  args.scalars[args.num_scalars++] = d;
-  if (with_threshold) args.scalars[args.num_scalars++] = threshold_bits(threshold);
-  // The vectorized shaders require all row starts and both halves to align.
-  args.scalars[args.num_scalars++] =
-      d % 4 == 0 && input.storage_offset() % 4 == 0 && out.storage_offset() % 4 == 0;
-  args.grid[0] = (d + 7) / 8;
-  args.grid[1] = out.numel() / d;
-  args.grid_rank = 2;
+  const bool aligned = input.storage_offset() % 4 == 0 &&
+                       out.storage_offset() % 4 == 0;
+  if (gated) {
+    args.scalars[args.num_scalars++] = d;
+    if (with_threshold) args.scalars[args.num_scalars++] = threshold_bits(threshold);
+    // Both halves and every row start must be vector-aligned.
+    args.scalars[args.num_scalars++] = aligned && d % 4 == 0;
+    args.grid[0] = (d + 7) / 8;
+    args.grid[1] = out.numel() / d;
+    args.grid_rank = 2;
+  } else {
+    // Elementwise activations are flat: odd row widths do not affect alignment.
+    const int64_t count = out.numel();
+    args.scalars[args.num_scalars++] = count;
+    args.scalars[args.num_scalars++] = aligned;
+    args.grid[0] = (count + 7) / 8;
+    args.grid_rank = 1;
+  }
   dispatch(name, input.scalar_type(), args);
 }
 

@@ -26,6 +26,10 @@ using torch::stable::Tensor;
 
 namespace vllm {
 
+constexpr float kInvSqrt2 = M_SQRT1_2;
+constexpr float kInvSqrt2Pi = M_SQRT1_2 * M_2_SQRTPI * 0.5f;
+constexpr float kSqrt2OverPi = M_SQRT2 * M_2_SQRTPI * 0.5f;
+
 template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&),
           bool act_first>
 __device__ __forceinline__ scalar_t compute(const scalar_t& x,
@@ -255,7 +259,7 @@ namespace vllm {
 template <typename T>
 __device__ __forceinline__ T gelu_new_kernel(const T& x) {
   const float x3 = (float)(x * x * x);
-  const T t = (T)tanhf((T)(0.79788456f * (float)(x + (T)(0.044715f * x3))));
+  const T t = (T)tanhf((T)(kSqrt2OverPi * (float)(x + (T)(0.044715f * x3))));
   return ((T)0.5) * x * (((T)1.0) + t);
 }
 
@@ -265,7 +269,7 @@ __device__ __forceinline__ T gelu_fast_kernel(const T& x) {
   // results that depended on how the compiler contracted them (hipcc and
   // nvcc differed), and lost up to several ulps at small |x|.
   const float f = (float)x;
-  const float t = tanhf(f * 0.79788456f * (1.0f + 0.044715f * f * f));
+  const float t = tanhf(f * kSqrt2OverPi * (1.0f + 0.044715f * f * f));
   return (T)(0.5f * f * (1.0f + t));
 }
 
@@ -335,12 +339,12 @@ __device__ __forceinline__ float activation_grad(float x, float threshold) {
     const float s = 1.0f / (1.0f + expf(-scale * x));
     return s * (1.0f + scale * x * (1.0f - s));
   } else if constexpr (K == ActivationKind::Gelu || K == ActivationKind::GeluAndMul) {
-    return 0.5f * (1.0f + erff(x * 0.7071067811865475f)) +
-           x * 0.3989422804014327f * expf(-0.5f * x * x);
+    return 0.5f * (1.0f + erff(x * kInvSqrt2)) +
+           x * kInvSqrt2Pi * expf(-0.5f * x * x);
   } else if constexpr (K == ActivationKind::FatreluAndMul) {
     return x > threshold ? 1.0f : 0.0f;
   } else {
-    constexpr float beta = 0.7978845608028654f;
+    constexpr float beta = M_SQRT2 * M_2_SQRTPI * 0.5f;
     constexpr float kappa = 0.044715f;
     const float x2 = x * x;
     const float t = tanhf(beta * x * (1.0f + kappa * x2));
@@ -352,45 +356,38 @@ __device__ __forceinline__ float activation_grad(float x, float threshold) {
 // Reuse the expensive terms for both gated gradients. Keep the activation
 // and the upstream product rounded to T, matching the forward/eager contract.
 template <ActivationKind K, typename T>
-__device__ __forceinline__ void gated_backward(
-    T a, T b, T grad, float threshold, T& da, T& db) {
+__device__ __forceinline__ void gated_backward(T a, T b, T grad, float threshold,
+                                                T& da, T& db) {
   const float x = static_cast<float>(a);
   const float g = static_cast<float>(grad);
   const T g_act = static_cast<T>(g * static_cast<float>(b));
-
   if constexpr (K == ActivationKind::FatreluAndMul) {
     const bool active = x > threshold;
     da = active ? g_act : static_cast<T>(0.0f);
     db = static_cast<T>(g * (active ? x : 0.0f));
   } else {
     float value, derivative;
-
-    if constexpr (K == ActivationKind::SiluAndMul ||
-                  K == ActivationKind::MulAndSilu) {
+    if constexpr (K == ActivationKind::SiluAndMul || K == ActivationKind::MulAndSilu) {
       const float denom = 1.0f + expf(-x);
       const float sigmoid = 1.0f / denom;
       value = x / denom;
       derivative = sigmoid * (1.0f + x * (1.0f - sigmoid));
     } else if constexpr (K == ActivationKind::GeluAndMul) {
-      const float cdf2 = 1.0f + erff(x * 0.7071067811865475f);
+      const float cdf2 = 1.0f + erff(x * kInvSqrt2);
       value = x * 0.5f * cdf2;
-      derivative = 0.5f * cdf2 +
-                   x * 0.3989422804014327f * expf(-0.5f * x * x);
+      derivative = 0.5f * cdf2 + x * kInvSqrt2Pi * expf(-0.5f * x * x);
     } else {
       constexpr float beta = M_SQRT2 * M_2_SQRTPI * 0.5f;
       constexpr float kappa = 0.044715f;
       const float t = tanhf(beta * (x + kappa * (x * x * x)));
       value = 0.5f * x * (1.0f + t);
-      derivative = 0.5f * (1.0f + t) +
-                   0.5f * x * (1.0f - t * t) *
-                       beta * (1.0f + 3.0f * kappa * (x * x));
+      derivative = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) *
+                   beta * (1.0f + 3.0f * kappa * (x * x));
     }
-
     da = static_cast<T>(static_cast<float>(g_act) * derivative);
     db = static_cast<T>(g * static_cast<float>(static_cast<T>(value)));
   }
 }
-
 
 // A flat, coalesced grid-stride loop. Only gated activations need d for indexing.
 template <typename T, ActivationKind K>
