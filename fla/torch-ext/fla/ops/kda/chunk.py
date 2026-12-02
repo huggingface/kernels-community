@@ -167,6 +167,11 @@ class ChunkKDAFunction(torch.autograd.Function):
             ctx.saved_tensors
         )
 
+        if q.device.type == "xpu":
+            raise NotImplementedError(
+                "Chunk Kimi Delta Attention backward is not supported on XPU."
+            )
+
         dq, dk, dv, db, dg, dh0, dA, dbias = chunk_kda_bwd(
             q=q,
             k=k,
