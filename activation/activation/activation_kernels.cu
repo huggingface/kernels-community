@@ -16,6 +16,7 @@ extern "C" AOTITorchError aoti_torch_get_current_cuda_stream(
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 #include "cuda_compat.h"
@@ -348,50 +349,72 @@ __device__ __forceinline__ float activation_grad(float x, float threshold) {
   }
 }
 
+// Reuse the expensive terms for both gated gradients. Keep the activation
+// and the upstream product rounded to T, matching the forward/eager contract.
 template <ActivationKind K, typename T>
-__device__ __forceinline__ T gated_activation(const T& x, float threshold) {
-  if constexpr (K == ActivationKind::SiluAndMul || K == ActivationKind::MulAndSilu) {
-    return silu_kernel(x);
+__device__ __forceinline__ void gated_backward(T a, T b, T grad, float threshold,
+                                                T& da, T& db) {
+  const float x = static_cast<float>(a);
+  const float g = static_cast<float>(grad);
+  const T g_act = static_cast<T>(g * static_cast<float>(b));
+  float value, derivative;
+  if constexpr (K == ActivationKind::FatreluAndMul) {
+    const bool active = x > threshold;
+    da = active ? g_act : static_cast<T>(0.0f);
+    db = static_cast<T>(g * (active ? x : 0.0f));
+    return;
+  } else if constexpr (K == ActivationKind::SiluAndMul || K == ActivationKind::MulAndSilu) {
+    const float denom = 1.0f + expf(-x);
+    const float sigmoid = 1.0f / denom;
+    value = x / denom;
+    derivative = sigmoid * (1.0f + x * (1.0f - sigmoid));
   } else if constexpr (K == ActivationKind::GeluAndMul) {
-    return gelu_kernel(x);
-  } else if constexpr (K == ActivationKind::GeluTanhAndMul) {
-    return gelu_tanh_kernel(x);
+    const float cdf2 = 1.0f + erff(x * 0.7071067811865475f);
+    value = x * 0.5f * cdf2;
+    derivative = 0.5f * cdf2 + x * 0.3989422804014327f * expf(-0.5f * x * x);
   } else {
-    return fatrelu_kernel(x, threshold);
+    constexpr float beta = M_SQRT2 * M_2_SQRTPI * 0.5f;
+    constexpr float kappa = 0.044715f;
+    const float t = tanhf(beta * (x + kappa * (x * x * x)));
+    value = 0.5f * x * (1.0f + t);
+    derivative = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) *
+                 beta * (1.0f + 3.0f * kappa * (x * x));
+  }
+  da = static_cast<T>(static_cast<float>(g_act) * derivative);
+  db = static_cast<T>(g * static_cast<float>(static_cast<T>(value)));
+}
+
+// A flat, coalesced grid-stride loop. Only gated activations need d for indexing.
+template <typename T, ActivationKind K>
+__global__ void activation_backward_kernel(
+    T* __restrict__ grad_input, const T* __restrict__ grad_output,
+    const T* __restrict__ input, int64_t d, int64_t count, float threshold) {
+  constexpr bool gated = static_cast<int64_t>(K) >= 6;
+  constexpr bool act_first = K != ActivationKind::MulAndSilu;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += stride) {
+    const T g = VLLM_LDG(&grad_output[i]);
+    if constexpr (gated) {
+      const int64_t base = i + (i / d) * d;
+      const int64_t ai = base + (act_first ? 0 : d);
+      const int64_t bi = base + (act_first ? d : 0);
+      gated_backward<K>(VLLM_LDG(&input[ai]), VLLM_LDG(&input[bi]), g,
+                        threshold, grad_input[ai], grad_input[bi]);
+    } else {
+      grad_input[i] = static_cast<T>(static_cast<float>(g) * activation_grad<K>(
+          static_cast<float>(VLLM_LDG(&input[i])), threshold));
+    }
   }
 }
 
 template <typename T, ActivationKind K>
-__global__ void activation_backward_kernel(
-    T* __restrict__ grad_input, const T* __restrict__ grad_output,
-    const T* __restrict__ input, int64_t d, float threshold) {
-  constexpr bool gated = static_cast<int64_t>(K) >= 6;
-  const int64_t token = blockIdx.x;
-  const int64_t in_base = token * (gated ? 2 * d : d);
-  const int64_t out_base = token * d;
-
-  for (int64_t j = threadIdx.x; j < d; j += blockDim.x) {
-    const float g = static_cast<float>(VLLM_LDG(&grad_output[out_base + j]));
-    if constexpr (gated) {
-      constexpr bool act_first = K != ActivationKind::MulAndSilu;
-      const int64_t a_idx = in_base + j + (act_first ? 0 : d);
-      const int64_t b_idx = in_base + j + (act_first ? d : 0);
-      const T a = VLLM_LDG(&input[a_idx]);
-      const T b = VLLM_LDG(&input[b_idx]);
-      const float af = static_cast<float>(a);
-      // Match the rounded activation and upstream multiply in PyTorch eager.
-      const T g_act = static_cast<T>(g * static_cast<float>(b));
-      float da = static_cast<float>(g_act) * activation_grad<K>(af, threshold);
-      if constexpr (K == ActivationKind::FatreluAndMul) {
-        da = af > threshold ? static_cast<float>(g_act) : 0.0f;
-      }
-      grad_input[a_idx] = static_cast<T>(da);
-      grad_input[b_idx] = static_cast<T>(g * static_cast<float>(gated_activation<K>(a, threshold)));
-    } else {
-      const float a = static_cast<float>(VLLM_LDG(&input[in_base + j]));
-      grad_input[in_base + j] = static_cast<T>(g * activation_grad<K>(a, threshold));
-    }
-  }
+void launch_backward(T* dx, const T* grad, const T* x, int64_t d, int64_t count,
+                     float threshold, cudaStream_t stream) {
+  constexpr int block = 256;
+  const int64_t grid = std::min<int64_t>((count - 1) / block + 1, 65535);
+  activation_backward_kernel<T, K><<<grid, block, 0, stream>>>(
+      dx, grad, x, d, count, threshold);
 }
 
 }  // namespace vllm
@@ -423,10 +446,7 @@ void activation_backward(Tensor& grad_input, const Tensor& grad_output,
   }
   if (input.numel() == 0) return;
 
-  const int64_t tokens = input.numel() / width;
-  STD_TORCH_CHECK(tokens <= std::numeric_limits<int>::max(), "Token count exceeds grid limit");
-  const dim3 grid(tokens);
-  const dim3 block(std::min<int64_t>(d, 1024));
+  const int64_t count = grad_output.numel();
   const torch::stable::accelerator::DeviceGuard device_guard(input.get_device_index());
   void* stream_ptr = nullptr;
   TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(input.get_device_index(), &stream_ptr));
@@ -434,12 +454,10 @@ void activation_backward(Tensor& grad_input, const Tensor& grad_output,
 
 #define LAUNCH_BWD(ID, KIND)                                                     \
   case ID:                                                                      \
-    vllm::activation_backward_kernel<scalar_t, vllm::ActivationKind::KIND>       \
-        <<<grid, block, 0, stream>>>(                                            \
-            grad_input.mutable_data_ptr<scalar_t>(),                       \
-            grad_output.const_data_ptr<scalar_t>(),                \
-            input.const_data_ptr<scalar_t>(),                      \
-            d, static_cast<float>(threshold));                                  \
+    vllm::launch_backward<scalar_t, vllm::ActivationKind::KIND>(                 \
+        grad_input.mutable_data_ptr<scalar_t>(),                                 \
+        grad_output.const_data_ptr<scalar_t>(), input.const_data_ptr<scalar_t>(),  \
+        d, count, static_cast<float>(threshold), stream);                       \
     break
 
   VLLM_STABLE_DISPATCH_FLOATING_TYPES(input.scalar_type(), "activation_backward", [&] {

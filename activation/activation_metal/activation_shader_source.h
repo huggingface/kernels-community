@@ -1081,11 +1081,41 @@ inline float activation_backward_derivative(float x, uint kind, float threshold)
            0.7978845608028654f * (1.0f + 3.0f * 0.044715f * x2);
 }
 
-inline float activation_backward_gate_value(float x, uint kind, float threshold) {
-    if (kind == 6u || kind == 7u) return silu_f(x);
-    if (kind == 8u) return gelu_f(x);
-    if (kind == 9u) return gelu_tanh_f(x);
-    return fatrelu_f(x, threshold);
+// The activation kind is uniform across a dispatch. Reuse sigmoid/erf/tanh
+// for the two gradients instead of evaluating the activation twice.
+template <typename T>
+inline void gated_backward(T a, T b, T grad, uint kind, float threshold,
+                           thread T& da, thread T& db) {
+    float x = float(a);
+    float g = float(grad);
+    float g_act = g * float(b);
+    float value, derivative;
+    if (kind == 10u) {
+        bool active = x > threshold;
+        da = T(active ? g_act : 0.0f);
+        db = T(g * (active ? x : 0.0f));
+        return;
+    } else if (kind == 6u || kind == 7u) {
+        float denom = 1.0f + metal::exp(-x);
+        float sigmoid = 1.0f / denom;
+        value = x / denom;
+        derivative = sigmoid * (1.0f + x * (1.0f - sigmoid));
+    } else if (kind == 8u) {
+        float cdf2 = metal::fma(erf_approx(x * 0.7071067811865475f), 1.0f, 1.0f);
+        value = 0.5f * x * cdf2;
+        derivative = 0.5f * cdf2 + x * 0.3989422804014327f * metal::exp(-0.5f * x * x);
+    } else {
+        constexpr float beta = 0.7978845608028654f;
+        constexpr float kappa = 0.044715f;
+        float x2 = x * x;
+        float t = metal::tanh(beta * metal::fma(kappa * x2, x, x));
+        value = 0.5f * x * (1.0f + t);
+        derivative = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) *
+                     beta * (1.0f + 3.0f * kappa * x2);
+    }
+    // Metal forward rounds once, after multiplying; retain that contract.
+    da = T(g_act * derivative);
+    db = T(g * value);
 }
 
 template <typename T>
@@ -1093,21 +1123,19 @@ inline void activation_backward_impl(device T* dx,
                                      device const T* g,
                                      device const T* x,
                                      uint d, uint kind, float threshold,
-                                     uint i) {
-    float upstream = float(g[i]);
+                                     uint count, uint i) {
+    if (i >= count) return;
     if (kind < 6u) {
-        dx[i] = T(upstream * activation_backward_derivative(float(x[i]), kind, threshold));
+        dx[i] = T(float(g[i]) * activation_backward_derivative(float(x[i]), kind, threshold));
         return;
     }
     uint base = (i / d) * (2u * d) + i % d;
     uint ai = base + (kind == 7u ? d : 0u);
     uint bi = base + (kind == 7u ? 0u : d);
-    float a = float(x[ai]);
-    float g_act = upstream * float(x[bi]);
-    float da = kind == 10u ? (a > threshold ? g_act : 0.0f)
-                         : g_act * activation_backward_derivative(a, kind, threshold);
-    dx[ai] = T(da);
-    dx[bi] = T(upstream * activation_backward_gate_value(a, kind, threshold));
+    T da, db;
+    gated_backward<T>(x[ai], x[bi], g[i], kind, threshold, da, db);
+    dx[ai] = da;
+    dx[bi] = db;
 }
 
 kernel void activation_backward_f32(
@@ -1123,7 +1151,7 @@ kernel void activation_backward_f32(
     const uint kind = kind_arg.x;
     const float threshold = as_type<float>(threshold_arg.x);
     const uint count = count_arg.x;
-    if (i < count) activation_backward_impl(dx, g, x, d, kind, threshold, i);
+    activation_backward_impl<float>(dx, g, x, d, kind, threshold, count, i);
 }
 
 kernel void activation_backward_f16(
@@ -1139,7 +1167,7 @@ kernel void activation_backward_f16(
     const uint kind = kind_arg.x;
     const float threshold = as_type<float>(threshold_arg.x);
     const uint count = count_arg.x;
-    if (i < count) activation_backward_impl(dx, g, x, d, kind, threshold, i);
+    activation_backward_impl<half>(dx, g, x, d, kind, threshold, count, i);
 }
 
 // Native BF16 storage and vector accesses; activation math remains FP32.
@@ -1618,7 +1646,7 @@ kernel void activation_backward_bf16(
     const uint kind = kind_arg.x;
     const float threshold = as_type<float>(threshold_arg.x);
     const uint count = count_arg.x;
-    if (i < count) activation_backward_impl(dx, g, x, d, kind, threshold, i);
+    activation_backward_impl<bfloat>(dx, g, x, d, kind, threshold, count, i);
 }
 
 #endif  // __METAL_VERSION__ >= 310

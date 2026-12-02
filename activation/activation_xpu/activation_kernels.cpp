@@ -165,9 +165,7 @@ struct ActivationVecKernel {
 //
 // The functors take and return `scalar_t` so that each of them controls where
 // intermediate results are rounded. Most compute in `float` throughout, but
-// `gelu_new` and `gelu_fast` deliberately round intermediates to `scalar_t`,
-// matching the CUDA implementation so that results stay consistent across
-// backends.
+// `gelu_new` deliberately rounds intermediates to `scalar_t`, matching CUDA.
 template <typename scalar_t>
 struct SiluFn {
   scalar_t operator()(scalar_t x) const {
@@ -216,12 +214,8 @@ template <typename scalar_t>
 struct GeluFastFn {
   scalar_t operator()(scalar_t x) const {
     const float f = static_cast<float>(x);
-    const scalar_t inner = static_cast<scalar_t>(f * 0.79788456f) *
-                           (static_cast<scalar_t>(1.0f) +
-                            static_cast<scalar_t>(0.044715f * f) * x);
-    const scalar_t t =
-        static_cast<scalar_t>(sycl::tanh(static_cast<float>(inner)));
-    return static_cast<scalar_t>(0.5f) * x * (static_cast<scalar_t>(1.0f) + t);
+    const float inner = f * 0.79788456f * (1.0f + 0.044715f * f * f);
+    return static_cast<scalar_t>(0.5f * f * (1.0f + sycl::tanh(inner)));
   }
 };
 
@@ -444,68 +438,91 @@ void silu(torch::stable::Tensor& out, const torch::stable::Tensor& input) {
 namespace activation_xpu {
 namespace {
 
-inline float backward_derivative(float x, int64_t kind, float threshold) {
-  if (kind == 0 || kind == 5 || kind == 6 || kind == 7) {
-    const float k = kind == 5 ? 1.702f : 1.0f;
-    const float s = 1.0f / (1.0f + sycl::exp(-k * x));
-    return s * (1.0f + k * x * (1.0f - s));
-  }
-  if (kind == 1 || kind == 8) {
+template <int K>
+inline float backward_derivative(float x, float threshold) {
+  if constexpr (K == 0 || K == 5) {
+    constexpr float scale = K == 5 ? 1.702f : 1.0f;
+    const float s = 1.0f / (1.0f + sycl::exp(-scale * x));
+    return s * (1.0f + scale * x * (1.0f - s));
+  } else if constexpr (K == 1) {
     return 0.5f * (1.0f + sycl::erf(x * 0.7071067811865475f)) +
            x * 0.3989422804014327f * sycl::exp(-0.5f * x * x);
-  }
-  if (kind == 10) return x > threshold ? 1.0f : 0.0f;
-  const float x2 = x * x;
-  const float t = sycl::tanh(0.7978845608028654f * x * (1.0f + 0.044715f * x2));
-  return 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) *
-         0.7978845608028654f * (1.0f + 3.0f * 0.044715f * x2);
-}
-
-template <typename T>
-T backward_gate_value(T x, int64_t kind, float threshold) {
-  switch (kind) {
-    case 6:
-    case 7: return SiluFn<T>{}(x);
-    case 8: return GeluFn<T>{}(x);
-    case 9: return GeluTanhFn<T>{}(x);
-    default: return FatreluFn<T>{threshold}(x);
+  } else {
+    const float x2 = x * x;
+    const float t = sycl::tanh(0.7978845608028654f * x * (1.0f + 0.044715f * x2));
+    return 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) *
+           0.7978845608028654f * (1.0f + 3.0f * 0.044715f * x2);
   }
 }
 
-template <typename T>
+template <int K, typename T>
+inline void gated_backward(T a, T b, T grad, float threshold, T& da, T& db) {
+  const float x = static_cast<float>(a);
+  const float g = static_cast<float>(grad);
+  const T g_act = static_cast<T>(g * static_cast<float>(b));
+  float value, derivative;
+  if constexpr (K == 10) {
+    const bool active = x > threshold;
+    da = active ? g_act : static_cast<T>(0.0f);
+    db = static_cast<T>(g * (active ? x : 0.0f));
+    return;
+  } else if constexpr (K == 6 || K == 7) {
+    const float denom = 1.0f + sycl::exp(-x);
+    const float sigmoid = 1.0f / denom;
+    value = x / denom;
+    derivative = sigmoid * (1.0f + x * (1.0f - sigmoid));
+  } else if constexpr (K == 8) {
+    const float cdf2 = 1.0f + sycl::erf(x * 0.7071067811865475f);
+    value = x * 0.5f * cdf2;
+    derivative = 0.5f * cdf2 + x * 0.3989422804014327f * sycl::exp(-0.5f * x * x);
+  } else {
+    constexpr float beta = 0.7978845608028654f;
+    constexpr float kappa = 0.044715f;
+    const float t = sycl::tanh(beta * (x + kappa * (x * x * x)));
+    value = 0.5f * x * (1.0f + t);
+    derivative = 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) *
+                 beta * (1.0f + 3.0f * kappa * (x * x));
+  }
+  da = static_cast<T>(static_cast<float>(g_act) * derivative);
+  db = static_cast<T>(g * static_cast<float>(static_cast<T>(value)));
+}
+
+template <typename T, int K>
 struct ActivationBackwardKernel {
   T* dx;
   const T* g;
   const T* x;
   int64_t d;
   int64_t count;
-  int64_t kind;
   float threshold;
 
   void operator()(sycl::nd_item<1> item) const {
+    constexpr bool gated = K >= 6;
+    constexpr bool act_first = K != 7;
     const int64_t stride = item.get_global_range(0);
     for (int64_t i = item.get_global_id(0); i < count; i += stride) {
-      const float upstream = static_cast<float>(g[i]);
-      if (kind < 6) {
-        dx[i] = static_cast<T>(upstream * backward_derivative(
-            static_cast<float>(x[i]), kind, threshold));
-        continue;
+      if constexpr (gated) {
+        const int64_t base = i + (i / d) * d;
+        const int64_t ai = base + (act_first ? 0 : d);
+        const int64_t bi = base + (act_first ? d : 0);
+        gated_backward<K>(x[ai], x[bi], g[i], threshold, dx[ai], dx[bi]);
+      } else {
+        dx[i] = static_cast<T>(static_cast<float>(g[i]) *
+            backward_derivative<K>(static_cast<float>(x[i]), threshold));
       }
-      const int64_t base = (i / d) * (2 * d) + i % d;
-      const int64_t ai = base + (kind == 7 ? d : 0);
-      const int64_t bi = base + (kind == 7 ? 0 : d);
-      const T a = x[ai];
-      const float af = static_cast<float>(a);
-      const T g_act = static_cast<T>(upstream * static_cast<float>(x[bi]));
-      const float da = kind == 10
-          ? (af > threshold ? static_cast<float>(g_act) : 0.0f)
-          : static_cast<float>(g_act) * backward_derivative(af, kind, threshold);
-      dx[ai] = static_cast<T>(da);
-      dx[bi] = static_cast<T>(upstream * static_cast<float>(
-          backward_gate_value(a, kind, threshold)));
     }
   }
 };
+
+template <typename T, int K>
+void launch_backward(sycl::queue& queue, T* dx, const T* g, const T* x,
+                     int64_t d, int64_t count, float threshold) {
+  // Fixed target, clamped only to the device's supported work-group size.
+  const int64_t local = work_group_size(queue, 256);
+  const int64_t groups = std::min<int64_t>((count - 1) / local + 1, 65535);
+  queue.parallel_for(sycl::nd_range<1>(sycl::range<1>(groups * local), sycl::range<1>(local)),
+                     ActivationBackwardKernel<T, K>{dx, g, x, d, count, threshold});
+}
 
 }  // namespace
 
@@ -541,17 +558,18 @@ void activation_backward(torch::stable::Tensor& grad_input,
   STD_TORCH_CHECK(queue_ptr != nullptr, "XPU stream queue is null");
   auto& queue = *static_cast<sycl::queue*>(queue_ptr);
   const int64_t count = grad_output.numel();
-  const int64_t local = work_group_size(queue, count);
-  const int64_t groups = std::min<int64_t>((count - 1) / local + 1,
-                                          max_work_groups(queue));
-  const sycl::nd_range<1> range(sycl::range<1>(groups * local),
-                                sycl::range<1>(local));
-  ACTIVATION_DISPATCH(
-                                input.scalar_type(), "activation_backward_xpu", [&] {
-    queue.parallel_for(range, ActivationBackwardKernel<scalar_t>{
-        grad_input.mutable_data_ptr<scalar_t>(), grad_output.const_data_ptr<scalar_t>(),
-        input.const_data_ptr<scalar_t>(), d, count, kind, static_cast<float>(threshold)});
+#define LAUNCH_BWD(K) case K: launch_backward<scalar_t, K>(queue, dx, g, x, d, count, static_cast<float>(threshold)); break
+  ACTIVATION_DISPATCH(input.scalar_type(), "activation_backward_xpu", [&] {
+    auto* dx = grad_input.mutable_data_ptr<scalar_t>();
+    const auto* g = grad_output.const_data_ptr<scalar_t>();
+    const auto* x = input.const_data_ptr<scalar_t>();
+    switch (kind) {
+      LAUNCH_BWD(0); LAUNCH_BWD(1); LAUNCH_BWD(2); LAUNCH_BWD(3);
+      LAUNCH_BWD(4); LAUNCH_BWD(5); LAUNCH_BWD(6); LAUNCH_BWD(7);
+      LAUNCH_BWD(8); LAUNCH_BWD(9); LAUNCH_BWD(10);
+    }
   });
+#undef LAUNCH_BWD
 }
 
 }  // namespace activation_xpu
