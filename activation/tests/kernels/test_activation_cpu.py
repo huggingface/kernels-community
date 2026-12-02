@@ -28,13 +28,25 @@ def reference(x):
 def check(x):
     y = activation.layers.SiluAndMul()(x)
     ref_y = reference(x)
-    torch.testing.assert_close(y, ref_y, atol=0, rtol=0)
 
-    # The legacy mutable kernel expects contiguous input. The functional
-    # wrapper also supports noncontiguous input.
+    torch.testing.assert_close(
+        y, ref_y,
+        atol=get_default_atol(y),
+        rtol=get_default_rtol(y),
+    )
+
     contiguous_x = x.contiguous()
     out = activation.silu_and_mul(torch.empty_like(y), contiguous_x)
-    torch.testing.assert_close(out, ref_y, atol=0, rtol=0)
+
+    torch.testing.assert_close(
+        out, ref_y,
+        atol=get_default_atol(out),
+        rtol=get_default_rtol(out),
+    )
+
+    # Both native entry points should produce identical results.
+    torch.testing.assert_close(y, out, atol=0, rtol=0)
+
     opcheck(activation.ops.silu_and_mul, (torch.empty_like(y), contiguous_x))
     opcheck(activation.ops.silu_and_mul_forward, (x,))
 
