@@ -147,9 +147,12 @@ inline float4 gelu_quick_f4(float4 x) {
 kernel void silu_and_mul_f32(
     device float*       out   [[buffer(0)]],
     device const float* input [[buffer(1)]],
-    constant uint&      d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                 [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -159,7 +162,7 @@ kernel void silu_and_mul_f32(
     uint in_base = tok * 2u * d;
     uint out_base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = *reinterpret_cast<device const float4*>(&input[in_base + base_idx]);
         float4 x1 = *reinterpret_cast<device const float4*>(&input[in_base + base_idx + 4]);
         float4 y0 = *reinterpret_cast<device const float4*>(&input[in_base + d + base_idx]);
@@ -168,19 +171,19 @@ kernel void silu_and_mul_f32(
         *reinterpret_cast<device float4*>(&out[out_base + base_idx]) = silu_f4(x0) * y0;
         *reinterpret_cast<device float4*>(&out[out_base + base_idx + 4]) = silu_f4(x1) * y1;
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = *reinterpret_cast<device const float4*>(&input[in_base + base_idx]);
         float4 y = *reinterpret_cast<device const float4*>(&input[in_base + d + base_idx]);
         *reinterpret_cast<device float4*>(&out[out_base + base_idx]) = silu_f4(x) * y;
 
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             float xi = input[in_base + i];
             float yi = input[in_base + d + i];
             out[out_base + i] = silu_f(xi) * yi;
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             float xi = input[in_base + i];
             float yi = input[in_base + d + i];
             out[out_base + i] = silu_f(xi) * yi;
@@ -191,9 +194,12 @@ kernel void silu_and_mul_f32(
 kernel void silu_and_mul_f16(
     device half*       out   [[buffer(0)]],
     device const half* input [[buffer(1)]],
-    constant uint&     d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -203,7 +209,7 @@ kernel void silu_and_mul_f16(
     uint in_base = tok * 2u * d;
     uint out_base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx]));
         float4 x1 = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx + 4]));
         float4 y0 = float4(*reinterpret_cast<device const half4*>(&input[in_base + d + base_idx]));
@@ -212,19 +218,19 @@ kernel void silu_and_mul_f16(
         *reinterpret_cast<device half4*>(&out[out_base + base_idx]) = half4(silu_f4(x0) * y0);
         *reinterpret_cast<device half4*>(&out[out_base + base_idx + 4]) = half4(silu_f4(x1) * y1);
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx]));
         float4 y = float4(*reinterpret_cast<device const half4*>(&input[in_base + d + base_idx]));
         *reinterpret_cast<device half4*>(&out[out_base + base_idx]) = half4(silu_f4(x) * y);
 
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             float xi = float(input[in_base + i]);
             float yi = float(input[in_base + d + i]);
             out[out_base + i] = half(silu_f(xi) * yi);
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             float xi = float(input[in_base + i]);
             float yi = float(input[in_base + d + i]);
             out[out_base + i] = half(silu_f(xi) * yi);
@@ -235,9 +241,12 @@ kernel void silu_and_mul_f16(
 kernel void mul_and_silu_f32(
     device float*       out   [[buffer(0)]],
     device const float* input [[buffer(1)]],
-    constant uint&      d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                 [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -247,7 +256,7 @@ kernel void mul_and_silu_f32(
     uint in_base = tok * 2u * d;
     uint out_base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = *reinterpret_cast<device const float4*>(&input[in_base + base_idx]);
         float4 x1 = *reinterpret_cast<device const float4*>(&input[in_base + base_idx + 4]);
         float4 y0 = *reinterpret_cast<device const float4*>(&input[in_base + d + base_idx]);
@@ -256,19 +265,19 @@ kernel void mul_and_silu_f32(
         *reinterpret_cast<device float4*>(&out[out_base + base_idx]) = x0 * silu_f4(y0);
         *reinterpret_cast<device float4*>(&out[out_base + base_idx + 4]) = x1 * silu_f4(y1);
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = *reinterpret_cast<device const float4*>(&input[in_base + base_idx]);
         float4 y = *reinterpret_cast<device const float4*>(&input[in_base + d + base_idx]);
         *reinterpret_cast<device float4*>(&out[out_base + base_idx]) = x * silu_f4(y);
 
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             float xi = input[in_base + i];
             float yi = input[in_base + d + i];
             out[out_base + i] = xi * silu_f(yi);
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             float xi = input[in_base + i];
             float yi = input[in_base + d + i];
             out[out_base + i] = xi * silu_f(yi);
@@ -279,9 +288,12 @@ kernel void mul_and_silu_f32(
 kernel void mul_and_silu_f16(
     device half*       out   [[buffer(0)]],
     device const half* input [[buffer(1)]],
-    constant uint&     d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -291,7 +303,7 @@ kernel void mul_and_silu_f16(
     uint in_base = tok * 2u * d;
     uint out_base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx]));
         float4 x1 = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx + 4]));
         float4 y0 = float4(*reinterpret_cast<device const half4*>(&input[in_base + d + base_idx]));
@@ -300,19 +312,19 @@ kernel void mul_and_silu_f16(
         *reinterpret_cast<device half4*>(&out[out_base + base_idx]) = half4(x0 * silu_f4(y0));
         *reinterpret_cast<device half4*>(&out[out_base + base_idx + 4]) = half4(x1 * silu_f4(y1));
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx]));
         float4 y = float4(*reinterpret_cast<device const half4*>(&input[in_base + d + base_idx]));
         *reinterpret_cast<device half4*>(&out[out_base + base_idx]) = half4(x * silu_f4(y));
 
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             float xi = float(input[in_base + i]);
             float yi = float(input[in_base + d + i]);
             out[out_base + i] = half(xi * silu_f(yi));
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             float xi = float(input[in_base + i]);
             float yi = float(input[in_base + d + i]);
             out[out_base + i] = half(xi * silu_f(yi));
@@ -323,9 +335,12 @@ kernel void mul_and_silu_f16(
 kernel void gelu_and_mul_f32(
     device float*       out   [[buffer(0)]],
     device const float* input [[buffer(1)]],
-    constant uint&      d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                 [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -335,7 +350,7 @@ kernel void gelu_and_mul_f32(
     uint in_base = tok * 2u * d;
     uint out_base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = *reinterpret_cast<device const float4*>(&input[in_base + base_idx]);
         float4 x1 = *reinterpret_cast<device const float4*>(&input[in_base + base_idx + 4]);
         float4 y0 = *reinterpret_cast<device const float4*>(&input[in_base + d + base_idx]);
@@ -344,19 +359,19 @@ kernel void gelu_and_mul_f32(
         *reinterpret_cast<device float4*>(&out[out_base + base_idx]) = gelu_f4(x0) * y0;
         *reinterpret_cast<device float4*>(&out[out_base + base_idx + 4]) = gelu_f4(x1) * y1;
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = *reinterpret_cast<device const float4*>(&input[in_base + base_idx]);
         float4 y = *reinterpret_cast<device const float4*>(&input[in_base + d + base_idx]);
         *reinterpret_cast<device float4*>(&out[out_base + base_idx]) = gelu_f4(x) * y;
 
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             float xi = input[in_base + i];
             float yi = input[in_base + d + i];
             out[out_base + i] = gelu_f(xi) * yi;
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             float xi = input[in_base + i];
             float yi = input[in_base + d + i];
             out[out_base + i] = gelu_f(xi) * yi;
@@ -367,9 +382,12 @@ kernel void gelu_and_mul_f32(
 kernel void gelu_and_mul_f16(
     device half*       out   [[buffer(0)]],
     device const half* input [[buffer(1)]],
-    constant uint&     d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -379,7 +397,7 @@ kernel void gelu_and_mul_f16(
     uint in_base = tok * 2u * d;
     uint out_base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx]));
         float4 x1 = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx + 4]));
         float4 y0 = float4(*reinterpret_cast<device const half4*>(&input[in_base + d + base_idx]));
@@ -388,19 +406,19 @@ kernel void gelu_and_mul_f16(
         *reinterpret_cast<device half4*>(&out[out_base + base_idx]) = half4(gelu_f4(x0) * y0);
         *reinterpret_cast<device half4*>(&out[out_base + base_idx + 4]) = half4(gelu_f4(x1) * y1);
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx]));
         float4 y = float4(*reinterpret_cast<device const half4*>(&input[in_base + d + base_idx]));
         *reinterpret_cast<device half4*>(&out[out_base + base_idx]) = half4(gelu_f4(x) * y);
 
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             float xi = float(input[in_base + i]);
             float yi = float(input[in_base + d + i]);
             out[out_base + i] = half(gelu_f(xi) * yi);
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             float xi = float(input[in_base + i]);
             float yi = float(input[in_base + d + i]);
             out[out_base + i] = half(gelu_f(xi) * yi);
@@ -411,9 +429,12 @@ kernel void gelu_and_mul_f16(
 kernel void gelu_tanh_and_mul_f32(
     device float*       out   [[buffer(0)]],
     device const float* input [[buffer(1)]],
-    constant uint&      d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                 [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -423,7 +444,7 @@ kernel void gelu_tanh_and_mul_f32(
     uint in_base = tok * 2u * d;
     uint out_base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = *reinterpret_cast<device const float4*>(&input[in_base + base_idx]);
         float4 x1 = *reinterpret_cast<device const float4*>(&input[in_base + base_idx + 4]);
         float4 y0 = *reinterpret_cast<device const float4*>(&input[in_base + d + base_idx]);
@@ -432,19 +453,19 @@ kernel void gelu_tanh_and_mul_f32(
         *reinterpret_cast<device float4*>(&out[out_base + base_idx]) = gelu_tanh_f4(x0) * y0;
         *reinterpret_cast<device float4*>(&out[out_base + base_idx + 4]) = gelu_tanh_f4(x1) * y1;
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = *reinterpret_cast<device const float4*>(&input[in_base + base_idx]);
         float4 y = *reinterpret_cast<device const float4*>(&input[in_base + d + base_idx]);
         *reinterpret_cast<device float4*>(&out[out_base + base_idx]) = gelu_tanh_f4(x) * y;
 
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             float xi = input[in_base + i];
             float yi = input[in_base + d + i];
             out[out_base + i] = gelu_tanh_f(xi) * yi;
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             float xi = input[in_base + i];
             float yi = input[in_base + d + i];
             out[out_base + i] = gelu_tanh_f(xi) * yi;
@@ -455,9 +476,12 @@ kernel void gelu_tanh_and_mul_f32(
 kernel void gelu_tanh_and_mul_f16(
     device half*       out   [[buffer(0)]],
     device const half* input [[buffer(1)]],
-    constant uint&     d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -467,7 +491,7 @@ kernel void gelu_tanh_and_mul_f16(
     uint in_base = tok * 2u * d;
     uint out_base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx]));
         float4 x1 = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx + 4]));
         float4 y0 = float4(*reinterpret_cast<device const half4*>(&input[in_base + d + base_idx]));
@@ -476,19 +500,19 @@ kernel void gelu_tanh_and_mul_f16(
         *reinterpret_cast<device half4*>(&out[out_base + base_idx]) = half4(gelu_tanh_f4(x0) * y0);
         *reinterpret_cast<device half4*>(&out[out_base + base_idx + 4]) = half4(gelu_tanh_f4(x1) * y1);
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx]));
         float4 y = float4(*reinterpret_cast<device const half4*>(&input[in_base + d + base_idx]));
         *reinterpret_cast<device half4*>(&out[out_base + base_idx]) = half4(gelu_tanh_f4(x) * y);
 
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             float xi = float(input[in_base + i]);
             float yi = float(input[in_base + d + i]);
             out[out_base + i] = half(gelu_tanh_f(xi) * yi);
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             float xi = float(input[in_base + i]);
             float yi = float(input[in_base + d + i]);
             out[out_base + i] = half(gelu_tanh_f(xi) * yi);
@@ -499,10 +523,14 @@ kernel void gelu_tanh_and_mul_f16(
 kernel void fatrelu_and_mul_f32(
     device float*       out       [[buffer(0)]],
     device const float* input     [[buffer(1)]],
-    constant uint&      d         [[buffer(2)]],
-    constant float&     threshold [[buffer(3)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& threshold_arg [[buffer(3)]],
+    constant uint2& vectorize_arg [[buffer(4)]],
     uint2 gid                     [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const float threshold = as_type<float>(threshold_arg.x);
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -512,7 +540,7 @@ kernel void fatrelu_and_mul_f32(
     uint in_base = tok * 2u * d;
     uint out_base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = *reinterpret_cast<device const float4*>(&input[in_base + base_idx]);
         float4 x1 = *reinterpret_cast<device const float4*>(&input[in_base + base_idx + 4]);
         float4 y0 = *reinterpret_cast<device const float4*>(&input[in_base + d + base_idx]);
@@ -521,19 +549,19 @@ kernel void fatrelu_and_mul_f32(
         *reinterpret_cast<device float4*>(&out[out_base + base_idx]) = fatrelu_f4(x0, threshold) * y0;
         *reinterpret_cast<device float4*>(&out[out_base + base_idx + 4]) = fatrelu_f4(x1, threshold) * y1;
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = *reinterpret_cast<device const float4*>(&input[in_base + base_idx]);
         float4 y = *reinterpret_cast<device const float4*>(&input[in_base + d + base_idx]);
         *reinterpret_cast<device float4*>(&out[out_base + base_idx]) = fatrelu_f4(x, threshold) * y;
 
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             float xi = input[in_base + i];
             float yi = input[in_base + d + i];
             out[out_base + i] = fatrelu_f(xi, threshold) * yi;
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             float xi = input[in_base + i];
             float yi = input[in_base + d + i];
             out[out_base + i] = fatrelu_f(xi, threshold) * yi;
@@ -544,10 +572,14 @@ kernel void fatrelu_and_mul_f32(
 kernel void fatrelu_and_mul_f16(
     device half*        out       [[buffer(0)]],
     device const half*  input     [[buffer(1)]],
-    constant uint&      d         [[buffer(2)]],
-    constant float&     threshold [[buffer(3)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& threshold_arg [[buffer(3)]],
+    constant uint2& vectorize_arg [[buffer(4)]],
     uint2 gid                     [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const float threshold = as_type<float>(threshold_arg.x);
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -557,7 +589,7 @@ kernel void fatrelu_and_mul_f16(
     uint in_base = tok * 2u * d;
     uint out_base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx]));
         float4 x1 = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx + 4]));
         float4 y0 = float4(*reinterpret_cast<device const half4*>(&input[in_base + d + base_idx]));
@@ -566,19 +598,19 @@ kernel void fatrelu_and_mul_f16(
         *reinterpret_cast<device half4*>(&out[out_base + base_idx]) = half4(fatrelu_f4(x0, threshold) * y0);
         *reinterpret_cast<device half4*>(&out[out_base + base_idx + 4]) = half4(fatrelu_f4(x1, threshold) * y1);
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = float4(*reinterpret_cast<device const half4*>(&input[in_base + base_idx]));
         float4 y = float4(*reinterpret_cast<device const half4*>(&input[in_base + d + base_idx]));
         *reinterpret_cast<device half4*>(&out[out_base + base_idx]) = half4(fatrelu_f4(x, threshold) * y);
 
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             float xi = float(input[in_base + i]);
             float yi = float(input[in_base + d + i]);
             out[out_base + i] = half(fatrelu_f(xi, threshold) * yi);
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             float xi = float(input[in_base + i]);
             float yi = float(input[in_base + d + i]);
             out[out_base + i] = half(fatrelu_f(xi, threshold) * yi);
@@ -589,9 +621,12 @@ kernel void fatrelu_and_mul_f16(
 kernel void silu_f32(
     device float*       out   [[buffer(0)]],
     device const float* input [[buffer(1)]],
-    constant uint&      d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                 [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -600,21 +635,21 @@ kernel void silu_f32(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         float4 x1 = *reinterpret_cast<device const float4*>(&input[base + base_idx + 4]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = silu_f4(x0);
         *reinterpret_cast<device float4*>(&out[base + base_idx + 4]) = silu_f4(x1);
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = silu_f4(x);
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = silu_f(input[base + i]);
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = silu_f(input[base + i]);
         }
     }
@@ -623,9 +658,12 @@ kernel void silu_f32(
 kernel void silu_f16(
     device half*       out   [[buffer(0)]],
     device const half* input [[buffer(1)]],
-    constant uint&     d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -634,21 +672,21 @@ kernel void silu_f16(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         float4 x1 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx + 4]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(silu_f4(x0));
         *reinterpret_cast<device half4*>(&out[base + base_idx + 4]) = half4(silu_f4(x1));
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(silu_f4(x));
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(silu_f(float(input[base + i])));
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(silu_f(float(input[base + i])));
         }
     }
@@ -657,9 +695,12 @@ kernel void silu_f16(
 kernel void gelu_f32(
     device float*       out   [[buffer(0)]],
     device const float* input [[buffer(1)]],
-    constant uint&      d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                 [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -668,21 +709,21 @@ kernel void gelu_f32(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         float4 x1 = *reinterpret_cast<device const float4*>(&input[base + base_idx + 4]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = gelu_f4(x0);
         *reinterpret_cast<device float4*>(&out[base + base_idx + 4]) = gelu_f4(x1);
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = gelu_f4(x);
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = gelu_f(input[base + i]);
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = gelu_f(input[base + i]);
         }
     }
@@ -691,9 +732,12 @@ kernel void gelu_f32(
 kernel void gelu_f16(
     device half*       out   [[buffer(0)]],
     device const half* input [[buffer(1)]],
-    constant uint&     d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -702,21 +746,21 @@ kernel void gelu_f16(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         float4 x1 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx + 4]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(gelu_f4(x0));
         *reinterpret_cast<device half4*>(&out[base + base_idx + 4]) = half4(gelu_f4(x1));
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(gelu_f4(x));
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(gelu_f(float(input[base + i])));
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(gelu_f(float(input[base + i])));
         }
     }
@@ -725,9 +769,12 @@ kernel void gelu_f16(
 kernel void gelu_tanh_f32(
     device float*       out   [[buffer(0)]],
     device const float* input [[buffer(1)]],
-    constant uint&      d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                 [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -736,21 +783,21 @@ kernel void gelu_tanh_f32(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         float4 x1 = *reinterpret_cast<device const float4*>(&input[base + base_idx + 4]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = gelu_tanh_f4(x0);
         *reinterpret_cast<device float4*>(&out[base + base_idx + 4]) = gelu_tanh_f4(x1);
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = gelu_tanh_f4(x);
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = gelu_tanh_f(input[base + i]);
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = gelu_tanh_f(input[base + i]);
         }
     }
@@ -759,9 +806,12 @@ kernel void gelu_tanh_f32(
 kernel void gelu_tanh_f16(
     device half*       out   [[buffer(0)]],
     device const half* input [[buffer(1)]],
-    constant uint&     d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -770,21 +820,21 @@ kernel void gelu_tanh_f16(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         float4 x1 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx + 4]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(gelu_tanh_f4(x0));
         *reinterpret_cast<device half4*>(&out[base + base_idx + 4]) = half4(gelu_tanh_f4(x1));
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(gelu_tanh_f4(x));
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(gelu_tanh_f(float(input[base + i])));
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(gelu_tanh_f(float(input[base + i])));
         }
     }
@@ -793,9 +843,12 @@ kernel void gelu_tanh_f16(
 kernel void gelu_new_f32(
     device float*       out   [[buffer(0)]],
     device const float* input [[buffer(1)]],
-    constant uint&      d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                 [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -804,21 +857,21 @@ kernel void gelu_new_f32(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         float4 x1 = *reinterpret_cast<device const float4*>(&input[base + base_idx + 4]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = gelu_new_f4(x0);
         *reinterpret_cast<device float4*>(&out[base + base_idx + 4]) = gelu_new_f4(x1);
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = gelu_new_f4(x);
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = gelu_new_f(input[base + i]);
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = gelu_new_f(input[base + i]);
         }
     }
@@ -827,9 +880,12 @@ kernel void gelu_new_f32(
 kernel void gelu_new_f16(
     device half*       out   [[buffer(0)]],
     device const half* input [[buffer(1)]],
-    constant uint&     d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -838,21 +894,21 @@ kernel void gelu_new_f16(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         float4 x1 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx + 4]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(gelu_new_f4(x0));
         *reinterpret_cast<device half4*>(&out[base + base_idx + 4]) = half4(gelu_new_f4(x1));
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(gelu_new_f4(x));
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(gelu_new_f(float(input[base + i])));
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(gelu_new_f(float(input[base + i])));
         }
     }
@@ -861,9 +917,12 @@ kernel void gelu_new_f16(
 kernel void gelu_fast_f32(
     device float*       out   [[buffer(0)]],
     device const float* input [[buffer(1)]],
-    constant uint&      d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                 [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -872,21 +931,21 @@ kernel void gelu_fast_f32(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         float4 x1 = *reinterpret_cast<device const float4*>(&input[base + base_idx + 4]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = gelu_fast_f4(x0);
         *reinterpret_cast<device float4*>(&out[base + base_idx + 4]) = gelu_fast_f4(x1);
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = gelu_fast_f4(x);
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = gelu_fast_f(input[base + i]);
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = gelu_fast_f(input[base + i]);
         }
     }
@@ -895,9 +954,12 @@ kernel void gelu_fast_f32(
 kernel void gelu_fast_f16(
     device half*       out   [[buffer(0)]],
     device const half* input [[buffer(1)]],
-    constant uint&     d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -906,21 +968,21 @@ kernel void gelu_fast_f16(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         float4 x1 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx + 4]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(gelu_fast_f4(x0));
         *reinterpret_cast<device half4*>(&out[base + base_idx + 4]) = half4(gelu_fast_f4(x1));
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(gelu_fast_f4(x));
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(gelu_fast_f(float(input[base + i])));
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(gelu_fast_f(float(input[base + i])));
         }
     }
@@ -929,9 +991,12 @@ kernel void gelu_fast_f16(
 kernel void gelu_quick_f32(
     device float*       out   [[buffer(0)]],
     device const float* input [[buffer(1)]],
-    constant uint&      d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                 [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -940,21 +1005,21 @@ kernel void gelu_quick_f32(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         float4 x1 = *reinterpret_cast<device const float4*>(&input[base + base_idx + 4]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = gelu_quick_f4(x0);
         *reinterpret_cast<device float4*>(&out[base + base_idx + 4]) = gelu_quick_f4(x1);
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = *reinterpret_cast<device const float4*>(&input[base + base_idx]);
         *reinterpret_cast<device float4*>(&out[base + base_idx]) = gelu_quick_f4(x);
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = gelu_quick_f(input[base + i]);
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = gelu_quick_f(input[base + i]);
         }
     }
@@ -963,9 +1028,12 @@ kernel void gelu_quick_f32(
 kernel void gelu_quick_f16(
     device half*       out   [[buffer(0)]],
     device const half* input [[buffer(1)]],
-    constant uint&     d     [[buffer(2)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
     uint2 gid                [[thread_position_in_grid]]
 ) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
     uint idx8 = gid.x;
     uint tok = gid.y;
     uint base_idx = idx8 * 8;
@@ -974,22 +1042,581 @@ kernel void gelu_quick_f16(
 
     uint base = tok * d;
 
-    if (base_idx + 8 <= d) {
+    if (vectorize && base_idx + 8 <= d) {
         float4 x0 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         float4 x1 = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx + 4]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(gelu_quick_f4(x0));
         *reinterpret_cast<device half4*>(&out[base + base_idx + 4]) = half4(gelu_quick_f4(x1));
     }
-    else if (base_idx + 4 <= d) {
+    else if (vectorize && base_idx + 4 <= d) {
         float4 x = float4(*reinterpret_cast<device const half4*>(&input[base + base_idx]));
         *reinterpret_cast<device half4*>(&out[base + base_idx]) = half4(gelu_quick_f4(x));
-        for (uint i = base_idx + 4; i < d; i++) {
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(gelu_quick_f(float(input[base + i])));
         }
     }
     else {
-        for (uint i = base_idx; i < d; i++) {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
             out[base + i] = half(gelu_quick_f(float(input[base + i])));
         }
     }
 }
+
+inline float activation_backward_derivative(float x, uint kind, float threshold) {
+    if (kind == 0u || kind == 5u || kind == 6u || kind == 7u) {
+        float k = kind == 5u ? 1.702f : 1.0f;
+        float s = 1.0f / (1.0f + metal::exp(-k * x));
+        return s * (1.0f + k * x * (1.0f - s));
+    }
+    if (kind == 1u || kind == 8u) {
+        return 0.5f * (1.0f + erf_approx(x * 0.7071067811865475f)) +
+               x * 0.3989422804014327f * metal::exp(-0.5f * x * x);
+    }
+    if (kind == 10u) return x > threshold ? 1.0f : 0.0f;
+    float x2 = x * x;
+    float t = metal::tanh(0.7978845608028654f * x * (1.0f + 0.044715f * x2));
+    return 0.5f * (1.0f + t) + 0.5f * x * (1.0f - t * t) *
+           0.7978845608028654f * (1.0f + 3.0f * 0.044715f * x2);
+}
+
+inline float activation_backward_gate_value(float x, uint kind, float threshold) {
+    if (kind == 6u || kind == 7u) return silu_f(x);
+    if (kind == 8u) return gelu_f(x);
+    if (kind == 9u) return gelu_tanh_f(x);
+    return fatrelu_f(x, threshold);
+}
+
+template <typename T>
+inline void activation_backward_impl(device T* dx,
+                                     device const T* g,
+                                     device const T* x,
+                                     uint d, uint kind, float threshold,
+                                     uint i) {
+    float upstream = float(g[i]);
+    if (kind < 6u) {
+        dx[i] = T(upstream * activation_backward_derivative(float(x[i]), kind, threshold));
+        return;
+    }
+    uint base = (i / d) * (2u * d) + i % d;
+    uint ai = base + (kind == 7u ? d : 0u);
+    uint bi = base + (kind == 7u ? 0u : d);
+    float a = float(x[ai]);
+    float g_act = upstream * float(x[bi]);
+    float da = kind == 10u ? (a > threshold ? g_act : 0.0f)
+                         : g_act * activation_backward_derivative(a, kind, threshold);
+    dx[ai] = T(da);
+    dx[bi] = T(upstream * activation_backward_gate_value(a, kind, threshold));
+}
+
+kernel void activation_backward_f32(
+    device float* dx [[buffer(0)]],
+    device const float* g [[buffer(1)]],
+    device const float* x [[buffer(2)]],
+    constant uint2& d_arg [[buffer(3)]],
+    constant uint2& kind_arg [[buffer(4)]],
+    constant uint2& threshold_arg [[buffer(5)]],
+    constant uint2& count_arg [[buffer(6)]],
+    uint i [[thread_position_in_grid]]) {
+    const uint d = d_arg.x;
+    const uint kind = kind_arg.x;
+    const float threshold = as_type<float>(threshold_arg.x);
+    const uint count = count_arg.x;
+    if (i < count) activation_backward_impl(dx, g, x, d, kind, threshold, i);
+}
+
+kernel void activation_backward_f16(
+    device half* dx [[buffer(0)]],
+    device const half* g [[buffer(1)]],
+    device const half* x [[buffer(2)]],
+    constant uint2& d_arg [[buffer(3)]],
+    constant uint2& kind_arg [[buffer(4)]],
+    constant uint2& threshold_arg [[buffer(5)]],
+    constant uint2& count_arg [[buffer(6)]],
+    uint i [[thread_position_in_grid]]) {
+    const uint d = d_arg.x;
+    const uint kind = kind_arg.x;
+    const float threshold = as_type<float>(threshold_arg.x);
+    const uint count = count_arg.x;
+    if (i < count) activation_backward_impl(dx, g, x, d, kind, threshold, i);
+}
+
+// Native BF16 storage and vector accesses; activation math remains FP32.
+// The runtime compiler in PyTorch 2.10 selects Metal 3.1.
+#if __METAL_VERSION__ >= 310
+
+kernel void silu_and_mul_bf16(
+    device bfloat*       out   [[buffer(0)]],
+    device const bfloat* input [[buffer(1)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
+    uint2 gid                [[thread_position_in_grid]]
+) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
+    uint idx8 = gid.x;
+    uint tok = gid.y;
+    uint base_idx = idx8 * 8;
+
+    if (base_idx >= d) return;
+
+    uint in_base = tok * 2u * d;
+    uint out_base = tok * d;
+
+    if (vectorize && base_idx + 8 <= d) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx]));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx + 4]));
+        float4 y0 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx]));
+        float4 y1 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx + 4]));
+
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx]) = bfloat4(silu_f4(x0) * y0);
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx + 4]) = bfloat4(silu_f4(x1) * y1);
+    }
+    else if (vectorize && base_idx + 4 <= d) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx]));
+        float4 y = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx]));
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx]) = bfloat4(silu_f4(x) * y);
+
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
+            float xi = float(input[in_base + i]);
+            float yi = float(input[in_base + d + i]);
+            out[out_base + i] = bfloat(silu_f(xi) * yi);
+        }
+    }
+    else {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
+            float xi = float(input[in_base + i]);
+            float yi = float(input[in_base + d + i]);
+            out[out_base + i] = bfloat(silu_f(xi) * yi);
+        }
+    }
+}
+
+kernel void mul_and_silu_bf16(
+    device bfloat*       out   [[buffer(0)]],
+    device const bfloat* input [[buffer(1)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
+    uint2 gid                [[thread_position_in_grid]]
+) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
+    uint idx8 = gid.x;
+    uint tok = gid.y;
+    uint base_idx = idx8 * 8;
+
+    if (base_idx >= d) return;
+
+    uint in_base = tok * 2u * d;
+    uint out_base = tok * d;
+
+    if (vectorize && base_idx + 8 <= d) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx]));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx + 4]));
+        float4 y0 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx]));
+        float4 y1 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx + 4]));
+
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx]) = bfloat4(x0 * silu_f4(y0));
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx + 4]) = bfloat4(x1 * silu_f4(y1));
+    }
+    else if (vectorize && base_idx + 4 <= d) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx]));
+        float4 y = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx]));
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx]) = bfloat4(x * silu_f4(y));
+
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
+            float xi = float(input[in_base + i]);
+            float yi = float(input[in_base + d + i]);
+            out[out_base + i] = bfloat(xi * silu_f(yi));
+        }
+    }
+    else {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
+            float xi = float(input[in_base + i]);
+            float yi = float(input[in_base + d + i]);
+            out[out_base + i] = bfloat(xi * silu_f(yi));
+        }
+    }
+}
+
+kernel void gelu_and_mul_bf16(
+    device bfloat*       out   [[buffer(0)]],
+    device const bfloat* input [[buffer(1)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
+    uint2 gid                [[thread_position_in_grid]]
+) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
+    uint idx8 = gid.x;
+    uint tok = gid.y;
+    uint base_idx = idx8 * 8;
+
+    if (base_idx >= d) return;
+
+    uint in_base = tok * 2u * d;
+    uint out_base = tok * d;
+
+    if (vectorize && base_idx + 8 <= d) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx]));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx + 4]));
+        float4 y0 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx]));
+        float4 y1 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx + 4]));
+
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx]) = bfloat4(gelu_f4(x0) * y0);
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx + 4]) = bfloat4(gelu_f4(x1) * y1);
+    }
+    else if (vectorize && base_idx + 4 <= d) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx]));
+        float4 y = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx]));
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx]) = bfloat4(gelu_f4(x) * y);
+
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
+            float xi = float(input[in_base + i]);
+            float yi = float(input[in_base + d + i]);
+            out[out_base + i] = bfloat(gelu_f(xi) * yi);
+        }
+    }
+    else {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
+            float xi = float(input[in_base + i]);
+            float yi = float(input[in_base + d + i]);
+            out[out_base + i] = bfloat(gelu_f(xi) * yi);
+        }
+    }
+}
+
+kernel void gelu_tanh_and_mul_bf16(
+    device bfloat*       out   [[buffer(0)]],
+    device const bfloat* input [[buffer(1)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
+    uint2 gid                [[thread_position_in_grid]]
+) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
+    uint idx8 = gid.x;
+    uint tok = gid.y;
+    uint base_idx = idx8 * 8;
+
+    if (base_idx >= d) return;
+
+    uint in_base = tok * 2u * d;
+    uint out_base = tok * d;
+
+    if (vectorize && base_idx + 8 <= d) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx]));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx + 4]));
+        float4 y0 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx]));
+        float4 y1 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx + 4]));
+
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx]) = bfloat4(gelu_tanh_f4(x0) * y0);
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx + 4]) = bfloat4(gelu_tanh_f4(x1) * y1);
+    }
+    else if (vectorize && base_idx + 4 <= d) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx]));
+        float4 y = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx]));
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx]) = bfloat4(gelu_tanh_f4(x) * y);
+
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
+            float xi = float(input[in_base + i]);
+            float yi = float(input[in_base + d + i]);
+            out[out_base + i] = bfloat(gelu_tanh_f(xi) * yi);
+        }
+    }
+    else {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
+            float xi = float(input[in_base + i]);
+            float yi = float(input[in_base + d + i]);
+            out[out_base + i] = bfloat(gelu_tanh_f(xi) * yi);
+        }
+    }
+}
+
+kernel void fatrelu_and_mul_bf16(
+    device bfloat*        out       [[buffer(0)]],
+    device const bfloat*  input     [[buffer(1)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& threshold_arg [[buffer(3)]],
+    constant uint2& vectorize_arg [[buffer(4)]],
+    uint2 gid                     [[thread_position_in_grid]]
+) {
+    const uint d = d_arg.x;
+    const float threshold = as_type<float>(threshold_arg.x);
+    const uint vectorize = vectorize_arg.x;
+    uint idx8 = gid.x;
+    uint tok = gid.y;
+    uint base_idx = idx8 * 8;
+
+    if (base_idx >= d) return;
+
+    uint in_base = tok * 2u * d;
+    uint out_base = tok * d;
+
+    if (vectorize && base_idx + 8 <= d) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx]));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx + 4]));
+        float4 y0 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx]));
+        float4 y1 = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx + 4]));
+
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx]) = bfloat4(fatrelu_f4(x0, threshold) * y0);
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx + 4]) = bfloat4(fatrelu_f4(x1, threshold) * y1);
+    }
+    else if (vectorize && base_idx + 4 <= d) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + base_idx]));
+        float4 y = float4(*reinterpret_cast<device const bfloat4*>(&input[in_base + d + base_idx]));
+        *reinterpret_cast<device bfloat4*>(&out[out_base + base_idx]) = bfloat4(fatrelu_f4(x, threshold) * y);
+
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
+            float xi = float(input[in_base + i]);
+            float yi = float(input[in_base + d + i]);
+            out[out_base + i] = bfloat(fatrelu_f(xi, threshold) * yi);
+        }
+    }
+    else {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
+            float xi = float(input[in_base + i]);
+            float yi = float(input[in_base + d + i]);
+            out[out_base + i] = bfloat(fatrelu_f(xi, threshold) * yi);
+        }
+    }
+}
+
+kernel void silu_bf16(
+    device bfloat*       out   [[buffer(0)]],
+    device const bfloat* input [[buffer(1)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
+    uint2 gid                [[thread_position_in_grid]]
+) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
+    uint idx8 = gid.x;
+    uint tok = gid.y;
+    uint base_idx = idx8 * 8;
+
+    if (base_idx >= d) return;
+
+    uint base = tok * d;
+
+    if (vectorize && base_idx + 8 <= d) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx + 4]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(silu_f4(x0));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx + 4]) = bfloat4(silu_f4(x1));
+    }
+    else if (vectorize && base_idx + 4 <= d) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(silu_f4(x));
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(silu_f(float(input[base + i])));
+        }
+    }
+    else {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(silu_f(float(input[base + i])));
+        }
+    }
+}
+
+kernel void gelu_bf16(
+    device bfloat*       out   [[buffer(0)]],
+    device const bfloat* input [[buffer(1)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
+    uint2 gid                [[thread_position_in_grid]]
+) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
+    uint idx8 = gid.x;
+    uint tok = gid.y;
+    uint base_idx = idx8 * 8;
+
+    if (base_idx >= d) return;
+
+    uint base = tok * d;
+
+    if (vectorize && base_idx + 8 <= d) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx + 4]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(gelu_f4(x0));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx + 4]) = bfloat4(gelu_f4(x1));
+    }
+    else if (vectorize && base_idx + 4 <= d) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(gelu_f4(x));
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(gelu_f(float(input[base + i])));
+        }
+    }
+    else {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(gelu_f(float(input[base + i])));
+        }
+    }
+}
+
+kernel void gelu_tanh_bf16(
+    device bfloat*       out   [[buffer(0)]],
+    device const bfloat* input [[buffer(1)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
+    uint2 gid                [[thread_position_in_grid]]
+) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
+    uint idx8 = gid.x;
+    uint tok = gid.y;
+    uint base_idx = idx8 * 8;
+
+    if (base_idx >= d) return;
+
+    uint base = tok * d;
+
+    if (vectorize && base_idx + 8 <= d) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx + 4]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(gelu_tanh_f4(x0));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx + 4]) = bfloat4(gelu_tanh_f4(x1));
+    }
+    else if (vectorize && base_idx + 4 <= d) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(gelu_tanh_f4(x));
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(gelu_tanh_f(float(input[base + i])));
+        }
+    }
+    else {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(gelu_tanh_f(float(input[base + i])));
+        }
+    }
+}
+
+kernel void gelu_new_bf16(
+    device bfloat*       out   [[buffer(0)]],
+    device const bfloat* input [[buffer(1)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
+    uint2 gid                [[thread_position_in_grid]]
+) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
+    uint idx8 = gid.x;
+    uint tok = gid.y;
+    uint base_idx = idx8 * 8;
+
+    if (base_idx >= d) return;
+
+    uint base = tok * d;
+
+    if (vectorize && base_idx + 8 <= d) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx + 4]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(gelu_new_f4(x0));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx + 4]) = bfloat4(gelu_new_f4(x1));
+    }
+    else if (vectorize && base_idx + 4 <= d) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(gelu_new_f4(x));
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(gelu_new_f(float(input[base + i])));
+        }
+    }
+    else {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(gelu_new_f(float(input[base + i])));
+        }
+    }
+}
+
+kernel void gelu_fast_bf16(
+    device bfloat*       out   [[buffer(0)]],
+    device const bfloat* input [[buffer(1)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
+    uint2 gid                [[thread_position_in_grid]]
+) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
+    uint idx8 = gid.x;
+    uint tok = gid.y;
+    uint base_idx = idx8 * 8;
+
+    if (base_idx >= d) return;
+
+    uint base = tok * d;
+
+    if (vectorize && base_idx + 8 <= d) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx + 4]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(gelu_fast_f4(x0));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx + 4]) = bfloat4(gelu_fast_f4(x1));
+    }
+    else if (vectorize && base_idx + 4 <= d) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(gelu_fast_f4(x));
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(gelu_fast_f(float(input[base + i])));
+        }
+    }
+    else {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(gelu_fast_f(float(input[base + i])));
+        }
+    }
+}
+
+kernel void gelu_quick_bf16(
+    device bfloat*       out   [[buffer(0)]],
+    device const bfloat* input [[buffer(1)]],
+    constant uint2& d_arg [[buffer(2)]],
+    constant uint2& vectorize_arg [[buffer(3)]],
+    uint2 gid                [[thread_position_in_grid]]
+) {
+    const uint d = d_arg.x;
+    const uint vectorize = vectorize_arg.x;
+    uint idx8 = gid.x;
+    uint tok = gid.y;
+    uint base_idx = idx8 * 8;
+
+    if (base_idx >= d) return;
+
+    uint base = tok * d;
+
+    if (vectorize && base_idx + 8 <= d) {
+        float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx + 4]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(gelu_quick_f4(x0));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx + 4]) = bfloat4(gelu_quick_f4(x1));
+    }
+    else if (vectorize && base_idx + 4 <= d) {
+        float4 x = float4(*reinterpret_cast<device const bfloat4*>(&input[base + base_idx]));
+        *reinterpret_cast<device bfloat4*>(&out[base + base_idx]) = bfloat4(gelu_quick_f4(x));
+        for (uint i = base_idx + 4; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(gelu_quick_f(float(input[base + i])));
+        }
+    }
+    else {
+        for (uint i = base_idx; i < d && i < base_idx + 8; i++) {
+            out[base + i] = bfloat(gelu_quick_f(float(input[base + i])));
+        }
+    }
+}
+
+kernel void activation_backward_bf16(
+    device bfloat* dx [[buffer(0)]],
+    device const bfloat* g [[buffer(1)]],
+    device const bfloat* x [[buffer(2)]],
+    constant uint2& d_arg [[buffer(3)]],
+    constant uint2& kind_arg [[buffer(4)]],
+    constant uint2& threshold_arg [[buffer(5)]],
+    constant uint2& count_arg [[buffer(6)]],
+    uint i [[thread_position_in_grid]]) {
+    const uint d = d_arg.x;
+    const uint kind = kind_arg.x;
+    const float threshold = as_type<float>(threshold_arg.x);
+    const uint count = count_arg.x;
+    if (i < count) activation_backward_impl(dx, g, x, d, kind, threshold, i);
+}
+
+#endif  // __METAL_VERSION__ >= 310

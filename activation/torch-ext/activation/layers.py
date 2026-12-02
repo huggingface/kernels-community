@@ -1,7 +1,12 @@
+
 import torch
 import torch.nn as nn
 
+from ._autograd import register_autograd
 from ._ops import ops
+
+
+register_autograd()
 
 
 class SiluAndMul(nn.Module):
@@ -17,13 +22,8 @@ class SiluAndMul(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, x: torch.Tensor):
-        if not x.is_contiguous():
-            x = x.contiguous()
-        d = x.shape[-1] // 2
-        output_shape = x.shape[:-1] + (d,)
-        out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
-        ops.silu_and_mul(out, x)
-        return out
+        return ops.silu_and_mul_forward(x)
+
 
 class Silu(nn.Module):
     """An activation function for SiLU.
@@ -38,11 +38,8 @@ class Silu(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, x: torch.Tensor):
-        if not x.is_contiguous():
-            x = x.contiguous()
-        out = torch.empty_like(x)
-        ops.silu(out, x)
-        return out
+        return ops.silu_forward(x)
+
 
 class Gelu(nn.Module):
     """An activation function for GELU.
@@ -57,11 +54,8 @@ class Gelu(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, x: torch.Tensor):
-        if not x.is_contiguous():
-            x = x.contiguous()
-        out = torch.empty_like(x)
-        ops.gelu(out, x)
-        return out
+        return ops.gelu_forward(x)
+
 
 class GeluTanh(nn.Module):
     """An activation function for GELU with `tanh` approximation.
@@ -76,11 +70,7 @@ class GeluTanh(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, x: torch.Tensor):
-        if not x.is_contiguous():
-            x = x.contiguous()
-        out = torch.empty_like(x)
-        ops.gelu_tanh(out, x)
-        return out
+        return ops.gelu_tanh_forward(x)
 
 
 class MulAndSilu(nn.Module):
@@ -96,13 +86,7 @@ class MulAndSilu(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if not x.is_contiguous():
-            x = x.contiguous()
-        d = x.shape[-1] // 2
-        output_shape = x.shape[:-1] + (d,)
-        out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
-        ops.mul_and_silu(out, x)
-        return out
+        return ops.mul_and_silu_forward(x)
 
 
 class GeluAndMul(nn.Module):
@@ -118,26 +102,14 @@ class GeluAndMul(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, x: torch.Tensor):
-        if not x.is_contiguous():
-            x = x.contiguous()
-        d = x.shape[-1] // 2
-        output_shape = x.shape[:-1] + (d,)
-        out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
-        ops.gelu_and_mul(out, x)
-        return out
+        return ops.gelu_and_mul_forward(x)
 
 
 class GeluTanhAndMul(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, x: torch.Tensor):
-        if not x.is_contiguous():
-            x = x.contiguous()
-        d = x.shape[-1] // 2
-        output_shape = x.shape[:-1] + (d,)
-        out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
-        ops.gelu_tanh_and_mul(out, x)
-        return out
+        return ops.gelu_tanh_and_mul_forward(x)
 
 
 class FatreluAndMul(nn.Module):
@@ -159,46 +131,28 @@ class FatreluAndMul(nn.Module):
         self.threshold = threshold
 
     def forward(self, x: torch.Tensor):
-        if not x.is_contiguous():
-            x = x.contiguous()
-        d = x.shape[-1] // 2
-        output_shape = x.shape[:-1] + (d,)
-        out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
-        ops.fatrelu_and_mul(out, x, self.threshold)
-        return out
+        return ops.fatrelu_and_mul_forward(x, self.threshold)
 
 
 class FastGELU(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if not x.is_contiguous():
-            x = x.contiguous()
-        out = torch.empty_like(x)
-        ops.gelu_fast(out, x)
-        return out
+        return ops.gelu_fast_forward(x)
 
 
 class NewGELU(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if not x.is_contiguous():
-            x = x.contiguous()
-        out = torch.empty_like(x)
-        ops.gelu_new(out, x)
-        return out
+        return ops.gelu_new_forward(x)
 
 
 class QuickGELU(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if not x.is_contiguous():
-            x = x.contiguous()
-        out = torch.empty_like(x)
-        ops.gelu_quick(out, x)
-        return out
+        return ops.gelu_quick_forward(x)
 
 
 __all__ = [
