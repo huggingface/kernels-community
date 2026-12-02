@@ -10,22 +10,21 @@ import pytest
 import torch
 from torch.testing import assert_close
 
-if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
-    pytest.skip("SonicMoE requires Hopper (SM90) or newer GPU", allow_module_level=True)
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="SonicMoE requires Hopper (SM90) or newer GPU",
+)
 
 sonic_moe = kernels.get_kernel("kernels-community/sonic-moe", version=3)
 KernelBackendMoE = sonic_moe.KernelBackendMoE
 MoE = sonic_moe.MoE
 ActivationType = sonic_moe.enums.ActivationType
 
-_SEED = 42
-
-
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+@pytest.fixture(autouse=True)
+def seed():
+    random.seed(42)
+    np.random.seed(42)
+    torch.manual_seed(42)
 
 
 PROBLEM_SHAPES = [
@@ -42,8 +41,6 @@ PROBLEM_SHAPES = [
 def test_moe_forward_backward(problem_shape, add_bias, activation_type):
     device = torch.device("cuda")
     dtype = torch.bfloat16
-
-    set_seed(_SEED)
 
     T, H, I, E, K = problem_shape
     with torch.device(device):
@@ -99,8 +96,6 @@ def test_moe_routing_variants(problem_shape, is_softmax_over_topk, norm_topk_pro
     device = torch.device("cuda")
     dtype = torch.bfloat16
 
-    set_seed(_SEED)
-
     T, H, I, E, K = problem_shape
     with torch.device(device):
         moe = MoE(
@@ -143,8 +138,6 @@ def test_moe_ep_sentinels(sentinel_fraction):
     # nothing: the output and every gradient must equal a run without them.
     device = torch.device("cuda")
     dtype = torch.bfloat16
-    set_seed(_SEED)
-
     T, H, I, E, K = 512, 768, 256, 16, 4
     TK = T * K
     w1 = (0.02 * torch.randn(E, 2 * I, H, device=device, dtype=dtype)).requires_grad_()

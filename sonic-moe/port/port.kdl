@@ -854,7 +854,7 @@ replace in="torch-ext/sonic_moe/functional/triton_kernels/bitmatrix.py" count=1 
 
 """#
 
-// Kernel-dependency shim, QuACK op prefix, tests, card, README and kernels.lock.
+// Kernel-dependency shim, QuACK op prefix, tests, card and kernels.lock.
 overlay from="overlay"
 
 manifest name="sonic-moe" backends="cuda" noarch=#true version=3 edition=6 license="Apache-2.0" \
