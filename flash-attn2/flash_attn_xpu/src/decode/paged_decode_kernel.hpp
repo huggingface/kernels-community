@@ -36,6 +36,7 @@
 #pragma once
 
 #include "splitkv_decode.hpp"  // FLASH_XPU_FMHA_NS
+#include "../lse_pad.hpp"
 #include "cutlass/cutlass.h"
 #include "cutlass/gemm/dispatch_policy.hpp"
 #include "cutlass/gemm/gemm.h"
@@ -187,6 +188,9 @@ class XeFMHAFwdSplitKVKernel {
     int lse_stride = 0;
     // flash-attn2: stride between query tokens in softmax_lse.
     int lse_row_stride = 1;
+    // softmax_lse rows; rows >= cu_seqlens_q[batch] (padded queries) get
+    // LSE 0 here, whatever the split count. 0 = none.
+    int lse_rows = 0;
   };
   using KernelParams = KernelArguments;
 
@@ -289,6 +293,17 @@ class XeFMHAFwdSplitKVKernel {
     auto q_offset_wi = get<0>(tScS(0));
     auto q_offset_sg = group_broadcast(
         sycl::ext::oneapi::this_work_item::get_sub_group(), q_offset_wi, 0);
+
+    // flash-attn2: padded queries after the last batch get LSE 0.
+    if constexpr (is_var_len) {
+      if (p.softmax_lse != nullptr && p.lse_rows > 0 && BlockIdxX() == 0 &&
+          BlockIdxY() == 0 && BlockIdxZ() == 0) {
+        flash_xpu::zero_padded_lse(
+            p.softmax_lse, p.lse_stride, p.lse_row_stride, s.num_heads_q,
+            s.seq_len_qo.cumulative_length, s.batch, p.lse_rows, thr_id,
+            SGPerWG::value * intel::sg_size);
+      }
+    }
 
     TileScheduler tile_scheduler{params.scheduler};
     auto num_kv_splits = params.scheduler.num_kv_splits_;
@@ -437,28 +452,24 @@ class XeFMHAFwdSplitKVKernel {
 
       if (num_effective_kv_blocks <= 0) {
         // Sequence without keys: O = 0, LSE = -inf (ReduceSplitK does this
-        // with several splits). Xe3 skips them like vllm-xpu-kernels, see
-        // run_paged_decode in flash_api.cpp.
-        // TODO(ocloc>=26.40): write them on Xe3 too.
-        if constexpr (FLASH_XPU_SPLITKV_TARGET_ARCH < 35) {
-          if (seq_len <= 0 && num_kv_splits <= 1) {
-            const int q0 = blk_q * get<0>(TileShapeO{});
-            const int v0 = blk_v * get<1>(TileShapeO{});
-            const int rows =
-                cute::min(int(get<0>(TileShapeO{})), head_group_q - q0);
-            const int cols =
-                cute::min(int(get<1>(TileShapeO{})), s.head_size_vo - v0);
-            ElementO* o_tile = p.Oaccum + offset_o +
-                               (head_q_start + q0) * s.head_size_vo + v0;
-            constexpr int kThreads = SGPerWG::value * intel::sg_size;
-            for (int i = thr_id; i < rows * cols; i += kThreads)
-              o_tile[(i / cols) * s.head_size_vo + i % cols] = ElementO(0);
-            if (p.softmax_lse != nullptr && blk_v == 0) {
-              for (int r = thr_id; r < rows; r += kThreads)
-                p.softmax_lse[(head_q_start + q0 + r) * p.lse_stride +
-                              offset_lse] =
-                    -cutlass::platform::numeric_limits<float>::infinity();
-            }
+        // with several splits).
+        if (seq_len <= 0 && num_kv_splits <= 1) {
+          const int q0 = blk_q * get<0>(TileShapeO{});
+          const int v0 = blk_v * get<1>(TileShapeO{});
+          const int rows =
+              cute::min(int(get<0>(TileShapeO{})), head_group_q - q0);
+          const int cols =
+              cute::min(int(get<1>(TileShapeO{})), s.head_size_vo - v0);
+          ElementO* o_tile = p.Oaccum + offset_o +
+                             (head_q_start + q0) * s.head_size_vo + v0;
+          constexpr int kThreads = SGPerWG::value * intel::sg_size;
+          for (int i = thr_id; i < rows * cols; i += kThreads)
+            o_tile[(i / cols) * s.head_size_vo + i % cols] = ElementO(0);
+          if (p.softmax_lse != nullptr && blk_v == 0) {
+            for (int r = thr_id; r < rows; r += kThreads)
+              p.softmax_lse[(head_q_start + q0 + r) * p.lse_stride +
+                            offset_lse] =
+                  -cutlass::platform::numeric_limits<float>::infinity();
           }
         }
         continue;

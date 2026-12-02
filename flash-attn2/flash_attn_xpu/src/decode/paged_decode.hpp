@@ -285,6 +285,7 @@ struct DecodeKernelLauncher {
             args.softmax_lse,
             args.lse_stride,
             args.lse_row_stride,
+            args.lse_rows,
         },
         {args.sm_scale,
          args.q_scale,

@@ -464,6 +464,7 @@ inline bool run_paged_decode(sycl::queue& queue, const at::Tensor& q, int tokens
     a.softmax_lse = softmax_lse.data_ptr<float>();
     a.lse_stride = lse_stride;
     a.lse_row_stride = lse_row_stride;
+    a.lse_rows = tokens;
     a.spec_q_len = spec_q_len;
 
     using namespace flash_xpu_splitkv;
@@ -490,11 +491,6 @@ inline bool run_paged_decode(sycl::queue& queue, const at::Tensor& q, int tokens
             TORCH_CHECK(false, "paged decode: unsupported head size ", head_size);
     }
 #undef PAGED_DECODE_CASE
-    // As in vllm-xpu-kernels, on Xe35 with one KV split the rows of a sequence
-    // without keys are left unwritten (not O = 0 / LSE = -inf); callers drop
-    // them. Writing them in the kernel makes ocloc 26.22 miscompile the fp16
-    // hd256 page-32 variant.
-    // TODO(ocloc>=26.40): write O = 0 / LSE = -inf for these rows again.
     return true;
 }
 
@@ -1113,15 +1109,6 @@ mha_varlen_fwd(
                     ? window_size_left : -1,
                 -1, /*forced_splits=*/0, softmax_lse,
                 /*lse_stride=*/total_q, /*lse_row_stride=*/1);
-            if (done) {
-                // Padded queries (rows >= cu_seqlens_q[batch]) get LSE 0, on
-                // the host as in vllm-xpu-kernels (see run_paged_decode).
-                // TODO(ocloc>=26.40): zero these rows in the kernel instead.
-                at::Tensor pad = splitkv::arange_int(cu_q, total_q)
-                                     .narrow(0, 0, total_q)
-                                     .ge(cu_q.narrow(0, batch_size, 1));
-                softmax_lse.masked_fill_(pad, 0.f);
-            }
         }
         // Small pages: the generic kernel below when the paged decode kernel
         // cannot run.

@@ -211,6 +211,7 @@ struct paged_decode_args_t {
   float* softmax_lse = nullptr;
   int lse_stride = 0;      // between heads
   int lse_row_stride = 1;  // between query tokens
+  int lse_rows = 0;  // rows >= cu_seqlens_q[batch] get LSE 0; 0 = none
   // Packed speculative decode: num_heads_q holds spec_q_len query positions
   // per KV head group, position-major (spec_q_len of vllm-xpu-kernels).
   // Xe35 only.
