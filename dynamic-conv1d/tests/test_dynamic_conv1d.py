@@ -4,7 +4,7 @@ import torch.nn.functional as F
 
 import kernels
 
-dynamic_conv1d = kernels.get_kernel("kernels-community/dynamic-conv1d", version=1)
+dynamic_conv1d = kernels.get_kernel("kernels-community/dynamic-conv1d", version=2)
 
 # ROCm GPUs are "cuda" devices in PyTorch
 DEVICE = "xpu" if torch.xpu.is_available() else "cuda"
@@ -154,12 +154,17 @@ def prefill_state(hidden_states, state_len):
     return F.pad(hidden_states.transpose(1, 2), (state_len, 0))[..., -state_len:].clone()
 
 
+def update(state, token, static_weight, dynamic_weights):
+    """A decode step like transformers' cache does it: the token is appended to the state, which keeps its length."""
+    context = torch.cat([state, token[..., None]], -1)
+    return UPDATE(context, static_weight, dynamic_weights), context[..., 1:]
+
+
 @pytest.mark.kernels_ci
 def test_prefill_then_update():
     """
     A prefill shorter than the kernel, a prefill continuing from its conv state, then decoding a token at a time from
-    a minimal (`kernel_size - 1`) state, gives the outputs of one run over everything and leaves the last inputs in the
-    state.
+    a minimal (`kernel_size - 1`) state, gives the outputs of one run over everything. The update has no backward.
     """
     torch.manual_seed(0)
     x, static, dyn = inputs(2, 45, 4, 16, 4)
@@ -170,9 +175,13 @@ def test_prefill_then_update():
         out.append(FN(torch.cat([state, x[:, 2:20].transpose(1, 2)], -1), static, dyn[:, 2:20]))
         state = prefill_state(x[:, :20], state_len)
         for t in range(20, 45):
-            out.append(UPDATE(x[:, t], state, static, dyn[:, t])[:, None])
+            y, state = update(state, x[:, t], static, dyn[:, t : t + 1])
+            out.append(y)
     torch.testing.assert_close(torch.cat(out, 1), reference(x, static, dyn), **TOLERANCES[torch.float32][0])
-    torch.testing.assert_close(state, prefill_state(x, state_len), rtol=0, atol=0)
+
+    leaf = static.clone().requires_grad_()
+    with pytest.raises(RuntimeError, match="no backward"):
+        UPDATE(torch.cat([state, x[:, -1, :, None]], -1), leaf, dyn[:, -1:]).sum().backward()
 
 
 @pytest.mark.kernels_ci
@@ -196,16 +205,17 @@ def test_torch_compile(packed):
 
 @pytest.mark.kernels_ci
 def test_torch_compile_update():
-    """The update layer compiles into one graph that updates the conv state in place, reused for every token."""
+    """The update layer compiles into one graph, reused for every token."""
     torch.compiler.reset()
     compiled = torch.compile(UPDATE, fullgraph=True)
     torch.manual_seed(0)
     x, static, dyn = inputs(2, 20, 4, 24, 4, torch.bfloat16)
-    eager_state, compiled_state = prefill_state(x[:, :16], 4), prefill_state(x[:, :16], 4)
+    state = prefill_state(x[:, :16], 4)
     with torch.no_grad():
         for t in range(16, 20):
-            want = UPDATE(x[:, t], eager_state, static, dyn[:, t])
+            context = torch.cat([state, x[:, t, :, None]], -1)
+            want = UPDATE(context, static, dyn[:, t : t + 1])
             with torch.compiler.set_stance("fail_on_recompile" if t > 16 else "default"):
-                got = compiled(x[:, t], compiled_state, static, dyn[:, t])
+                got = compiled(context, static, dyn[:, t : t + 1])
             torch.testing.assert_close(got, want, rtol=0, atol=0)
-    torch.testing.assert_close(compiled_state, eager_state, rtol=0, atol=0)
+            state = context[..., 1:]

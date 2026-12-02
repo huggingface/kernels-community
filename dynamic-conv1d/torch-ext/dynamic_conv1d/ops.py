@@ -178,16 +178,13 @@ def dynamic_conv1d_bwd_kernel(
 
 @triton.jit
 def dynamic_conv1d_update_kernel(
-    x,  # [B, C], strided: the token
-    conv_state,  # [B, C, L], strided: the last `L >= W - 1` inputs, updated in place
-    y,  # [B, C]
+    x,  # [B, C, L], strided: the inputs ending with the token
+    y,  # [B, 1, C]
     weight,  # [W, C]
-    dyn,  # [B, H, W]
+    dyn,  # [B, 1, H, W]
     stride_xb,
     stride_xc,
-    stride_sb,
-    stride_sc,
-    stride_sl,
+    stride_xl,
     C: tl.constexpr,
     H: tl.constexpr,
     HD: tl.constexpr,
@@ -201,31 +198,17 @@ def dynamic_conv1d_update_kernel(
     o_d = tl.arange(0, BD)
     o_c = i_h * HD + o_d
     m_d = o_d < HD
-    p_s = conv_state + i_b * stride_sb + o_c * stride_sc
+    p_x = x + i_b * stride_xb + o_c * stride_xc
 
-    # The token is tap 0, the state's last `W - 1` columns are taps `1..W - 1`
-    b_xt = tl.load(x + i_b * stride_xb + o_c * stride_xc, mask=m_d, other=0.0)
+    # Tap `i_w` reads the input `i_w` steps before the token, zero before the first one
     b_y = tl.zeros((BD,), dtype=tl.float32)
     for i_w in tl.static_range(0, W):
-        if i_w == 0:
-            b_x = b_xt.to(tl.float32)
-        else:
-            b_x = tl.load(p_s + (L - i_w) * stride_sl, mask=m_d, other=0.0).to(
-                tl.float32
-            )
-        b_w = tl.load(weight + i_w * C + o_c, mask=m_d, other=0.0).to(tl.float32)
-        b_w += tl.load(dyn + (i_b * H + i_h) * W + i_w).to(tl.float32)
-        b_y += b_x * b_w
+        if L - 1 - i_w >= 0:
+            b_x = tl.load(p_x + (L - 1 - i_w) * stride_xl, mask=m_d, other=0.0)
+            b_w = tl.load(weight + i_w * C + o_c, mask=m_d, other=0.0).to(tl.float32)
+            b_w += tl.load(dyn + (i_b * H + i_h) * W + i_w).to(tl.float32)
+            b_y += b_x.to(tl.float32) * b_w
     tl.store(y + i_b * C + o_c, b_y, mask=m_d)
-
-    # Shift the state left by one and append the token
-    for i_l in tl.static_range(0, L - 1):
-        tl.store(
-            p_s + i_l * stride_sl,
-            tl.load(p_s + (i_l + 1) * stride_sl, mask=m_d, other=0.0),
-            mask=m_d,
-        )
-    tl.store(p_s + (L - 1) * stride_sl, b_xt.to(conv_state.dtype.element_ty), mask=m_d)
 
 
 def _launch(x, dyn, rows, block_t):
@@ -287,36 +270,41 @@ def dynamic_causal_conv1d(x, weight, dyn, seq_idx=None):
     return DynamicCausalConv1dFunction.apply(x, weight, dyn, seq_idx)
 
 
-def dynamic_causal_conv1d_update(x, conv_state, weight, dyn):
-    """
-    One decode step of `dynamic_causal_conv1d`, forward only. `x` (`[B, C]`) is the token, `conv_state`
-    (`[B, C, L]`, `L >= W - 1`) holds the inputs before it and is shifted by one in place, `dyn` is `[B, H, W]`.
-    Returns the `[B, C]` output in float32.
-    """
-    batch_size, num_heads, kernel_size = dyn.shape
-    channels, state_len = conv_state.shape[-2:]
-    if state_len < kernel_size - 1:
-        raise ValueError(
-            f"conv_state holds {state_len} inputs, the kernel needs at least {kernel_size - 1}"
+class DynamicCausalConv1dUpdateFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, dyn):
+        batch_size, channels, length = x.shape
+        num_heads, kernel_size = dyn.shape[-2:]
+        head_dim = channels // num_heads
+        y = x.new_empty(batch_size, 1, channels, dtype=torch.float32)
+        dynamic_conv1d_update_kernel[(num_heads, batch_size)](
+            x,
+            y,
+            weight.contiguous(),
+            dyn.contiguous(),
+            x.stride(0),
+            x.stride(1),
+            x.stride(2),
+            C=channels,
+            H=num_heads,
+            HD=head_dim,
+            W=kernel_size,
+            L=length,
+            BD=triton.next_power_of_2(head_dim),
         )
-    head_dim = channels // num_heads
-    y = x.new_empty(batch_size, channels, dtype=torch.float32)
-    dynamic_conv1d_update_kernel[(num_heads, batch_size)](
-        x,
-        conv_state,
-        y,
-        weight.contiguous(),
-        dyn.contiguous(),
-        x.stride(0),
-        x.stride(1),
-        conv_state.stride(0),
-        conv_state.stride(1),
-        conv_state.stride(2),
-        C=channels,
-        H=num_heads,
-        HD=head_dim,
-        W=kernel_size,
-        L=state_len,
-        BD=triton.next_power_of_2(head_dim),
-    )
-    return y
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        raise RuntimeError(
+            "dynamic_causal_conv1d_update has no backward, use dynamic_causal_conv1d for training"
+        )
+
+
+def dynamic_causal_conv1d_update(x, weight, dyn):
+    """
+    One decode step of `dynamic_causal_conv1d`, forward only. `x` (`[B, C, L]`, any strides) holds the inputs ending
+    with the token, e.g. the conv state with the token appended; taps before the first input read zeros. `dyn` is
+    `[B, 1, H, W]`. Returns the `[B, 1, C]` output in float32.
+    """
+    return DynamicCausalConv1dUpdateFunction.apply(x, weight, dyn)
