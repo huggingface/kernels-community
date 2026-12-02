@@ -134,15 +134,17 @@ def _install_getfuncargnames_cache() -> None:
             code.co_firstlineno,
         )
 
-    def _patched(function, *, name="", cls=None):
+    def _patched(function, *, name="", cls=None, **kw):
+        # **kw forwards keyword params added by newer pytest (8.1: is_method)
+        # and joins the cache key, since they can change the result
         try:
-            key = (_identity_key(function), name, cls)
+            key = (_identity_key(function), name, cls, tuple(sorted(kw.items())))
         except (AttributeError, TypeError):
-            return orig(function, name=name, cls=cls)
+            return orig(function, name=name, cls=cls, **kw)
         cached = cache.get(key)
         if cached is not None:
             return cached
-        result = orig(function, name=name, cls=cls)
+        result = orig(function, name=name, cls=cls, **kw)
         cache[key] = result
         return result
 
@@ -235,12 +237,23 @@ def pytest_unconfigure(config):
             "quack-defer-loop"
         ) or config.pluginmanager.get_plugin("quack-xdist-defer")
         defers = defer_plugin.defer_count if defer_plugin else 0
-        print(
-            f"\nasync-compile: {stats['submitted']} keys submitted, "
+        summary = (
+            f"async-compile: {stats['submitted']} keys submitted, "
             f"{stats['failed']} failed, {defers} test deferrals"
         )
-        for sha, err in stats["errors"][:5]:
-            print(f"  pool compile error [{sha[:12]}]: {err}")
+        detail = [f"  pool compile error [{sha[:12]}]: {err}" for sha, err in stats["errors"][:5]]
+        tr = config.pluginmanager.get_plugin("terminalreporter")
+        if stats["failed"] and tr is not None:
+            # Failures degrade to in-process compiles (tests still pass), so
+            # paint the summary red or it reads as routine bookkeeping.
+            print()
+            tr.write_line(summary, red=True, bold=True)
+            for line in detail:
+                tr.write_line(line, red=True)
+        else:
+            print(f"\n{summary}")
+            for line in detail:
+                print(line)
         deactivate()
 
     # Always undo the global monkey-patches we installed. This keeps the
@@ -450,6 +463,10 @@ class _XdistWorkerDefer:
     reports late (the master's report handling is order-independent).
     """
 
+    #: See _SingleProcDeferLoop._WEDGE_TIMEOUT_S — same guard for the final
+    #: drain. Class attribute so the regression test can shrink it.
+    _WEDGE_TIMEOUT_S = 600.0
+
     def __init__(self, pool):
         self.pool = pool
         self.deferred = []  # list of (item, awaited_sha)
@@ -498,13 +515,19 @@ class _XdistWorkerDefer:
         else:
             self._log_reports_as(item, reports)
 
-    def _drain_ready(self, nextitem) -> None:
-        """Re-run any deferred items whose compile finished (or failed)."""
+    def _drain_ready(self, nextitem, force: bool = False) -> None:
+        """Re-run any deferred items whose compile finished (or failed).
+
+        ``force=True`` attempts still-pending items too — the wedge escape:
+        the caller has already pushed their attempt counts past
+        ``_MAX_ATTEMPTS``, so ``_attempt`` runs them with the pool suppressed
+        instead of trusting a sha that may never resolve.
+        """
         pending = self.deferred
         self.deferred = []
         for item, sha in pending:
             state, _ = self.pool.poll(sha)
-            if state == "pending":
+            if state == "pending" and not force:
                 self.deferred.append((item, sha))
             else:
                 self._attempt(item, nextitem)  # may re-append to self.deferred
@@ -533,16 +556,23 @@ class _XdistWorkerDefer:
 
         # Drain remaining deferred items, blocking on the pool. The channel
         # to the master is still open, so reports flow normally.
-        deadline = time.monotonic() + 600
+        deadline = time.monotonic() + self._WEDGE_TIMEOUT_S
+        wedged = False
         while self.deferred:
             before = len(self.deferred)
-            self._drain_ready(nextitem=None)
+            self._drain_ready(nextitem=None, force=wedged)
             if self.deferred and len(self.deferred) == before:
                 if time.monotonic() > deadline:
-                    # Pool wedged: force remaining items through in-process.
+                    # Pool wedged: stop trusting "pending" and force the
+                    # remaining items through in-process. force is essential:
+                    # a permanently-pending sha (hung pool worker holding the
+                    # flock) is otherwise skipped by _drain_ready forever and
+                    # the attempts bump alone never takes effect — that
+                    # deadlocked every xdist worker until the CI job timeout.
+                    wedged = True
                     for item, _ in self.deferred:
                         self.attempts[item.nodeid] = _MAX_ATTEMPTS + 1
-                    deadline = float("inf")
+                    continue
                 time.sleep(0.2)
 
 

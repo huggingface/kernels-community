@@ -4,6 +4,7 @@
 
 from . import cute_tensor_indexing  # noqa: F401
 from . import cute_tensor  # noqa: F401
+from . import mixed_constexpr_if  # noqa: F401
 from .torch_library_op import cute_op
 
 __all__ = ["cute_op"]

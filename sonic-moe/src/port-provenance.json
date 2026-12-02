@@ -1,16 +1,16 @@
 {
   "format": 1,
-  "recipe": "sha256:611de15bf8ec9c39f7a42ae4c721cfd68b9d15b4f5a5a9a594ab0cf36953d24d",
+  "recipe": "sha256:7d59129285b88ddac83e3b9a07798b88b16e8acf3018c7d0451cf81f54f77cea",
   "runner": "kernel-port 0.1.0",
   "sources": {
     "quack": {
       "repo": "https://github.com/Dao-AILab/quack.git",
-      "commit": "02c7f69881737731173a6a009aeb6f032e449b61"
+      "commit": "4709411169dcc3dc4e23f8f32f385eb4b6871d9d"
     },
     "upstream": {
       "repo": "https://github.com/Dao-AILab/sonic-moe.git",
-      "commit": "0349404acd7952592f73d180ff0c1510f6d112c2"
+      "commit": "7396f3e604827d8186c2e16e64b28ee33d3defd0"
     }
   },
-  "tree": "sha256:da0dc67eb7dd6182017eaf204f928acd35ab7b7b89f74f2c225f123fe1e8ac64"
+  "tree": "sha256:157c4aa38da2f06b92ec8ac9519ece27d1d4789cf8391abb738cdd120dde4507"
 }
