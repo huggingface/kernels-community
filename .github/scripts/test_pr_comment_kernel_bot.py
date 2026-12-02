@@ -227,6 +227,27 @@ def test_branch_not_at_end_is_error():
     assert parsed.error is not None
 
 
+@pytest.mark.parametrize("flags", ["--branch dev --torch 2.16", "--torch 2.16 --branch dev"])
+def test_branch_and_torch_in_any_order(flags):
+    parsed = bot.parse_command(f"/kernel-bot build foo {flags}")
+    assert parsed.error is None
+    assert parsed.kernels == ["foo"]
+    assert parsed.branch == "dev"
+    assert parsed.torch == "2.16"
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "/kernel-bot release --torch 2.16 foo",
+        "/kernel-bot release foo --torch 2.16.0",
+        "/kernel-bot release foo --torch 2.16 --torch 2.15",
+    ],
+)
+def test_invalid_torch_is_error(comment):
+    assert bot.parse_command(comment).error is not None
+
+
 def test_security_with_branch_only():
     parsed = bot.parse_command("/kernel-bot security --branch dev")
     assert parsed.error is None
