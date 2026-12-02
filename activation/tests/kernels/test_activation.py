@@ -356,7 +356,6 @@ def test_gelu_fast_rounding(dtype: torch.dtype, device: str) -> None:
     torch.testing.assert_close(out, gelu_fast(x), atol=1e-5, rtol=rtol)
 
 
-# Version 2: functional operators and registered autograd.
 def backward_check(torch_fn, op, layer, x, args=(), *, compiled=False):
     name = op.__name__
     forward_op = getattr(activation.ops, f"{name}_forward")
