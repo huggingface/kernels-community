@@ -32,7 +32,7 @@ Blackwell GPUs, built on CuTe-DSL and Triton.
 
 - Paper: [arXiv:2512.14080](https://arxiv.org/abs/2512.14080)
 - Source: [Dao-AILab/sonic-moe](https://github.com/Dao-AILab/sonic-moe)
-- Vendored dependency: [Dao-AILab/quack](https://github.com/Dao-AILab/quack) v0.6.1, as the private subpackage
+- Vendored dependency: [Dao-AILab/quack](https://github.com/Dao-AILab/quack) v0.6.4, as the private subpackage
   `sonic_moe.quack`. Its Torch operators are registered under this kernel's namespace, so they cannot collide with a
   user-installed `quack-kernels`.
 

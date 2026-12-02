@@ -38,8 +38,8 @@ from dataclasses import make_dataclass, MISSING
 import cutlass.cute as cute
 from cutlass import Int32, const_expr
 
-from .cute_dsl_utils import ParamsBase
-from .epi_ops import EpiContext, EpiSmemBytes, Scalar
+from ..cute_dsl_utils import ParamsBase
+from .ops import EpiContext, EpiSmemBytes, Scalar
 
 
 def _make_epi_params(epi_ops, extra_fields, bases):
@@ -66,7 +66,11 @@ class ComposableEpiMixin:
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
-        if cls._epi_ops:
+        # _extra_param_fields alone must also trigger generation: an op-LESS
+        # minted mod (e.g. identity_epi) still carries the split_k param
+        # fields its epi_to_underlying_arguments unconditionally sets, and
+        # would otherwise fall back to GemmBase's empty EpilogueParams.
+        if cls._epi_ops or cls._extra_param_fields:
             # Auto-generate EpilogueParams if not explicitly defined on this class
             if "EpilogueParams" not in cls.__dict__:
                 cls.EpilogueParams = _make_epi_params(
@@ -165,6 +169,69 @@ class ComposableEpiMixin:
             atoms.extend(op.tma_atoms(self, params))
         return atoms
 
+    # --- Aux-output store path (delegates to TileStore ops) ---
+
+    def _epi_store_ops(self):
+        return tuple(op for op in self._epi_ops if op.is_tile_store())
+
+    def _epi_store_quant(self, output_name):
+        """The quantize codec op (BlockScaleFactorStore) attached to the named
+        stored output, or None. "D" names the main output. Resolved from the
+        filtered (active) op set, so a call without the SF tensor quantizes
+        nothing."""
+        for op in self._epi_ops:
+            if getattr(op, "quant_output", None) == output_name:
+                return op
+        return None
+
+    def epi_setup_aux_out(
+        self,
+        params,
+        epi_smem_tensors,
+        tiled_copy_r2s,
+        tiled_copy_t2r,
+        tile_coord_mnkl,
+        varlen_manager,
+        tidx,
+    ):
+        """One store context per active TileStore op: ``(op, quant) +
+        op.store_setup(...)`` — see gemm_base.epilogue for the full context
+        shape. The driver's epilogue loop consumes them in op order, matching
+        epi_visit_subtile's returned tuple."""
+        return tuple(
+            (op, self._epi_store_quant(op.name))
+            + op.store_setup(
+                self,
+                params,
+                epi_smem_tensors[op.name],
+                tiled_copy_r2s,
+                tiled_copy_t2r,
+                tile_coord_mnkl,
+                varlen_manager,
+                tidx,
+            )
+            for op in self._epi_store_ops()
+        )
+
+    def _compute_tile_shape_or_override(
+        self, cta_tile_shape_mnk, atom_layout_mnk, element_type=None, epi_tile_override=None
+    ):
+        # Store ops may impose a static epi-tile choice (SM120 gated halved
+        # tile). Consulted from _setup_attributes, before args filtering, so
+        # walk the class-level schema.
+        if epi_tile_override is None:
+            for op in type(self)._epi_ops:
+                if op.is_tile_store():
+                    override = op.epi_tile_shape_override(
+                        self.arch, cta_tile_shape_mnk, atom_layout_mnk
+                    )
+                    if override is not None:
+                        epi_tile_override = override
+                        break
+        return super()._compute_tile_shape_or_override(
+            cta_tile_shape_mnk, atom_layout_mnk, element_type, epi_tile_override
+        )
+
     # --- Device-side: kernel execution (delegates to ops) ---
 
     @cute.jit
@@ -247,6 +314,7 @@ class ComposableEpiMixin:
         params,
         epi_tensors,
         epi_coord,
+        tRS_rD,
         epi_tile,
         tiled_copy_t2r,
         tiled_copy_r2s,
@@ -254,8 +322,16 @@ class ComposableEpiMixin:
         varlen_manager,
         tidx,
     ):
+        # Two-phase flush: every op stages its stripe first (intra-warp
+        # reduce + write to its own disjoint staging smem), then ONE shared
+        # barrier orders all the staging writes, then every op merges and
+        # writes gmem. A multi-sink epilogue pays a single arrive_and_wait
+        # per flush instead of one per sink — and the shared barrier is a
+        # strictly weaker sync than per-sink barriers.
+        pending = []
+        needs_barrier = False
         for op in self._epi_ops:
-            op.end_loop(
+            staged = op.end_loop_stage(
                 self,
                 getattr(params, op.name),
                 epi_tensors[op.name],
@@ -263,9 +339,20 @@ class ComposableEpiMixin:
                 epi_tile,
                 tiled_copy_t2r,
                 tiled_copy_r2s,
+                tidx,
+            )
+            if const_expr(staged is not None):
+                pending.append((op, staged))
+                needs_barrier = needs_barrier or staged[0]
+        if const_expr(needs_barrier):
+            self.epilogue_barrier.arrive_and_wait()
+        for entry in pending:
+            entry[0].end_loop_finish(
+                self,
+                getattr(params, entry[0].name),
+                entry[1][1],
                 tile_coord_mnkl,
                 varlen_manager,
-                tidx,
             )
 
     @cute.jit
