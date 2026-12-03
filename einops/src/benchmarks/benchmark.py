@@ -22,7 +22,7 @@ class RearrangeBenchmark(Benchmark):
         self.out = self.kernel.rearrange(self.x, "b n (g h) d -> b g h n d", g=4).contiguous()
 
     def verify_large(self) -> torch.Tensor:
-        return self.x.view(4, 4096, 4, 8, 128).permute(0, 2, 3, 1, 4)
+        return self.x.view(4, 4096, 4, 8, 128).permute(0, 2, 3, 1, 4).contiguous()
 
 
 class ReduceBenchmark(Benchmark):
