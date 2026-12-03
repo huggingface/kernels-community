@@ -2,7 +2,7 @@
   description = "Flake for megablocks_moe kernel";
 
   inputs = {
-    kernel-builder.url = "github:huggingface/kernels/flatten-before-kernel-flake";
+    kernel-builder.url = "github:huggingface/kernels";
   };
 
   outputs =
