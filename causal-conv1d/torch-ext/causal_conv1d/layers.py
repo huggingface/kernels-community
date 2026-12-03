@@ -12,6 +12,7 @@ class causal_conv1d_fn(nn.Module):
         weight: torch.Tensor,
         bias: torch.Tensor | None = None,
         activation: str | None = None,
+        dilation: int = 1,
         **kwargs,
     ):
         # For varlen
@@ -23,6 +24,7 @@ class causal_conv1d_fn(nn.Module):
             bias=bias,
             activation=activation,
             seq_idx=seq_idx,
+            dilation=dilation,
         )
 
 

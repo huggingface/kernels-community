@@ -9,7 +9,7 @@ import pytest
 
 
 
-mamba_ssm = kernels.get_kernel("kernels-community/mamba-ssm", version=6)
+mamba_ssm = kernels.get_kernel("kernels-community/mamba-ssm", version=7)
 einops = kernels.get_kernel("kernels-community/einops", version=1)
 rearrange = einops.rearrange
 repeat = einops.repeat

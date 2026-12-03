@@ -11,7 +11,7 @@ import pytest
 from einops import rearrange
 
 
-causal_conv1d = kernels.get_kernel("kernels-community/causal-conv1d", version=3)
+causal_conv1d = kernels.get_kernel("kernels-community/causal-conv1d", version=4)
 
 causal_conv1d_fn = causal_conv1d.causal_conv1d_fn
 causal_conv1d_update = causal_conv1d.causal_conv1d_update
@@ -367,3 +367,57 @@ def test_causal_conv1d_varlen(dim, seqlen, width, has_bias, silu_activation, ity
     assert torch.allclose(weight.grad, weight_ref.grad, rtol=rtolw, atol=atolw)
     if has_bias:
         assert torch.allclose(bias.grad, bias_ref.grad, rtol=rtolw, atol=atolw)
+
+
+@pytest.mark.parametrize("itype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("has_seq_idx", [False, True])
+@pytest.mark.parametrize("dilation", [2, 3])
+@pytest.mark.parametrize("width", [2, 4])
+@pytest.mark.parametrize("seqlen", [8, 151, 1024])
+@pytest.mark.parametrize("batch", [1, 3])
+def test_causal_conv1d_dilation(batch, seqlen, width, dilation, has_seq_idx, itype):
+    device = DEVICE
+    rtol, atol = (3e-4, 1e-3) if itype == torch.float32 else (1e-2, 5e-2)
+    rtolw, atolw = (1e-3, 1e-3)
+    torch.random.manual_seed(seqlen + width + dilation)
+    dim = 64
+    seqlens = []
+    for b in range(batch):
+        nsplits = torch.randint(1, 5, (1,)).item() if has_seq_idx else 0
+        eos_pos = torch.randperm(seqlen - 1)[:nsplits].sort().values
+        seqlens.append(torch.diff(torch.cat([torch.tensor([-1]), eos_pos, torch.tensor([seqlen - 1])])).tolist())
+    x = torch.randn(batch, dim, seqlen, device=device, dtype=itype, requires_grad=True)
+    weight = torch.randn(dim, width, device=device, dtype=torch.float32, requires_grad=True)
+    bias = torch.randn(dim, device=device, dtype=torch.float32, requires_grad=True)
+    seq_idx = None
+    if has_seq_idx:
+        seq_idx = torch.stack(
+            [torch.cat([torch.full((s,), i, dtype=torch.int32, device=device) for i, s in enumerate(sl)]) for sl in seqlens]
+        )
+    x_ref = x.detach().clone().requires_grad_()
+    weight_ref = weight.detach().clone().requires_grad_()
+    bias_ref = bias.detach().clone().requires_grad_()
+    out = causal_conv1d_fn(x, weight, bias, seq_idx=seq_idx, activation="silu", dilation=dilation)
+    out_ref = torch.cat(
+        [
+            torch.cat(
+                [
+                    causal_conv1d_ref(x_s, weight_ref, bias_ref, activation="silu", dilation=dilation)
+                    for x_s in torch.split(x_ref[[b]], seqlens[b], dim=2)
+                ],
+                dim=2,
+            )
+            for b in range(batch)
+        ]
+    )
+    print(f"Output max diff: {(out - out_ref).abs().max().item()}")
+    assert torch.allclose(out, out_ref, rtol=rtol, atol=atol)
+
+    g = torch.randn_like(out)
+    out_ref.backward(g)
+    out.backward(g)
+    print(f"dx max diff: {(x.grad - x_ref.grad).abs().max().item()}")
+    print(f"dweight max diff: {(weight.grad - weight_ref.grad).abs().max().item()}")
+    assert torch.allclose(x.grad, x_ref.grad.to(dtype=itype), rtol=rtol, atol=atol)
+    assert torch.allclose(weight.grad, weight_ref.grad, rtol=rtolw, atol=atolw)
+    assert torch.allclose(bias.grad, bias_ref.grad, rtol=rtolw, atol=atolw)
