@@ -258,6 +258,8 @@ def scenarios() -> list[Problem]:
         Problem(weights="fp8_128x128", prequant=True),
         Problem(weights="mxfp8", prequant=True),
         Problem(weights="nvfp4", prequant=True),
+        Problem(weights="mxfp4", activation_format="fp8", static=True, gate=True, pre_quant_scale=True, compile=True),
+        Problem(weights="nvfp4", activation_format="fp8", static=True, gate=True, pre_quant_scale=True, compile=True),
         Problem(weights="nvfp4", S=8, gate=True, pre_quant_scale=True, compile=True),
         Problem(weights="mxfp8", sentinel_fraction=0.25),
         # the prefill expansion (>= 4096 routed rows below 1024 per expert) copies only the local rows:
@@ -656,6 +658,8 @@ def _fp32_intermediate(problem: Problem, op, A, expert_ids, B, Bs, Bs_global, As
         if problem.activation_format == "fp8":
             global_scale = Bs_global.view(-1, 1, 1)
             W = (W / global_scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * global_scale
+    elif problem.weights == "nvfp4" and problem.activation_format == "fp8":
+        W = dq_grouped(B, Bs, 32) * Bs_global.view(-1, 1, 1)
     elif problem.gate:
         W = dequant_gate_up(row, B, Bs, Bs_global)
     else:
@@ -874,6 +878,8 @@ def _make_weights(problem: Problem, row, E):
         B, Bs, Bs_global = make_gate_up(row, problem.N, problem.K, E)
     else:  # INT groups run along K per row: the stack quantizes as is
         B, Bs, Bs_global = row["make"](2 * problem.N if problem.gate else problem.N, problem.K, E, **kwargs)
+    if problem.weights == "nvfp4" and problem.activation_format == "fp8":
+        Bs = Bs[..., ::2].contiguous()  # valid group-32 E4M3 payload; both FP4 halves use one scale
     if problem.weights in INT_BITS and problem.activation_format == "fp8":
         Bs = Bs.float()
         Bs_global = int_fp8_global(B, Bs, int_group(problem, problem.K))
