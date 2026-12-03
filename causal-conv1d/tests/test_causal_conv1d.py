@@ -11,7 +11,7 @@ import pytest
 from einops import rearrange
 
 
-causal_conv1d = kernels.get_kernel("kernels-community/causal-conv1d", version=3)
+causal_conv1d = kernels.get_kernel("kernels-community/causal-conv1d", version=4)
 
 causal_conv1d_fn = causal_conv1d.causal_conv1d_fn
 causal_conv1d_update = causal_conv1d.causal_conv1d_update
