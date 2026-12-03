@@ -12,11 +12,11 @@ class causal_conv1d_fn(nn.Module):
         weight: torch.Tensor,
         bias: torch.Tensor | None = None,
         activation: str | None = None,
+        dilation: int = 1,
         **kwargs,
     ):
         # For varlen
         seq_idx = kwargs.pop("seq_idx", None)
-        dilation = kwargs.pop("dilation", 1)
 
         return kernel_causal_conv1d_fn(
             x=hidden_states,

@@ -220,11 +220,11 @@ class causal_conv1d_fn(nn.Module):
         weight,
         bias=None,
         activation=None,
+        dilation=1,
         **kwargs,
     ):
         # For varlen
         seq_idx = kwargs.pop("seq_idx", None)
-        dilation = kwargs.pop("dilation", 1)
 
         return cuda_causal_conv1d_fn(
             x=hidden_states,
