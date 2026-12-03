@@ -17,8 +17,6 @@
 from . import (
     backward,
     batched,
-    bayesian_autotuner,
-    bench,
     compat,
     embedding,
     epilogue,
@@ -30,13 +28,14 @@ from . import (
     quant,
     scheduling,
 )
+from .autotune import bayesian, cache, path, search, timing
 from .loading import scales
 
 __all__ = [
     "backward",
     "batched",
-    "bayesian_autotuner",
-    "bench",
+    "bayesian",
+    "cache",
     "compat",
     "embedding",
     "epilogue",
@@ -44,8 +43,11 @@ __all__ = [
     "grouped",
     "matmul",
     "moe",
+    "path",
     "pruners",
     "quant",
     "scales",
     "scheduling",
+    "search",
+    "timing",
 ]
