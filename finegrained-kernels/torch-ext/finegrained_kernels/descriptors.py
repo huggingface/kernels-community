@@ -245,20 +245,15 @@ def rebind_grouped_mx_descriptors(nargs):
 
 
 def rebind_dgrad_descriptors(nargs):
-    """Per-config pre_hook: set the dgrad boxes to the tuned tile — ``[BM, BN]`` over the (M, N)
-    gradient and ``[BN, BK // WEIGHT_VALUES_PER_BYTE]`` over the (N, K_bytes) weight. Both are
-    natural contiguous windows in the FORWARD-oriented operands, which is why dgrad can take a
+    """Per-config pre_hook: set the dgrad boxes to the tuned sub-step tile (``BN_SUB = BN / N_SUBTILES``) — ``[BM,
+    BN_SUB]`` over the (M, N) gradient and ``[BN_SUB, BK // WEIGHT_VALUES_PER_BYTE]`` over the (N, K_bytes) weight. Both
+    are natural contiguous windows in the FORWARD-oriented operands, which is why dgrad can take a
     descriptor at all: a transposed view has no unit-stride innermost dim (see
     ``maybe_descriptor``). Scales stay affine on the pointer arm, as weight-only does."""
-    wvpb = 2 if nargs["B"].dtype == torch.uint8 else 1
-    rebind_operand_box(nargs, "A_MEMORY_MODE", "ADescriptor", nargs["BLOCK_SIZE_M"], nargs["BLOCK_SIZE_N"])
-    rebind_operand_box(
-        nargs,
-        "B_MEMORY_MODE",
-        "BDescriptor",
-        nargs["BLOCK_SIZE_N"],
-        nargs["BLOCK_SIZE_K"] // wvpb,
-    )
+    wvpb = weight_values_per_element(nargs)  # packed E2M1 bytes or integer words
+    sub_rows = nargs["BLOCK_SIZE_N"] // nargs.get("N_SUBTILES", 1)  # one box per sub-step
+    rebind_operand_box(nargs, "A_MEMORY_MODE", "ADescriptor", nargs["BLOCK_SIZE_M"], sub_rows)
+    rebind_operand_box(nargs, "B_MEMORY_MODE", "BDescriptor", sub_rows, nargs["BLOCK_SIZE_K"] // wvpb)
 
 
 def rebind_dgrad_grouped_descriptors(nargs):
@@ -266,15 +261,10 @@ def rebind_dgrad_grouped_descriptors(nargs):
     1-row box) and ``[BM, BN]`` otherwise — ScatterIdx is the gather map here, since dgrad reads
     dY at the forward's SCATTER destination. The weight box is ``[1, BN, BK_bytes]`` over
     (E, N, K_bytes): the expert leads, so this descriptor takes THREE offsets."""
-    wvpb = 2 if nargs["B"].dtype == torch.uint8 else 1
+    wvpb = weight_values_per_element(nargs)  # packed E2M1 bytes or integer words
     gathering = nargs.get("ScatterIdx") is not None
-    rebind_operand_box(
-        nargs,
-        "A_MEMORY_MODE",
-        "ADescriptor",
-        1 if gathering else nargs["BLOCK_SIZE_M"],
-        nargs["BLOCK_SIZE_N"],
-    )
+    sub_rows = nargs["BLOCK_SIZE_N"] // nargs.get("N_SUBTILES", 1)  # one box per sub-step
+    rebind_operand_box(nargs, "A_MEMORY_MODE", "ADescriptor", 1 if gathering else nargs["BLOCK_SIZE_M"], sub_rows)
     desc = nargs["BDescriptor"]
     if nargs.get("B_MEMORY_MODE", "pointer") != "pointer" and not isinstance(desc, int) and desc is not None:
-        desc.block_shape = [1, nargs["BLOCK_SIZE_N"], nargs["BLOCK_SIZE_K"] // wvpb]
+        desc.block_shape = [1, sub_rows, nargs["BLOCK_SIZE_K"] // wvpb]

@@ -228,6 +228,25 @@ def e2m1x2_to_bf16x2(packed):
 
 
 @triton.jit
+def e2m1x8_scaled_to_bf16(words, scale):
+    """Each word's eight E2M1 values (byte ``i`` holds values ``2i`` and ``2i + 1``, low nibble first) times the bf16
+    ``scale`` as eight bf16 bit patterns (uint16), in value order: one convert and one paired multiply per byte, the
+    same arithmetic as converting then multiplying in bf16."""
+    return tl.inline_asm_elementwise(
+        "{ .reg .b8 b0, b1, b2, b3; .reg .b32 p0, p1, p2, p3, s2; mov.b32 {b0, b1, b2, b3}, $8; mov.b32 s2, {$9, $9}; "
+        "cvt.rn.bf16x2.e2m1x2 p0, b0; cvt.rn.bf16x2.e2m1x2 p1, b1; cvt.rn.bf16x2.e2m1x2 p2, b2; "
+        "cvt.rn.bf16x2.e2m1x2 p3, b3; mul.rn.bf16x2 p0, p0, s2; mul.rn.bf16x2 p1, p1, s2; mul.rn.bf16x2 p2, p2, s2; "
+        "mul.rn.bf16x2 p3, p3, s2; mov.b32 {$0, $1}, p0; mov.b32 {$2, $3}, p1; mov.b32 {$4, $5}, p2; "
+        "mov.b32 {$6, $7}, p3; }",
+        "=h,=h,=h,=h,=h,=h,=h,=h,r,h",
+        [words, scale.to(tl.uint16, bitcast=True)],
+        dtype=(tl.uint16,) * 8,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
 def e2m1x8_to_f16x2(words):
     """Each word's eight E2M1 values (byte ``i`` holds values ``2i`` and ``2i + 1``, low nibble first) as four words of
     fp16 pairs, exact, one convert per byte."""

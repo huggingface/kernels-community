@@ -126,7 +126,16 @@ from .loading.tiles import (
     operand_tile_ptrs,
     weight_tile_ptrs,
 )
-from .epilogue import acc_init, bias_strides, gemm_epilogue
+from .epilogue import (
+    acc_init,
+    bias_strides,
+    gemm_epilogue,
+    pre_activation_buffer,
+    pre_activation_strides,
+    with_pre_activation,
+    dispatcher_outputs,
+    needs_pre_activation,
+)
 from .pruners import (
     PATH_ANCHOR_AXES,
     grouped_scalar_decode_pruner,
@@ -353,6 +362,7 @@ def w8a8_block_dynamic_fp8_matmul_grouped_kernel(
     C,  # (S, N) output; under an OUTPUT_FORMAT the FP8-requantized intermediate
     Cs,  # (S, N // BLOCK_SIZE_N) per-row, per-block output scale; written iff OUTPUT_FORMAT
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     GatherIdx,  # (S,) int32 — sorted position -> source row of A; read only when not None
     ScatterIdx,  # (S,) int32 — sorted position -> destination row of C; read only when not None
     ExpertStart,  # (NUM_EXPERTS_POW2 + 1,) int32 — cumulative row starts, S sentinel
@@ -377,6 +387,8 @@ def w8a8_block_dynamic_fp8_matmul_grouped_kernel(
     stride_cs_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     num_experts,
     tokens_per_expert_bit_length,  # autotune key only (log2 avg-tokens bucket); unused in body
     # Meta-parameters
@@ -566,6 +578,9 @@ def w8a8_block_dynamic_fp8_matmul_grouped_kernel(
             Bias=Bias,
             stride_bias_e=stride_bias_e,
             stride_bias_n=stride_bias_n,
+            PreAct=PreAct,
+            stride_pa_m=stride_pa_m,
+            stride_pa_n=stride_pa_n,
             global_row=expert_id64,
             SWAP_AB=SWAP_AB,
         )
@@ -610,6 +625,7 @@ def w8a8_block_static_fp8_matmul_grouped_kernel(
     C,  # (S, N) output; under an OUTPUT_FORMAT the FP8-requantized intermediate
     Cs,  # (S, N // BLOCK_SIZE_N) per-(row, block) output scale; written iff OUTPUT_FORMAT
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     GatherIdx,  # (S,) int32 — sorted position -> source row of A; read only when not None
     ScatterIdx,  # (S,) int32 — sorted position -> destination row of C; read only when not None
     ExpertStart,  # (NUM_EXPERTS_POW2 + 1,) int32 — cumulative row starts, S sentinel
@@ -634,6 +650,8 @@ def w8a8_block_static_fp8_matmul_grouped_kernel(
     stride_cs_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     num_experts,
     tokens_per_expert_bit_length,  # autotune key only (log2 avg-tokens bucket); unused in body
     # Meta-parameters
@@ -791,6 +809,9 @@ def w8a8_block_static_fp8_matmul_grouped_kernel(
             Bias=Bias,
             stride_bias_e=stride_bias_e,
             stride_bias_n=stride_bias_n,
+            PreAct=PreAct,
+            stride_pa_m=stride_pa_m,
+            stride_pa_n=stride_pa_n,
             global_row=expert_id64,
         )
 
@@ -884,6 +905,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
     C,  # (S, N) output; under GATE the bf16 GLU intermediate
     Cs,  # None (tensor-wide has no fused requant); kept for the shared epilogue signature
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     GatherIdx,  # (S,) int32 — sorted position -> source row of A; read only when not None
     ScatterIdx,  # (S,) int32 — sorted position -> destination row of C; read only when not None
     ExpertStart,  # (NUM_EXPERTS_POW2 + 1,) int32 — cumulative row starts, S sentinel
@@ -908,6 +930,8 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
     stride_cs_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     num_experts,
     tokens_per_expert_bit_length,  # autotune key only (log2 avg-tokens bucket); unused in body
     # Meta-parameters
@@ -1067,6 +1091,9 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
             Bias=Bias,
             stride_bias_e=stride_bias_e,
             stride_bias_n=stride_bias_n,
+            PreAct=PreAct,
+            stride_pa_m=stride_pa_m,
+            stride_pa_n=stride_pa_n,
             global_row=expert_id64,
             SWAP_AB=SWAP_AB,
         )
@@ -1128,6 +1155,7 @@ def mx_dynamic_matmul_grouped_kernel(
     C,  # (S, N[/2]) output; under an OUTPUT_FORMAT the MX-requantized intermediate
     Cs,  # (S, N // SCALE_GROUP_K) row-major output scale; written iff OUTPUT_FORMAT and not SWIZZLED_OUT
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     CSDescriptor,  # SWIZZLE_32_4_4 output-scale descriptor; written iff SWIZZLED_OUT (dummy else), like AS/BS
     # (1,) fp32 NVFP4 activation global g_a — multiplied onto the accumulator in-register (A is pre-quantized by
     # the wrapper against it); read iff not None
@@ -1161,6 +1189,8 @@ def mx_dynamic_matmul_grouped_kernel(
     stride_cs_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     stride_as_global,  # expert stride of AsGlobal (0 broadcasts a shared scalar)
     stride_bs_global,  # expert stride of AsBsGlobal (``global_scale_stride``)
     stride_cs_global,  # expert stride of CsGlobal (0 broadcasts a shared scalar)
@@ -1439,6 +1469,9 @@ def mx_dynamic_matmul_grouped_kernel(
             Bias=Bias,
             stride_bias_e=stride_bias_e,
             stride_bias_n=stride_bias_n,
+            PreAct=PreAct,
+            stride_pa_m=stride_pa_m,
+            stride_pa_n=stride_pa_n,
             SWAP_AB=SWAP_AB,
         )
 
@@ -1534,6 +1567,7 @@ def mx_weight_only_matmul_grouped_kernel(
     BsGlobal,  # (num_experts,) fp32 NVFP4 per-expert global — recovers on the accumulator; read iff not None
     C,
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     GatherIdx,
     ScatterIdx,
     ExpertStart,
@@ -1555,6 +1589,8 @@ def mx_weight_only_matmul_grouped_kernel(
     stride_c_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     num_experts,
     tokens_per_expert_bit_length,
     BLOCK_SIZE_M: tl.constexpr,
@@ -1737,6 +1773,9 @@ def mx_weight_only_matmul_grouped_kernel(
             Bias=Bias,
             stride_bias_e=stride_bias_e,
             stride_bias_n=stride_bias_n,
+            PreAct=PreAct,
+            stride_pa_m=stride_pa_m,
+            stride_pa_n=stride_pa_n,
             COMPUTE_MODE=COMPUTE_MODE,
             SWAP_AB=SWAP_AB,
         )
@@ -1914,6 +1953,7 @@ def int_weight_only_matmul_grouped_kernel(
     BsGlobal,  # fp32 W4A8 second-level weight scale; None otherwise
     C,
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     GatherIdx,
     ScatterIdx,
     ExpertStart,
@@ -1938,6 +1978,8 @@ def int_weight_only_matmul_grouped_kernel(
     stride_c_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     num_experts,
     tokens_per_expert_bit_length,
     BLOCK_SIZE_M: tl.constexpr,
@@ -2190,6 +2232,9 @@ def int_weight_only_matmul_grouped_kernel(
             Bias=Bias,
             stride_bias_e=stride_bias_e,
             stride_bias_n=stride_bias_n,
+            PreAct=PreAct,
+            stride_pa_m=stride_pa_m,
+            stride_pa_n=stride_pa_n,
             SWAP_AB=SWAP_AB,
         )
 
@@ -2290,6 +2335,7 @@ def full_precision_matmul_grouped_kernel(
     BDescriptor,
     C,  # (S, N) output; under GATE the GLU intermediate
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     GatherIdx,  # (S,) int32 — sorted position -> source row of A; read only when not None
     ScatterIdx,  # (S,) int32 — sorted position -> destination row of C; read only when not None
     ExpertStart,  # (NUM_EXPERTS_POW2 + 1,) int32 — cumulative row starts, S sentinel
@@ -2308,6 +2354,8 @@ def full_precision_matmul_grouped_kernel(
     stride_c_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     num_experts,
     tokens_per_expert_bit_length,  # autotune key only (log2 avg-tokens bucket); unused in body
     # Meta-parameters
@@ -2495,6 +2543,9 @@ def full_precision_matmul_grouped_kernel(
             Bias=Bias,
             stride_bias_e=stride_bias_e,
             stride_bias_n=stride_bias_n,
+            PreAct=PreAct,
+            stride_pa_m=stride_pa_m,
+            stride_pa_n=stride_pa_n,
             global_row=expert_id64,
             SWAP_AB=SWAP_AB,
         )
@@ -2572,6 +2623,7 @@ def block_fp8_weight_only_matmul_grouped_kernel(
     Bs,  # coarse FP8 weight scales
     C,  # (S, N) output; under GATE the GLU intermediate
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     GatherIdx,  # (S,) int32 — sorted position -> source row of A; read only when not None
     ScatterIdx,  # (S,) int32 — sorted position -> destination row of C; read only when not None
     ExpertStart,  # (NUM_EXPERTS_POW2 + 1,) int32 — cumulative row starts, S sentinel
@@ -2593,6 +2645,8 @@ def block_fp8_weight_only_matmul_grouped_kernel(
     stride_c_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     num_experts,
     tokens_per_expert_bit_length,  # autotune key only
     # Meta-parameters
@@ -2768,6 +2822,9 @@ def block_fp8_weight_only_matmul_grouped_kernel(
             Bias=Bias,
             stride_bias_e=stride_bias_e,
             stride_bias_n=stride_bias_n,
+            PreAct=PreAct,
+            stride_pa_m=stride_pa_m,
+            stride_pa_n=stride_pa_n,
             global_row=expert_id64,
             # "post": one scale block spans K, so the weight scale is a per-column output scale
             GlobalScale=Bs + weight_scale_rows(offs_bn, BLOCK_N, GATE_SCALES) * stride_bs_n if MODE == "post" else None,
@@ -2798,6 +2855,8 @@ def w8a8_block_dynamic_fp8_matmul_grouped(
     gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
+    routed_idx: torch.Tensor | None = None,  # read by the backward only (dgrad's token-major store)
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Block-scale grouped FP8 matmul over expert-sorted positions (per-tile
     gather/scatter, the sort is virtual — see ``compute_grouped_scheduling`` for the maps).
@@ -2864,6 +2923,7 @@ def w8a8_block_dynamic_fp8_matmul_grouped(
     a_descriptor, b_descriptor = build_grouped_operand_descriptors(A, B.view(num_experts, 2 * N if gate else N, K))
 
     schedule = packed_schedule_buffer(S, num_experts, expert_start.device)
+    pre_act = pre_activation_buffer(S, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(w8a8_block_dynamic_fp8_matmul_grouped_kernel)[persistent_grid(A.device.index)](
@@ -2876,6 +2936,7 @@ def w8a8_block_dynamic_fp8_matmul_grouped(
             C,
             Cs,
             bias,
+            pre_act,
             gather_idx,  # None = A is expert-sorted; read only when not None (folds at trace time)
             scatter_idx,  # None = C is expert-sorted; read only when not None (folds at trace time)
             expert_start,
@@ -2898,6 +2959,7 @@ def w8a8_block_dynamic_fp8_matmul_grouped(
             Cs.stride(1) if requant else 1,
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             # Meta-parameters
             num_experts=num_experts,
             tokens_per_expert_bit_length=tokens_per_expert_bucket(S, num_experts),
@@ -2913,7 +2975,7 @@ def w8a8_block_dynamic_fp8_matmul_grouped(
             INTERMEDIATE_DTYPE=tl_dtype(output_dtype),
         )
 
-    return [C, Cs] if requant else [C]
+    return with_pre_activation([C, Cs] if requant else [C], pre_act)
 
 
 @compile_time_only_triton_op(
@@ -2939,6 +3001,8 @@ def w8a8_block_static_fp8_matmul_grouped(
     gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
+    routed_idx: torch.Tensor | None = None,  # read by the backward only (dgrad's token-major store)
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Block-scale grouped FP8 matmul with a static (per-tensor calibrated) activation scale —
     the block-dynamic sibling with the 2D ``block_static`` format. ``A`` is raw here: the op
@@ -2984,6 +3048,7 @@ def w8a8_block_static_fp8_matmul_grouped(
     a_descriptor, b_descriptor = build_grouped_operand_descriptors(A_q, B.view(num_experts, 2 * N if gate else N, K))
 
     schedule = packed_schedule_buffer(S, num_experts, expert_start.device)
+    pre_act = pre_activation_buffer(S, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(w8a8_block_static_fp8_matmul_grouped_kernel)[persistent_grid(A.device.index)](
@@ -2996,6 +3061,7 @@ def w8a8_block_static_fp8_matmul_grouped(
             C,
             Cs,
             bias,
+            pre_act,
             gather_idx,  # None = A is expert-sorted; read only when not None (folds at trace time)
             scatter_idx,  # None = C is expert-sorted; read only when not None (folds at trace time)
             expert_start,
@@ -3018,6 +3084,7 @@ def w8a8_block_static_fp8_matmul_grouped(
             Cs.stride(1) if requant else 1,
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             num_experts=num_experts,
             tokens_per_expert_bit_length=tokens_per_expert_bucket(S, num_experts),
             BLOCK_SIZE_N=block_n,
@@ -3032,7 +3099,7 @@ def w8a8_block_static_fp8_matmul_grouped(
             INTERMEDIATE_DTYPE=tl_dtype(output_dtype),
         )
 
-    return [C, Cs] if requant else [C]
+    return with_pre_activation([C, Cs] if requant else [C], pre_act)
 
 
 @compile_time_only_triton_op(
@@ -3058,6 +3125,8 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped(
     scatter_idx: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     activation_scale_ub: float | None = None,
+    routed_idx: torch.Tensor | None = None,  # read by the backward only (dgrad's token-major store)
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Tensor-scale / row-wise grouped FP8 matmul over expert-sorted positions (per-tile
     gather/scatter, the sort is virtual — see ``compute_grouped_scheduling`` for the maps).
@@ -3114,6 +3183,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped(
     a_descriptor, b_descriptor = build_grouped_operand_descriptors(A, B.view(num_experts, 2 * N if gate else N, K))
 
     schedule = packed_schedule_buffer(S, num_experts, expert_start.device)
+    pre_act = pre_activation_buffer(S, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(w8a8_tensor_dynamic_fp8_matmul_grouped_kernel)[persistent_grid(A.device.index)](
@@ -3126,6 +3196,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped(
             C,
             None,
             bias,  # tensor-wide has no fused requant
+            pre_act,
             gather_idx,  # None = A is expert-sorted; read only when not None (folds at trace time)
             scatter_idx,  # None = C is expert-sorted; read only when not None (folds at trace time)
             expert_start,
@@ -3148,6 +3219,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped(
             1,
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             num_experts=num_experts,
             tokens_per_expert_bit_length=tokens_per_expert_bucket(S, num_experts),
             NUM_EXPERTS_POW2=triton.next_power_of_2(num_experts),
@@ -3159,7 +3231,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped(
             INTERMEDIATE_DTYPE=tl_dtype(output_dtype),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 @compile_time_only_triton_op(add_op_namespace_prefix("mx_dynamic_matmul_grouped"), mutates_args=(), opaque=True)
@@ -3184,6 +3256,8 @@ def mx_dynamic_matmul_grouped(
     output_global_scale: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     a_pre_quant_scale: torch.Tensor | None = None,
+    routed_idx: torch.Tensor | None = None,  # read by the backward only (dgrad's token-major store)
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Grouped MX matmul over expert-sorted positions (per-tile gather/scatter, the
     sort is virtual — see ``compute_grouped_scheduling`` for the maps). Activations arrive
@@ -3250,6 +3324,7 @@ def mx_dynamic_matmul_grouped(
                 b_global_scale=b_global_scale,
                 a_global_scale=a_global_scale,
                 bias=bias,
+                save_pre_activation=save_pre_activation,
             )
     assert B.dtype in (torch.int8, torch.float8_e4m3fn), (
         f"B must be int8 (packed E2M1) or float8_e4m3fn (E4M3), got {B.dtype}"
@@ -3461,6 +3536,7 @@ def mx_dynamic_matmul_grouped(
     # config by rebind_grouped_mx_descriptors — are built above with the scales.)
 
     schedule = packed_schedule_buffer(S, num_experts, expert_start.device)
+    pre_act = pre_activation_buffer(S, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(mx_dynamic_matmul_grouped_kernel)[persistent_grid(A.device.index)](
@@ -3475,6 +3551,7 @@ def mx_dynamic_matmul_grouped(
             C,
             Cs,
             bias,
+            pre_act,
             CSDescriptor,
             act_global_scale,  # AsGlobal = g_a (acc, in-register)
             input_global_scale,  # AsBsGlobal = g_b per expert (acc)
@@ -3503,6 +3580,7 @@ def mx_dynamic_matmul_grouped(
             cs_ret.stride(1) if (requant and not swizzled_out) else 1,
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             global_scale_stride(act_global_scale),
             global_scale_stride(input_global_scale),
             global_scale_stride(out_global_scale),
@@ -3522,7 +3600,7 @@ def mx_dynamic_matmul_grouped(
         )
     if swizzle_after:
         cs_ret = swizzle_grouped_mx_scales(cs_ret, expert_start)[0].view(scale_dtype)
-    return [C, cs_ret] if requant else [C]
+    return with_pre_activation([C, cs_ret] if requant else [C], pre_act)
 
 
 @compile_time_only_triton_op(
@@ -3545,6 +3623,8 @@ def full_precision_matmul_grouped(
     gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
+    routed_idx: torch.Tensor | None = None,  # read by the backward only (dgrad's token-major store)
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Full-precision (BF16/FP16) grouped matmul over expert-sorted positions (per-tile
     gather/scatter, the sort is virtual — see ``compute_grouped_scheduling`` for the maps).
@@ -3576,6 +3656,7 @@ def full_precision_matmul_grouped(
     a_descriptor, b_descriptor = build_grouped_operand_descriptors(A, B.view(num_experts, 2 * N if gate else N, K))
     schedule = packed_schedule_buffer(S, num_experts, expert_start.device)
 
+    pre_act = pre_activation_buffer(S, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(full_precision_matmul_grouped_kernel)[persistent_grid(A.device.index)](
@@ -3585,6 +3666,7 @@ def full_precision_matmul_grouped(
             b_descriptor,
             C,
             bias,
+            pre_act,
             gather_idx,  # None = A is expert-sorted; read only when not None (folds at trace time)
             scatter_idx,  # None = C is expert-sorted; read only when not None (folds at trace time)
             expert_start,
@@ -3601,6 +3683,7 @@ def full_precision_matmul_grouped(
             C.stride(1),
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             num_experts=num_experts,
             tokens_per_expert_bit_length=tokens_per_expert_bucket(S, num_experts),
             NUM_EXPERTS_POW2=triton.next_power_of_2(num_experts),
@@ -3612,7 +3695,7 @@ def full_precision_matmul_grouped(
             INTERMEDIATE_DTYPE=tl_dtype(output_dtype),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 def _dequantizes_offline(op, S: int, num_experts: int, *key) -> bool:
@@ -3645,6 +3728,8 @@ def block_fp8_weight_only_matmul_grouped(
     gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
+    routed_idx: torch.Tensor | None = None,  # read by the backward only (dgrad's token-major store)
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """FP8 W8A16 grouped GEMM; stage weights only when routed reuse amortizes conversion."""
     validate_dense_operands(A, B)
@@ -3678,6 +3763,7 @@ def block_fp8_weight_only_matmul_grouped(
             gather_idx,
             scatter_idx,
             bias=bias,
+            save_pre_activation=save_pre_activation,
         )
     Bs, scale_block_n, scale_block_k = block_fp8_weight_scale_grid(B, Bs, gate)
     Bs = ue8m0_as_uint8(Bs)
@@ -3687,6 +3773,7 @@ def block_fp8_weight_only_matmul_grouped(
     a_descriptor, b_descriptor = build_grouped_operand_descriptors(A, B.view(num_experts, 2 * N if gate else N, K))
     schedule = packed_schedule_buffer(S, num_experts, A.device)
 
+    pre_act = pre_activation_buffer(S, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(block_fp8_weight_only_matmul_grouped_kernel)[persistent_grid(A.device.index)](
@@ -3697,6 +3784,7 @@ def block_fp8_weight_only_matmul_grouped(
             Bs,
             C,
             bias,
+            pre_act,
             gather_idx,  # None = A is expert-sorted; read only when not None (folds at trace time)
             scatter_idx,  # None = C is expert-sorted; read only when not None (folds at trace time)
             expert_start,
@@ -3716,6 +3804,7 @@ def block_fp8_weight_only_matmul_grouped(
             C.stride(1),
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             num_experts,
             tokens_per_expert_bucket(S, num_experts),
             NUM_EXPERTS_POW2=triton.next_power_of_2(num_experts),
@@ -3731,7 +3820,7 @@ def block_fp8_weight_only_matmul_grouped(
             INTERMEDIATE_DTYPE=tl_dtype(output_dtype),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 @compile_time_only_triton_op(
@@ -3756,6 +3845,8 @@ def mx_weight_only_matmul_grouped(
     b_global_scale: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     a_global_scale: torch.Tensor | None = None,
+    routed_idx: torch.Tensor | None = None,  # read by the backward only (dgrad's token-major store)
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """weight-only grouped matmul: raw bf16/fp16 activations against MXFP4/NVFP4/MXFP8 weights upcast
     to bf16 in-loop — the ``matmul_ogs`` format (fp4/fp8 weight bytes, bf16 acts, weight upcast in-MMA).
@@ -3804,6 +3895,7 @@ def mx_weight_only_matmul_grouped(
             gather_idx,
             scatter_idx,
             bias=bias,
+            save_pre_activation=save_pre_activation,
         )
     output_dtype = resolve_output_dtype(output_dtype, A, None)
     C = A.new_empty(S, gate_out_cols(N, gate, act_fn), dtype=output_dtype)
@@ -3817,6 +3909,7 @@ def mx_weight_only_matmul_grouped(
     )
 
     schedule = packed_schedule_buffer(S, num_experts, expert_start.device)
+    pre_act = pre_activation_buffer(S, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(mx_weight_only_matmul_grouped_kernel)[persistent_grid(A.device.index)](
@@ -3829,6 +3922,7 @@ def mx_weight_only_matmul_grouped(
             b_global_scale,
             C,
             bias,
+            pre_act,
             gather_idx,
             scatter_idx,
             expert_start,
@@ -3850,6 +3944,7 @@ def mx_weight_only_matmul_grouped(
             C.stride(1),
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             num_experts=num_experts,
             tokens_per_expert_bit_length=tokens_per_expert_bucket(S, num_experts),
             NUM_EXPERTS_POW2=triton.next_power_of_2(num_experts),
@@ -3863,7 +3958,7 @@ def mx_weight_only_matmul_grouped(
             INTERMEDIATE_DTYPE=tl_dtype(output_dtype),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 @compile_time_only_triton_op(
@@ -3891,6 +3986,8 @@ def int_weight_only_matmul_grouped(
     a_pre_quant_scale: torch.Tensor | None = None,
     a_scale: torch.Tensor | None = None,
     b_scale2: torch.Tensor | None = None,
+    routed_idx: torch.Tensor | None = None,  # read by the backward only (dgrad's token-major store)
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Integer weight-only grouped matmul: raw bf16/fp16 activations against 2/4/8-bit integer weights, ``B``
     ``(E, N, K // VPW)`` interleaved uint32 words, ``Bs`` ``(E, N, K // group)`` float group scales, ``b_zero`` the
@@ -3933,6 +4030,7 @@ def int_weight_only_matmul_grouped(
             gather_idx,
             scatter_idx,
             bias=bias,
+            save_pre_activation=save_pre_activation,
         )
 
     if b_perm is not None or a_pre_quant_scale is not None or a_scale is not None:
@@ -3954,6 +4052,7 @@ def int_weight_only_matmul_grouped(
     a_descriptor, b_descriptor = build_grouped_operand_descriptors(A, B)
     schedule = packed_schedule_buffer(S, num_experts, expert_start.device)
 
+    pre_act = pre_activation_buffer(S, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(int_weight_only_matmul_grouped_kernel)[
@@ -3969,6 +4068,7 @@ def int_weight_only_matmul_grouped(
             b_scale2,
             C,
             bias,
+            pre_act,
             gather_idx,
             scatter_idx,
             expert_start,
@@ -3991,6 +4091,7 @@ def int_weight_only_matmul_grouped(
             C.stride(1),
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             num_experts=num_experts,
             tokens_per_expert_bit_length=tokens_per_expert_bucket(S, num_experts),
             NUM_EXPERTS_POW2=triton.next_power_of_2(num_experts),
@@ -4004,7 +4105,7 @@ def int_weight_only_matmul_grouped(
             INTERMEDIATE_DTYPE=tl_dtype(output_dtype),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 def matmul_grouped(
@@ -4034,6 +4135,7 @@ def matmul_grouped(
     b_zero: torch.Tensor | None = None,
     b_perm: torch.Tensor | None = None,
     a_pre_quant_scale: torch.Tensor | None = None,
+    routed_idx: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Grouped matmul dispatcher (W8A8 FP8, W4A8/W4A4 FP4, or full-precision).
     ``expert_start`` is the ``(E+1,)`` tiling schedule from one ``compute_grouped_scheduling``
@@ -4083,6 +4185,7 @@ def matmul_grouped(
     ``activation_scale_ub`` caps the dynamic per-token amax for row-wise FP8;
     it requires raw activations and applies before conversion to E4M3.
     """
+    save_pre_activation = needs_pre_activation(A, gate, act_fn)
     Bs = csf_weight_scales(Bs, b_scale_exceptions, b_scale_exception_offsets, expert_start)
     validate_quantization_args(
         A,
@@ -4100,11 +4203,18 @@ def matmul_grouped(
         activation_scale_ub,
     )
     assert act_fn is not None or not quantize_output, "the raw gate|up output (act_fn=None) is not requantized"
-    if gather_idx is not None and activation_format == "bf16" and As is None and a_pre_quant_scale is None:
+    if (
+        gather_idx is not None
+        and activation_format == "bf16"
+        and As is None
+        and a_pre_quant_scale is None
+        and not (torch.is_grad_enabled() and A.requires_grad)
+    ):
         # weight-only: raw bf16 rows are what the kernel consumes, so the trade is decided
         # here; the QUANTIZED formats decide it in their family wrappers AFTER the act quant
         # (expanding packed rows + scales — see ``expand_gather_below_parity``). An AWQ input
         # transform combines the sorted copy and column scaling in its preparation pass below.
+        # A training input keeps the gather: the copy happens outside the op, out of autograd's sight.
         A, _, gather_idx = expand_gather_below_parity(A, None, gather_idx, B.shape[0], expert_start)
     if B.dtype == FP8_DTYPE and Bs is not None and not is_mx(B, Bs) and activation_format == "bf16":
         assert As is None and not quantize_output, "weight-only takes raw activations without requantization"
@@ -4122,6 +4232,8 @@ def matmul_grouped(
             gather_idx,
             scatter_idx,
             bias=bias,
+            routed_idx=routed_idx,
+            save_pre_activation=save_pre_activation,
         )
         return out[0]
     # a calibrated (static) scale on a raw A (see `tensor_wide_act_operands`): block-scale weights
@@ -4155,8 +4267,10 @@ def matmul_grouped(
             gather_idx,
             scatter_idx,
             bias=bias,
+            routed_idx=routed_idx,
+            save_pre_activation=save_pre_activation,
         )
-        return out[0] if len(out) == 1 else tuple(out)
+        return dispatcher_outputs(out, save_pre_activation)
 
     if Bs is None:
         assert As is None, "the full-precision path (Bs=None) takes no activation scales"
@@ -4175,6 +4289,8 @@ def matmul_grouped(
             gather_idx,
             scatter_idx,
             bias=bias,
+            routed_idx=routed_idx,
+            save_pre_activation=save_pre_activation,
         )
     elif B.dtype in INT_WEIGHT_DTYPES:  # packed integer weights
         out = int_weight_only_matmul_grouped(
@@ -4196,6 +4312,8 @@ def matmul_grouped(
             a_pre_quant_scale=a_pre_quant_scale,
             a_scale=As,
             b_scale2=b_global_scale,
+            routed_idx=routed_idx,
+            save_pre_activation=save_pre_activation,
         )
     elif is_mx(B, Bs) and activation_format == "bf16":  # weight-only: raw bf16 acts, MX weight upcast in-MMA
         assert As is None and a_global_scale is None and not quantize_output, (
@@ -4217,6 +4335,8 @@ def matmul_grouped(
             scatter_idx,
             b_global_scale=b_global_scale,
             bias=bias,
+            routed_idx=routed_idx,
+            save_pre_activation=save_pre_activation,
         )
     elif is_mx(B, Bs):
         out = mx_dynamic_matmul_grouped(
@@ -4240,6 +4360,8 @@ def matmul_grouped(
             output_global_scale,
             bias=bias,
             a_pre_quant_scale=a_pre_quant_scale,
+            routed_idx=routed_idx,
+            save_pre_activation=save_pre_activation,
         )
     elif (block_size := weight_block_size(B, Bs)) is None:
         out = w8a8_tensor_dynamic_fp8_matmul_grouped(
@@ -4260,6 +4382,8 @@ def matmul_grouped(
             scatter_idx,
             bias=bias,
             activation_scale_ub=activation_scale_ub,
+            routed_idx=routed_idx,
+            save_pre_activation=save_pre_activation,
         )
     else:
         out = w8a8_block_dynamic_fp8_matmul_grouped(
@@ -4280,7 +4404,9 @@ def matmul_grouped(
             gather_idx,
             scatter_idx,
             bias=bias,
+            routed_idx=routed_idx,
+            save_pre_activation=save_pre_activation,
         )
     # The ops return a list (torch custom ops can't return a Tensor-or-tuple union): [C] plain,
     # [C, Cs] under ``quantize_output``. Unwrap to the documented Tensor / (Tensor, Tensor) return.
-    return out[0] if len(out) == 1 else tuple(out)
+    return dispatcher_outputs(out, save_pre_activation)

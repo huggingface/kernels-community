@@ -33,7 +33,7 @@ from .compat import (
     sm_count,
     FP8_MAX,
 )
-from .ptx import e2m1x2_to_bf16x2, e2m1x2_to_e4m3x2, f32x2_to_e2m1x2
+from .ptx import e2m1x2_to_bf16x2, e2m1x2_to_e4m3x2, e2m1x8_scaled_to_bf16, f32x2_to_e2m1x2
 from .swizzle import swizzle_store_block
 from .scheduling import build_tile_layout, resolve_tile_inline
 
@@ -240,6 +240,20 @@ def e2m1_cols_to_bf16(packed):
         return tl.interleave(lo, hi).to(tl.bfloat16, bitcast=True)
     bits = tl.interleave(_e2m1_code_to_bf16_bits(packed & 0xF), _e2m1_code_to_bf16_bits(packed >> 4))
     return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def e2m1_words_to_bf16(words, scale):
+    """Packed E2M1 words ``(R, W)`` uint32 (8 values each, low nibble first) times their per-word bf16 ``scale``
+    ``(R, W)`` as ``(R, 8 W)`` bf16, in value order: ``e2m1_cols_to_bf16`` then the scale multiply, without its
+    per-byte unpacking or a scale broadcast (each word lies inside one scale group). sm_100
+    (``ptx.e2m1x8_scaled_to_bf16``)."""
+    o0, o1, o2, o3, o4, o5, o6, o7 = e2m1x8_scaled_to_bf16(words, scale)
+    # [..., a, b, c] = value 4a + 2b + c: join puts its pair on a new last axis
+    even = tl.join(tl.join(o0, o4), tl.join(o2, o6))
+    odd = tl.join(tl.join(o1, o5), tl.join(o3, o7))
+    vals = tl.join(even, odd)
+    return vals.reshape(words.shape[0], words.shape[1] * 8).to(tl.bfloat16, bitcast=True)
 
 
 @triton.jit
