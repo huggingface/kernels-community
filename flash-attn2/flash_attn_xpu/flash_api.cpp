@@ -140,9 +140,9 @@ inline int floor_log2(int x) {
 
 // vllm-xpu-kernels get_num_splits (csrc/flash_attn/flash_api.cpp, 16-bit
 // Q/KV) for a policy with sg_per_wg subgroups per work-group.
-inline int vllm_num_splits(int xe_cores, int batch, int num_heads_q,
-                           int num_heads_kv, int kv_tiles, int sg_per_wg,
-                           int policy_split_cap) {
+inline int policy_num_splits(int xe_cores, int batch, int num_heads_q,
+                             int num_heads_kv, int kv_tiles, int sg_per_wg,
+                             int policy_split_cap) {
     const int slots = xe_cores * 4 / sg_per_wg;
     const int wgs = std::max(1, batch * num_heads_kv);
     if (wgs >= slots && kv_tiles < 64) return 1;
@@ -163,8 +163,8 @@ inline int plan_num_splits(sycl::queue& queue, int batch, int num_heads_q,
     // kernel), and one split below 32 KV tiles.
     if (paged) {
         return kv_tiles < 32 ? 1
-            : vllm_num_splits(xe_core_count(queue), batch, num_heads_q,
-                              num_heads_kv, kv_tiles, 4, 64);
+            : policy_num_splits(xe_core_count(queue), batch, num_heads_q,
+                                num_heads_kv, kv_tiles, 4, 64);
     }
     const int wgs = std::max(1, batch * num_heads_kv);
     const int w = std::clamp(
@@ -351,8 +351,9 @@ inline int paged_decode_num_splits(sycl::queue& queue, int batch_size,
     }
 
     if (kv_tiles < 16) return 1;
-    return vllm_num_splits(num_xe_cores, batch_size, num_heads_q, num_heads_kv,
-                           kv_tiles, sg_per_wg, policy_split_cap);
+    return policy_num_splits(num_xe_cores, batch_size, num_heads_q,
+                             num_heads_kv, kv_tiles, sg_per_wg,
+                             policy_split_cap);
 }
 
 // Inputs as checked by supported(q, k, v, /*paged=*/true), plus the head
