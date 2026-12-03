@@ -28,13 +28,34 @@ from .compat import (
     compile_time_only_triton_wrap,
     device_context,
     is_blackwell,
+    is_sm10x,
     pdl_launch_kwargs,
+    sm_count,
     FP8_MAX,
 )
+from .ptx import e2m1x2_to_bf16x2, e2m1x2_to_e4m3x2, f32x2_to_e2m1x2
 from .swizzle import swizzle_store_block
 from .scheduling import build_tile_layout, resolve_tile_inline
 
 # ── Triton-side helpers (inlined by ``@triton.jit`` callers) ──────────────────
+
+
+@triton.jit
+def quantize_calibrated_act(vals, scale, OUT_DTYPE: tl.constexpr):
+    """Static per-tensor activation quantization against a calibrated ``scale``, bit for bit with ModelOpt's input
+    quantizer: ``vals / scale`` (a true divide; a reciprocal multiply rounds differently), clamped to the target's
+    range,
+    then INT8 rounded half-to-even (negative half-way values included; a cast would truncate) or saturating E4M3."""
+    value = vals.to(tl.float32) / scale
+    if OUT_DTYPE == tl.int8:
+        value = tl.clamp(value, -128.0, 127.0)
+        # Round to nearest even, including negative half-way values, on every backend.
+        lower = tl.floor(value)
+        fraction = value - lower
+        value = lower + ((fraction > 0.5) | ((fraction == 0.5) & ((lower.to(tl.int32) & 1) != 0))).to(tl.float32)
+    else:
+        value = tl.clamp(value, -448.0, 448.0)
+    return value.to(tl.int8 if OUT_DTYPE == tl.int8 else tl.float8e4nv)
 
 
 @triton.jit
@@ -84,14 +105,7 @@ def _quant_e2m1_packed(v, BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_K: tl.constexpr
     nearest-even and the ALU form rounds half-up. Only the taken arm compiles."""
     if _E2M1_HW_CVT:
         lo, hi = tl.split(tl.reshape(v, (BLOCK_SIZE_M, BLOCK_SIZE_K // 2, 2)))
-        packed = tl.inline_asm_elementwise(
-            "{ .reg .b8 t8; cvt.rn.satfinite.e2m1x2.f32 t8, $1, $2; cvt.u16.u8 $0, t8; }",
-            "=h,f,f",
-            [hi, lo],
-            dtype=tl.uint16,
-            is_pure=True,
-            pack=1,
-        )
+        packed = f32x2_to_e2m1x2(hi, lo)
         values = (packed & 0xFF).to(tl.uint8)
     else:
         av = tl.abs(v)
@@ -190,25 +204,6 @@ def _e2m1_code_to_bf16_bits(code):
 
 
 @triton.jit
-def _e2m1_pair_to_f16(packed):
-    """One packed E2M1 byte -> the two fp16 values it holds, as a uint32 (low half = low nibble),
-    through the Blackwell CVT unit: ONE instruction per pair against the bit-twiddle form's ~10
-    integer ops. Every E2M1 magnitude is exact in fp16, so this is a value-identical decode, and
-    the direction of the unpack is irrelevant to the cost — the arithmetic is the whole bill
-    (measured on the gpt-oss W4A16 decode weight stream: 39.6us bit-twiddle, either axis, vs
-    11.6us here, against an 8.0us load-only floor). PTX has no 8-bit asm operand, so the byte
-    rides in a 16-bit register and is narrowed inside the block."""
-    return tl.inline_asm_elementwise(
-        "{ .reg .b8 t; cvt.u8.u16 t, $1; cvt.rn.f16x2.e2m1x2 $0, t; }",
-        "=r,h",
-        [packed.to(tl.uint16)],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
 def e2m1_to_bf16(b_packed):
     """Unpack packed MXFP4 (E2M1, two nibbles/byte along K) straight to bf16, doubling the K (row)
     dim: ``(R, C) uint8 -> (2R, C) bf16``. Direct (no E4M3 round-trip), and the low/high nibbles
@@ -216,15 +211,14 @@ def e2m1_to_bf16(b_packed):
     reshape) instead of the three 2D transposes ``e2m1_to_e4m3`` needs — the weight-only unpack hot path
     (fp4 weight upcast in-loop, the caller widening to the activation dtype). K order low-nibble-first, matching
     ``e2m1_to_e4m3``: ``[byte0_lo, byte0_hi, byte1_lo, ...]``. On Blackwell the codes decode through
-    the hardware CVT (``_e2m1_pair_to_f16``, fp16 being exact for the grid); elsewhere the integer
+    the hardware CVT (``ptx.e2m1x2_to_bf16x2``, exact for the grid); elsewhere the integer
     bit-build. Only the taken arm compiles."""
     if _E2M1_HW_CVT:
-        pair = _e2m1_pair_to_f16(b_packed)
+        pair = e2m1x2_to_bf16x2(b_packed)
         lo = (pair & 0xFFFF).to(tl.uint16)
         hi = (pair >> 16).to(tl.uint16)
         paired = tl.trans(tl.join(lo, hi), 0, 2, 1)
-        f16 = tl.reshape(paired, (2 * b_packed.shape[0], b_packed.shape[1])).to(tl.float16, bitcast=True)
-        return f16.to(tl.bfloat16)
+        return tl.reshape(paired, (2 * b_packed.shape[0], b_packed.shape[1])).to(tl.bfloat16, bitcast=True)
     lo = _e2m1_code_to_bf16_bits(b_packed & 0xF)  # [R, C] int32 (bf16 bits)
     hi = _e2m1_code_to_bf16_bits(b_packed >> 4)  # [R, C]
     paired = tl.join(lo, hi)  # [R, C, 2]  (pair in last dim)
@@ -234,33 +228,16 @@ def e2m1_to_bf16(b_packed):
 
 
 @triton.jit
-def _e2m1_pair_to_e4m3(packed):
-    """One packed E2M1 byte -> its two values as an E4M3 pair (uint16, low byte = low nibble),
-    through the CVT unit in two instructions — fp4 to fp16 to fp8 — against the bit-build's ~8
-    integer ops per value. Both hops are exact: every E2M1 magnitude is representable in fp16
-    and in E4M3, so the pair is value-identical to ``_e2m1_code_to_e4m3_bits``."""
-    return tl.inline_asm_elementwise(
-        "{ .reg .b8 t; .reg .b32 f; cvt.u8.u16 t, $1; cvt.rn.f16x2.e2m1x2 f, t; cvt.rn.satfinite.e4m3x2.f16x2 $0, f; }",
-        "=h,h",
-        [packed.to(tl.uint16)],
-        dtype=tl.uint16,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
 def e2m1_cols_to_bf16(packed):
     """Column-unpack packed E2M1 to bf16: ``(..., C) uint8 -> (..., 2C)``, low nibble first — the
     column-axis counterpart of the row-doubling ``e2m1_to_bf16``, for the swapped weight-only
     tile (output rows leading, K contiguous). Same sm_100 hardware decode; the pair lands in
     adjacent columns, so ``tl.interleave`` places it (no axis swap)."""
     if _E2M1_HW_CVT:
-        pair = _e2m1_pair_to_f16(packed)
+        pair = e2m1x2_to_bf16x2(packed)
         lo = (pair & 0xFFFF).to(tl.uint16)
         hi = (pair >> 16).to(tl.uint16)
-        f16 = tl.interleave(lo, hi).to(tl.float16, bitcast=True)
-        return f16.to(tl.bfloat16)
+        return tl.interleave(lo, hi).to(tl.bfloat16, bitcast=True)
     bits = tl.interleave(_e2m1_code_to_bf16_bits(packed & 0xF), _e2m1_code_to_bf16_bits(packed >> 4))
     return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
 
@@ -273,11 +250,11 @@ def e2m1_cols_to_f32(packed):
     15.4us on the gpt-oss decode tile for the bf16 round trip alone. Bit-identical to going via
     either: every E2M1 value is exact in f16, bf16, E4M3 and fp32."""
     if _E2M1_HW_CVT:
-        pair = _e2m1_pair_to_f16(packed)
-        lo = (pair & 0xFFFF).to(tl.uint16)
-        hi = (pair >> 16).to(tl.uint16)
-        f16 = tl.interleave(lo, hi).to(tl.float16, bitcast=True)
-        return f16.to(tl.float32)
+        # bf16 is the top half of an fp32: placing each half of the bf16 pair high widens it with no convert
+        pair = e2m1x2_to_bf16x2(packed)
+        lo = (pair << 16).to(tl.float32, bitcast=True)
+        hi = (pair & 0xFFFF0000).to(tl.float32, bitcast=True)
+        return tl.interleave(lo, hi)
     bits = tl.interleave(_e2m1_code_to_bf16_bits(packed & 0xF), _e2m1_code_to_bf16_bits(packed >> 4))
     return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
 
@@ -287,10 +264,10 @@ def e2m1_cols_to_e4m3(packed):
     """Column-unpack packed E2M1 (two nibbles per byte along the last dim, low nibble
     first) to E4M3: ``(..., C) uint8 -> (..., 2C)`` — the column-axis counterpart of the
     row-doubling ``e2m1_to_e4m3``; lossless (every E2M1 value is exact in E4M3). Blackwell
-    decodes through the CVT unit (``_e2m1_pair_to_e4m3``), elsewhere the integer bit-build;
+    decodes through the CVT unit (``ptx.e2m1x2_to_e4m3x2``), elsewhere the integer bit-build;
     either way the bytes are bitcast once. Only the taken arm compiles."""
     if _E2M1_HW_CVT:
-        pair = _e2m1_pair_to_e4m3(packed)
+        pair = e2m1x2_to_e4m3x2(packed)
         bits = tl.interleave(pair & 0xFF, pair >> 8)
     else:
         bits = tl.interleave(_e2m1_code_to_e4m3_bits(packed & 0xF), _e2m1_code_to_e4m3_bits(packed >> 4))
@@ -301,13 +278,12 @@ def e2m1_cols_to_e4m3(packed):
 def e2m1_to_f32(b_packed):
     """Row-doubling counterpart of ``e2m1_cols_to_f32``: ``(R, C) uint8 -> (2R, C)`` fp32, for the
     non-swapped CUDA-core reduce. Skips the E4M3 hop ``e2m1_to_e4m3`` owes its ``tl.dot`` callers;
-    bit-identical, since every E2M1 value is exact in E4M3, f16 and fp32."""
+    bit-identical, since every E2M1 value is exact in E4M3, bf16 and fp32."""
     if _E2M1_HW_CVT:
-        pair = _e2m1_pair_to_f16(b_packed)
-        lo = (pair & 0xFFFF).to(tl.uint16)
-        hi = (pair >> 16).to(tl.uint16)
-        unpacked = tl.trans(tl.interleave(tl.trans(lo), tl.trans(hi)))
-        return unpacked.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        pair = e2m1x2_to_bf16x2(b_packed)
+        lo = (pair << 16).to(tl.float32, bitcast=True)
+        hi = (pair & 0xFFFF0000).to(tl.float32, bitcast=True)
+        return tl.trans(tl.interleave(tl.trans(lo), tl.trans(hi)))
     lo = _e2m1_code_to_bf16_bits(b_packed & 0xF)
     hi = _e2m1_code_to_bf16_bits(b_packed >> 4)
     unpacked = tl.trans(tl.interleave(tl.trans(lo), tl.trans(hi)))
@@ -321,9 +297,9 @@ def e2m1_to_e4m3(b_packed):
     E4M3, so this is lossless — it lets the FP8 ``tl.dot`` path stand in for
     ``tl.dot_scaled`` at decode (avoiding its M->128 pad). K order is the low nibble
     first: ``[byte0_lo, byte0_hi, byte1_lo, ...]``. sm_100 decodes through the CVT unit
-    (``_e2m1_pair_to_e4m3``); elsewhere the integer bit-build. Only the taken arm compiles."""
+    (``ptx.e2m1x2_to_e4m3x2``); elsewhere the integer bit-build. Only the taken arm compiles."""
     if _E2M1_HW_CVT:
-        pair = _e2m1_pair_to_e4m3(b_packed)
+        pair = e2m1x2_to_e4m3x2(b_packed)
         lo, hi = pair & 0xFF, pair >> 8
     else:
         lo = _e2m1_code_to_e4m3_bits(b_packed & 0xF)
@@ -343,13 +319,24 @@ def _quant_block_k_pruner(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     k, g = args["K"], args["SCALE_GROUP_K"]
     swizzled, grouped = args.get("SWIZZLED", False), args.get("GROUPED", True)
-    return [
+    kept = [
         c
         for c in configs
         if k % c.kwargs["BLOCK_K"] == 0
         and (not swizzled or c.kwargs["BLOCK_K"] % (4 * g) == 0)
         and (not grouped or c.kwargs["BLOCK_T"] == 128)
     ]
+    if grouped or not kept:
+        return kept
+    # The dense grid is cdiv(T, BLOCK_T) x K / BLOCK_K programs; keep the tiles that fill the SMs (or come closest).
+    # A tile tall enough to leave most SMs idle can still win a 2-3us tune by noise: MXFP8 6144-wide T=64 crowned
+    # BLOCK_T=64 BLOCK_K=256 (24 programs, 3.6us) over BLOCK_T=8 BLOCK_K=128 (384 programs, 2.3us).
+
+    def programs(c):
+        return triton.cdiv(args["T"], c.kwargs["BLOCK_T"]) * (k // c.kwargs["BLOCK_K"])
+
+    target = min(sm_count(args["X"].device.index), max(programs(c) for c in kept))
+    return [c for c in kept if programs(c) >= target]
 
 
 @triton.jit
@@ -425,6 +412,7 @@ def store_mx_act_scales(
 @triton.jit
 def _mx_act_quant_kernel(
     X,
+    PreQuantScale,
     Y,
     S,  # (T, K // SCALE_GROUP_K) row-major scales; None on the swizzled path
     SOut,  # flat SWIZZLE_32_4_4 scale buffer (1, n_tiles, cb, 2, 256); None on the plain path
@@ -511,6 +499,9 @@ def _mx_act_quant_kernel(
         mask=row_mask[:, None],
         other=0.0,
     ).to(tl.float32)
+    if PreQuantScale is not None:
+        # the smoothed input is rounded to the activation dtype before quantization, as the checkpoints' reference does
+        x = (x * tl.load(PreQuantScale + offs)[None, :]).to(X.dtype.element_ty).to(tl.float32)
     if GlobalScale is not None:
         # NVFP4 two-level: normalize by the calibrated global before the block quant — block
         # scales are then amax/6 of x/g (the canonical two-step); the GEMM folds g back onto the
@@ -583,14 +574,11 @@ def mx_act_quant_grouped(
     n_m_tiles = S // 128 + E
     packed = activation_format != "mxfp8"
     y = torch.empty(T, K // 2 if packed else K, device=x.device, dtype=torch.uint8 if packed else FP8_DTYPE)
-    if swizzled:
-        cb = triton.cdiv(K // scale_group, 4)
-        scales = torch.empty(1, n_m_tiles, cb, 2, 256, device=x.device, dtype=scale_dtype)
-    else:
-        scales = torch.empty(T, K // scale_group, device=x.device, dtype=scale_dtype)
+    scales = _empty_act_scales(T, K // scale_group, swizzled, scale_dtype, x.device, n_m_tiles)
     with device_context(x.device):
         compile_time_only_triton_wrap(_mx_act_quant_kernel)[lambda META: (n_m_tiles, K // META["BLOCK_K"])](
             x,
+            None,  # PreQuantScale
             y,
             None if swizzled else scales,  # S: row-major scales, affine arm only
             scales if swizzled else None,  # SOut: SWIZZLE_32_4_4 buffer, swizzled arm only
@@ -677,11 +665,7 @@ def mx_act_quant_routed_rows(
     # the quant stores swizzled when each row's scales fill whole 4-column blocks; otherwise
     # row-major, for the swizzle pass to pad
     store_swizzled = swizzled and K % (4 * scale_group) == 0
-    if store_swizzled:
-        cb = triton.cdiv(K // scale_group, 4)
-        scales = torch.empty(1, n_m_tiles, cb, 2, 256, device=x.device, dtype=scale_dtype)
-    else:
-        scales = torch.empty(S, K // scale_group, device=x.device, dtype=scale_dtype)
+    scales = _empty_act_scales(S, K // scale_group, store_swizzled, scale_dtype, x.device, n_m_tiles)
     per_expert = is_per_expert_global(global_scale)
     row_expert = torch.empty(S, device=x.device, dtype=torch.int32)
     scale_rows = torch.empty(S, device=x.device, dtype=torch.int32) if store_swizzled else None
@@ -700,6 +684,7 @@ def mx_act_quant_routed_rows(
             lambda META: (triton.cdiv(S, META["BLOCK_T"]), K // META["BLOCK_K"])
         ](
             x,
+            None,  # PreQuantScale
             y,
             None if store_swizzled else scales,
             scales if store_swizzled else None,
@@ -749,8 +734,7 @@ def mx_act_quant_routed_scales(
     n_m_tiles = S // 128 + E
     packed = activation_format != "mxfp8"
     y = torch.empty(T, K // 2 if packed else K, device=x.device, dtype=torch.uint8 if packed else FP8_DTYPE)
-    cb = triton.cdiv(K // scale_group, 4)
-    scales = torch.empty(1, n_m_tiles, cb, 2, 256, device=x.device, dtype=scale_dtype)
+    scales = _empty_act_scales(T, K // scale_group, True, scale_dtype, x.device, n_m_tiles)
     scale_rows = torch.empty(S, device=x.device, dtype=torch.int32)  # (T, top_k)
     with device_context(x.device):
         compile_time_only_triton_wrap(_routed_row_map_kernel)[(triton.cdiv(S, ROUTED_ROW_MAP_BLOCK),)](
@@ -767,6 +751,7 @@ def mx_act_quant_routed_scales(
             lambda META: (triton.cdiv(T, META["BLOCK_T"]), K // META["BLOCK_K"])
         ](
             x,
+            None,  # PreQuantScale
             y,
             None,
             scales,
@@ -862,6 +847,24 @@ def swizzle_grouped_mx_scales(
     return out.view(scale.dtype), n_m_tiles
 
 
+def row_padded_empty(rows: int, cols: int, row_multiple: int, dtype: torch.dtype, device) -> torch.Tensor:
+    """An empty ``(rows, cols)`` tensor whose storage is rounded up to ``row_multiple`` rows, so a
+    descriptor box over the padded rows reads in bounds (the extra rows are never written)."""
+    padded = triton.cdiv(rows, row_multiple) * row_multiple
+    return torch.empty(padded * cols, device=device, dtype=dtype)[: rows * cols].view(rows, cols)
+
+
+def _empty_act_scales(
+    rows: int, groups: int, swizzled: bool, dtype: torch.dtype, device, row_tiles: int | None = None
+) -> torch.Tensor:
+    """An empty activation group-scale buffer: the ``(1, row_tiles, cdiv(groups, 4), 2, 256)`` SWIZZLE_32_4_4 tiles
+    (``row_tiles`` ``None``: ``cdiv(rows, 128)``), or row-major ``(rows, groups)``."""
+    if swizzled:
+        tiles = triton.cdiv(rows, 128) if row_tiles is None else row_tiles
+        return torch.empty(1, tiles, triton.cdiv(groups, 4), 2, 256, device=device, dtype=dtype)
+    return torch.empty(rows, groups, device=device, dtype=dtype)
+
+
 def maybe_act_quant(x, act_quant, offline):
     """Offline activation pre-quant: apply ``act_quant`` (a one-pass quant kernel, e.g. ``mxfp8_act_quant``) when
     ``offline``, else return ``x`` raw for the consuming GEMM to quantize inline. Inline saves a launch where the GEMM
@@ -874,17 +877,21 @@ def maybe_act_quant(x, act_quant, offline):
     return x, x
 
 
-def mxfp8_act_quant(x: torch.Tensor, swizzled: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+def mxfp8_act_quant(
+    x: torch.Tensor, swizzled: bool = False, row_multiple: int = 1
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``(T, K)`` activations to MX once (E4M3 values + UE8M0 group-32 uint8 scales)
     instead of inline per weight-tile — the fused gate_up re-ran the inline quant per N-tile
     (16x redundant amax/convert ALU + 2x act bytes), which held it at ~380 TFLOPS while the
     pre-quantized down kernel ran at ~1080. One pass costs ~50µs at 8k tokens. Bit-exact with
     the inline form (same group boundaries). ``swizzled=True`` emits the scale directly in
     SWIZZLE_32_4_4 for the tcgen05 fast path (same dense grid, per-element store)."""
-    return _launch_act_quant(x, "mxfp8", MX_SCALE_GROUP_K, torch.uint8, swizzled)
+    return _launch_act_quant(x, "mxfp8", MX_SCALE_GROUP_K, torch.uint8, swizzled, row_multiple=row_multiple)
 
 
-def mxfp4_act_quant(x: torch.Tensor, swizzled: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+def mxfp4_act_quant(
+    x: torch.Tensor, swizzled: bool = False, row_multiple: int = 1
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``(T, K)`` activations to MXFP4 in one kernel pass: packed-E2M1 values
     (``(T, K//2)`` int8, two codes per byte, first value in the low nibble) + UE8M0
     group-32 uint8 scales (``(T, K//32)``, amax/6 ceil'd to a power of two). Bit-identical
@@ -892,7 +899,7 @@ def mxfp4_act_quant(x: torch.Tensor, swizzled: bool = False) -> tuple[torch.Tens
     W4A4 arm of the MX matmul ops; quantizing activations to fp4 at runtime is an
     accuracy call the caller owns — the ops never do it implicitly. ``swizzled=True`` emits the
     scale directly in SWIZZLE_32_4_4 for the tcgen05 fast path."""
-    return _launch_act_quant(x, "mxfp4", MX_SCALE_GROUP_K, torch.uint8, swizzled)
+    return _launch_act_quant(x, "mxfp4", MX_SCALE_GROUP_K, torch.uint8, swizzled, row_multiple=row_multiple)
 
 
 def nvfp4_act_quant(
@@ -901,6 +908,7 @@ def nvfp4_act_quant(
     global_scale: torch.Tensor | None = None,
     expert_index: torch.Tensor | None = None,
     gather_idx: torch.Tensor | None = None,
+    row_multiple: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``(T, K)`` activations to NVFP4 in one kernel pass: packed-E2M1 values
     (``(T, K//2)`` int8) + E4M3 group-16 block scales (``(T, K//16)`` — ``amax/6`` rounded to
@@ -916,7 +924,15 @@ def nvfp4_act_quant(
     ``None`` = single-level (``g_a = 1``). ``swizzled=True`` emits the scale directly in
     SWIZZLE_32_4_4 for the tcgen05 fast path."""
     return _launch_act_quant(
-        x, "nvfp4", NVFP4_SCALE_GROUP_K, torch.float8_e4m3fn, swizzled, global_scale, expert_index, gather_idx
+        x,
+        "nvfp4",
+        NVFP4_SCALE_GROUP_K,
+        torch.float8_e4m3fn,
+        swizzled,
+        global_scale,
+        expert_index,
+        gather_idx,
+        row_multiple=row_multiple,
     )
 
 
@@ -958,6 +974,8 @@ def _launch_act_quant(
     global_scale=None,
     expert_index=None,
     gather_idx=None,
+    pre_quant_scale=None,
+    row_multiple=1,
 ):
     """One-pass activation quant for every format (``mxfp8`` = E4M3 values, else packed E2M1) and
     both scale layouts. ``swizzled=True`` writes the scale straight into the SWIZZLE_32_4_4 buffer
@@ -966,29 +984,22 @@ def _launch_act_quant(
     ``(T, K // scale_group)``. ``global_scale`` (NVFP4 two-level, ``(1,)`` fp32) normalizes the
     values before the block quant. ``gather_idx`` quantizes ``x[gather_idx]``, one output row per
     entry, without materializing it — what per-expert globals need for routed rows of one token.
-    Returns ``(values, scales)``."""
+    ``row_multiple`` backs the value rows with storage rounded up to that many rows, as
+    ``fp8_act_quant_tensor_wide``. Returns ``(values, scales)``."""
     K = x.shape[1]
     T = gather_idx.numel() if gather_idx is not None else x.shape[0]
     packed = activation_format != "mxfp8"
     per_expert = is_per_expert_global(global_scale)
     if packed:
         assert K % (2 * scale_group) == 0, f"K (={K}) must be a multiple of {2 * scale_group} to pack E2M1 pairs"
-    values = torch.empty(
-        T,
-        K // 2 if packed else K,
-        device=x.device,
-        dtype=torch.uint8 if packed else FP8_DTYPE,
-    )
-    if swizzled:
-        cb = triton.cdiv(K // scale_group, 4)
-        scales = torch.empty(1, triton.cdiv(T, 128), cb, 2, 256, device=x.device, dtype=scale_dtype)
-    else:
-        scales = torch.empty(T, K // scale_group, device=x.device, dtype=scale_dtype)
+    values = row_padded_empty(T, K // 2 if packed else K, row_multiple, torch.uint8 if packed else FP8_DTYPE, x.device)
+    scales = _empty_act_scales(T, K // scale_group, swizzled, scale_dtype, x.device)
     with device_context(x.device):
         compile_time_only_triton_wrap(_mx_act_quant_kernel)[
             lambda META: (triton.cdiv(T, META["BLOCK_T"]), K // META["BLOCK_K"])
         ](
             x,
+            pre_quant_scale,  # PreQuantScale
             values,
             None if swizzled else scales,  # S: row-major scales, plain arm only
             scales if swizzled else None,  # SOut: SWIZZLE_32_4_4 buffer, swizzled arm only
@@ -1019,7 +1030,7 @@ def _launch_act_quant(
 
 @bayesian_autotune(
     [triton.Config({"BLOCK_T": bt}, num_warps=w) for bt in (16, 32, 64, 128) for w in (1, 2, 4, 8)],
-    ["K", "BLOCK_K", "t_bucket"],
+    ["K", "BLOCK_K", "t_bucket", "SWIZZLED"],
     n_trials=100,
 )
 @triton.jit
@@ -1027,6 +1038,8 @@ def _fp8_act_quant_block_dynamic_kernel(
     X,
     Y,
     S,
+    Zero,  # int32 buffer this launch zeroes (the consuming GEMM's split-K counters); None to skip
+    zero_numel,
     stride_x_t,
     stride_x_k,
     T,
@@ -1035,6 +1048,7 @@ def _fp8_act_quant_block_dynamic_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_T: tl.constexpr,
     UE8M0: tl.constexpr = False,
+    SWIZZLED: tl.constexpr = False,
     PDL: tl.constexpr = False,
 ):
     """One-pass block-FP8 activation quant: rows → E4M3 + one ``amax/448`` scale per
@@ -1044,11 +1058,20 @@ def _fp8_act_quant_block_dynamic_kernel(
     form starved memory (128-byte transactions across ~T*K/BK tiny programs); the row tile
     gives the loads something to coalesce. The span equals the consumer's ``BLOCK_SIZE_K``,
     so results are bit-exact with the inline quant. Arbitrary input strides (no host-side
-    copy); ``BLOCK_K`` is fixed by the scale layout, ``BLOCK_T`` and warps are tuned."""
+    copy); ``BLOCK_K`` is fixed by the scale layout, ``BLOCK_T`` and warps are tuned.
+
+    ``SWIZZLED`` (UE8M0 only) stores each ``1 x BLOCK_K`` scale into its ``BLOCK_K // 32`` group-32
+    slots of the SWIZZLE_32_4_4 layout: the same power-of-two scale repeated, so an MXFP8 GEMM
+    reads exactly the block-FP8 operand."""
     if PDL:
         gdc_wait()
     pid_t = tl.program_id(0)
     kb = tl.program_id(1)
+    if Zero is not None:
+        if (pid_t == 0) & (kb == 0):
+            for i in range(0, zero_numel, 1024):
+                offs_z = i + tl.arange(0, 1024)
+                tl.store(Zero + offs_z, tl.zeros((1024,), tl.int32), mask=offs_z < zero_numel)
     rows = (pid_t * BLOCK_T + tl.arange(0, BLOCK_T)).to(tl.int64)
     offs = kb * BLOCK_K + tl.arange(0, BLOCK_K)
     row_mask = rows < T
@@ -1061,21 +1084,51 @@ def _fp8_act_quant_block_dynamic_kernel(
     tl.store(Y + rows[:, None] * K + offs[None, :], y, mask=row_mask[:, None])
     if PDL:
         gdc_launch_dependents()
-    tl.store(S + rows * (K // BLOCK_K) + kb, s, mask=row_mask)
+    if SWIZZLED:
+        store_mx_act_scales(
+            None,
+            S,
+            rows,
+            tl.broadcast_to(s[:, None], (BLOCK_T, BLOCK_K // 32)),
+            row_mask,
+            kb,
+            T,
+            K,
+            32,
+            BLOCK_K,
+            True,
+            "blocks",
+        )
+    else:
+        tl.store(S + rows * (K // BLOCK_K) + kb, s, mask=row_mask)
 
 
 def fp8_act_quant_block_dynamic(
-    x: torch.Tensor, block_k: int, use_ue8m0: bool = False
+    x: torch.Tensor,
+    block_k: int,
+    use_ue8m0: bool = False,
+    row_multiple: int = 1,
+    swizzled: bool = False,
+    zero: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``(T, K)`` activations to block-FP8 once (E4M3 + per-``block_k`` scales)
     instead of inline per weight-tile — same rationale and layout as ``mxfp8_act_quant`` (a
     GEMM re-reads its activation once per N-tile). Bit-exact with the inline form. Scales are
     fp32 (``amax/448``) or, under ``use_ue8m0``, UE8M0 exponent bytes (power-of-two scales)
-    for the tcgen05 ``dot_scaled`` path — the DeepGEMM-Blackwell format."""
+    for the tcgen05 ``dot_scaled`` path — the DeepGEMM-Blackwell format. ``row_multiple`` backs
+    the E4M3 rows with storage rounded up to that many rows, as ``fp8_act_quant_tensor_wide``.
+    ``swizzled`` (UE8M0 only) emits the scales as the group-32 SWIZZLE_32_4_4 operand of an MXFP8
+    GEMM instead, each block scale repeated over its ``block_k // 32`` groups. ``zero`` (int32) is cleared by the same
+    launch: the consuming GEMM's split-K counters, without a memset between the two PDL launches."""
     T, K = x.shape
-    y = torch.empty(T, K, device=x.device, dtype=FP8_DTYPE)
+    assert use_ue8m0 or not swizzled, "only power-of-two (UE8M0) block scales are MX group scales"
+    y = row_padded_empty(T, K, row_multiple, FP8_DTYPE, x.device)
     s_dtype = torch.uint8 if use_ue8m0 else torch.float32
-    s = torch.empty(T, K // block_k, device=x.device, dtype=s_dtype)
+    if swizzled:
+        cb = triton.cdiv(K // MX_SCALE_GROUP_K, 4)
+        s = torch.empty(1, triton.cdiv(T, 128), cb, 2, 256, device=x.device, dtype=s_dtype)
+    else:
+        s = torch.empty(T, K // block_k, device=x.device, dtype=s_dtype)
 
     def grid(META):
         return (triton.cdiv(T, META["BLOCK_T"]), K // block_k)
@@ -1085,6 +1138,8 @@ def fp8_act_quant_block_dynamic(
             x,
             y,
             s,
+            zero,
+            0 if zero is None else zero.numel(),
             x.stride(0),
             x.stride(1),
             T,
@@ -1092,6 +1147,7 @@ def fp8_act_quant_block_dynamic(
             K=K,
             BLOCK_K=block_k,
             UE8M0=use_ue8m0,
+            SWIZZLED=swizzled,
             **pdl_launch_kwargs(),
         )
     return y, s
@@ -1109,6 +1165,7 @@ def _fp8_act_quant_kernel(
     blocks_per_row,
     BLOCK_SIZE: tl.constexpr,
     PADDED_BLOCK: tl.constexpr,
+    AMAX_UPPER_BOUND: tl.constexpr = None,
     PDL: tl.constexpr = False,
 ):
     if PDL:
@@ -1123,7 +1180,12 @@ def _fp8_act_quant_kernel(
     # x's rows may sit apart (a row-strided view), so its offsets can pass int32; y and s are written dense
     x_offs = (pid // blocks_per_row).to(tl.int64) * stride_xm + (pid % blocks_per_row) * BLOCK_SIZE + cols
     x = tl.load(x_ptr + x_offs, mask=mask, other=0.0).to(tl.float32)
-    s = tl.max(tl.abs(x)) / 448.0  # float8_e4m3fn max
+    amax = tl.max(tl.abs(x))
+    if AMAX_UPPER_BOUND is not None:
+        # the amax is capped, and the values past it saturate
+        amax = tl.minimum(amax, AMAX_UPPER_BOUND)
+        x = tl.clamp(x, -amax, amax)
+    s = amax / 448.0  # float8_e4m3fn max
     y = (x / tl.maximum(s, 1e-12)).to(y_ptr.dtype.element_ty)
     tl.store(y_ptr + offs, y, mask=mask)
     if PDL:
@@ -1151,7 +1213,10 @@ def static_expert_act_operands(A, As, num_experts):
 # not alias an input), and it hands back Python strides. The quant kernels it calls carry their
 # own compile handling.
 def tensor_wide_act_operands(
-    A: torch.Tensor, As: torch.Tensor | None, num_experts: int | None = None
+    A: torch.Tensor,
+    As: torch.Tensor | None,
+    num_experts: int | None = None,
+    row_multiple: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     """Activation operands of the tensor-scale FP8 arms: ``(A, As, stride_m, stride_e)``.
 
@@ -1161,10 +1226,11 @@ def tensor_wide_act_operands(
     one per expert, which stays raw for the kernel to quantize each tile against its own expert
     — a gathered row serves several experts, so it has no single pre-quantized form until the
     routed rows are laid out (``quantize_routed_rows_per_expert``). ``num_experts`` ``None`` on
-    the 2D op, whose rows belong to no expert.
+    the 2D op, whose rows belong to no expert. ``row_multiple`` pads the derived rows' storage
+    (``fp8_act_quant_tensor_wide``).
     """
     if As is None:
-        A, As = fp8_act_quant_tensor_wide(A, A.shape[-1])
+        A, As = fp8_act_quant_tensor_wide(A, A.shape[-1], row_multiple=row_multiple)
         As = As.reshape(-1)
         return A, As, As.stride(0), 0
     if A.dtype == FP8_DTYPE:
@@ -1265,11 +1331,20 @@ def quantize_routed_rows_per_expert(A, As, gather_idx, expert_start, num_experts
     return quantize_rows_static(A, As, gather_idx, expert_start, num_experts)
 
 
-def fp8_act_quant_tensor_wide(x: torch.Tensor, block_size: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
+def fp8_act_quant_tensor_wide(
+    x: torch.Tensor,
+    block_size: int = 128,
+    amax_upper_bound: float | None = None,
+    row_multiple: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """E4M3 + one ``amax / 448`` fp32 scale per ``block_size`` span (``block_size = K``: per
+    token). ``x``'s rows may be strided (unit stride within a row). ``amax_upper_bound`` caps the amax (values
+    past it saturate); ``None`` leaves it uncapped. ``row_multiple`` backs the E4M3 rows with storage rounded up
+    to that many rows (left unwritten), so a TMA box over the padded extent reads in bounds."""
     assert x.stride(-1) == 1, f"x's rows must be contiguous, got strides {tuple(x.stride())}"
     assert x.shape[-1] % block_size == 0
     rows = x.view(-1, x.shape[-1])
-    y = torch.empty(x.shape, dtype=FP8_DTYPE, device=x.device)
+    y = row_padded_empty(rows.shape[0], x.shape[-1], row_multiple, FP8_DTYPE, x.device).view(x.shape)
     grid = (triton.cdiv(x.numel(), block_size),)
     s = x.new_empty(*x.size()[:-1], x.size(-1) // block_size, dtype=torch.float32)
 
@@ -1282,7 +1357,214 @@ def fp8_act_quant_tensor_wide(x: torch.Tensor, block_size: int = 128) -> tuple[t
             x.shape[-1] // block_size,
             BLOCK_SIZE=block_size,
             PADDED_BLOCK=triton.next_power_of_2(block_size),
+            AMAX_UPPER_BOUND=amax_upper_bound,
             **pdl_launch_kwargs(),
         )
 
     return y, s
+
+
+# ── int4 checkpoint repacks (load time) ──────────────────────────────────────
+
+
+@triton.jit
+def _store_unit_scales(UnitScale, K, BLOCK_K: tl.constexpr, UNIT_GROUP: tl.constexpr):
+    """Row-0 programs write their column span's unit group scales (UE8M0 127, else 1.0)."""
+    if tl.program_id(0) == 0:
+        group = tl.program_id(1) * (BLOCK_K // UNIT_GROUP) + tl.arange(0, BLOCK_K // UNIT_GROUP)
+        tl.store(
+            UnitScale + group, 127 if UnitScale.dtype.element_ty == tl.uint8 else 1.0, mask=group < K // UNIT_GROUP
+        )
+
+
+@triton.jit
+def _permute_cols_kernel(
+    X,
+    Perm,
+    Scale,
+    QuantScale,
+    UnitScale,
+    Out,
+    M,
+    K,
+    stride_x_m,
+    stride_o_m,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    UNIT_GROUP: tl.constexpr,
+):
+    """Gather original input columns and optionally apply their AWQ scales in the same pass."""
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = (rows < M)[:, None] & (cols < K)[None, :]
+    src = cols if Perm is None else tl.load(Perm + cols, mask=cols < K, other=0)
+    rows64 = rows[:, None].to(tl.int64)
+    vals = tl.load(X + rows64 * stride_x_m + src[None, :], mask=mask, other=0)
+    if Scale is not None:
+        vals = (vals.to(tl.float32) * tl.load(Scale + src, mask=cols < K, other=0)[None, :]).to(X.dtype.element_ty)
+    if QuantScale is not None:
+        vals = quantize_calibrated_act(vals, tl.load(QuantScale), Out.dtype.element_ty)
+    tl.store(Out + rows64 * stride_o_m + cols[None, :], vals, mask=mask)
+    if UnitScale is not None:
+        _store_unit_scales(UnitScale, K, BLOCK_K, UNIT_GROUP)
+
+
+def _check_pre_quant_scale(pre_quant_scale: torch.Tensor, x: torch.Tensor, shapes: tuple) -> None:
+    """AWQ input scales: contiguous, shaped as one of ``shapes``, on the activation's device and dtype."""
+    assert pre_quant_scale.shape in shapes and pre_quant_scale.is_contiguous(), (
+        f"pre_quant_scale must be contiguous, one of {shapes}"
+    )
+    assert pre_quant_scale.device == x.device and pre_quant_scale.dtype == x.dtype, (
+        "pre_quant_scale must match the activation device and dtype"
+    )
+
+
+def permute_act_cols(
+    x: torch.Tensor,
+    perm: torch.Tensor | None,
+    pre_quant_scale: torch.Tensor | None = None,
+    quant_scale: torch.Tensor | None = None,
+    quant_dtype: torch.dtype = FP8_DTYPE,
+    unit_scale: torch.Tensor | None = None,
+    unit_group: int = MX_SCALE_GROUP_K,
+    storage_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """``x[..., perm]`` for an act-order weight's K order (``b_perm``), one launch: the activation the natural-order
+    kernels (TMA arms included) then read. ``pre_quant_scale`` optionally multiplies the original columns
+    before permutation, rounded in the activation dtype; ``perm=None`` only applies the transform."""
+    K = x.shape[-1]
+    if pre_quant_scale is not None:
+        _check_pre_quant_scale(pre_quant_scale, x, ((K,),))
+    x2 = x.reshape(-1, K)
+    out = torch.empty_like(x2, dtype=(storage_dtype or quant_dtype) if quant_scale is not None else x.dtype)
+    M = x2.shape[0]
+    # one row per program; a long column span per program once rows are many (B200, K=12288: M=1 1.4 vs 2.3us at
+    # 512 vs 4096 columns, M=2048 73.0 vs 46.7us)
+    block_k = min(512 if M <= 64 else 4096, triton.next_power_of_2(K))
+    with device_context(x.device):
+        compile_time_only_triton_wrap(_permute_cols_kernel)[(M, triton.cdiv(K, block_k))](
+            x2,
+            perm,
+            pre_quant_scale,
+            quant_scale,
+            unit_scale,
+            out,
+            M,
+            K,
+            x2.stride(0),
+            out.stride(0),
+            BLOCK_M=1,
+            BLOCK_K=block_k,
+            UNIT_GROUP=unit_group,
+            num_warps=4,
+        )
+    return out.view(x.shape)
+
+
+@triton.jit
+def _permute_routed_rows_kernel(
+    X,
+    Perm,
+    Scale,
+    QuantScale,
+    UnitScale,
+    GatherIdx,
+    ExpertStart,
+    ExpertIds,
+    Out,
+    K,
+    stride_x_m,
+    stride_perm_e,
+    stride_scale_e,
+    stride_quant_e,
+    num_experts,
+    NUM_EXPERTS_POW2: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    UNIT_GROUP: tl.constexpr,
+):
+    """``Out[s, j] = X[src(s), Perm[e(s), j]]`` over one ``BLOCK_K`` column span of routed row ``s``: ``src`` from
+    ``GatherIdx`` (None: ``s``), the expert from ``ExpertIds`` (batched) or the sorted ranges of ``ExpertStart``
+    (grouped). An EP-sentinel row (off-rank expert) is left unwritten, as the GEMM leaves its output."""
+    s = tl.program_id(0)
+    if UnitScale is not None:
+        _store_unit_scales(UnitScale, K, BLOCK_K, UNIT_GROUP)
+    if ExpertIds is not None:
+        e = tl.load(ExpertIds + s)
+    else:
+        ends = tl.load(
+            ExpertStart + 1 + tl.arange(0, NUM_EXPERTS_POW2),
+            mask=tl.arange(0, NUM_EXPERTS_POW2) < num_experts,
+            other=2**31 - 1,
+        )
+        e = tl.sum((ends <= s).to(tl.int32))
+    if (e >= 0) & (e < num_experts):
+        src = s if GatherIdx is None else tl.load(GatherIdx + s)
+        cols = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
+        mask = cols < K
+        idx = cols if Perm is None else tl.load(Perm + e.to(tl.int64) * stride_perm_e + cols, mask=mask, other=0)
+        vals = tl.load(X + src.to(tl.int64) * stride_x_m + idx, mask=mask)
+        if Scale is not None:
+            scale = tl.load(Scale + e.to(tl.int64) * stride_scale_e + idx, mask=mask, other=0)
+            vals = (vals.to(tl.float32) * scale).to(X.dtype.element_ty)
+        if QuantScale is not None:
+            denom = tl.load(QuantScale + e * stride_quant_e)
+            vals = quantize_calibrated_act(vals, denom, Out.dtype.element_ty)
+        tl.store(Out + s.to(tl.int64) * K + cols, vals, mask=mask)
+
+
+def permute_routed_rows(
+    x: torch.Tensor,
+    perm: torch.Tensor | None,
+    num_rows: int,
+    gather_idx: torch.Tensor | None = None,
+    expert_start: torch.Tensor | None = None,
+    expert_ids: torch.Tensor | None = None,
+    pre_quant_scale: torch.Tensor | None = None,
+    num_experts: int | None = None,
+    quant_scale: torch.Tensor | None = None,
+    quant_dtype: torch.dtype = FP8_DTYPE,
+    unit_scale: torch.Tensor | None = None,
+    unit_group: int = MX_SCALE_GROUP_K,
+    storage_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """The ``num_rows`` routed activation rows, each read from ``x`` (through ``gather_idx``) in its expert's
+    act-order K order, ``perm`` ``(E, K)``: ``out[s] = x[gather_idx[s], perm[expert(s)]]`` with the expert from
+    ``expert_ids`` (batched) or ``expert_start``'s sorted ranges (grouped). One launch; the routed GEMMs then read
+    contiguous natural-order rows. ``pre_quant_scale`` additionally multiplies each original column by
+    its shared or per-expert AWQ input scale, rounded in the activation dtype; ``perm=None`` retains K order."""
+    K = x.shape[-1]
+    out = x.new_empty(num_rows, K, dtype=(storage_dtype or quant_dtype) if quant_scale is not None else x.dtype)
+    if num_experts is None:
+        num_experts = perm.shape[0]
+    stride_scale_e = 0
+    if pre_quant_scale is not None:
+        _check_pre_quant_scale(pre_quant_scale, x, ((K,), (1, K), (num_experts, K)))
+        stride_scale_e = K if pre_quant_scale.numel() > K else 0
+    block_k = min(512, triton.next_power_of_2(K))
+    num_warps = 4
+    if num_rows > 64 and is_sm10x():
+        block_k = min(4096 if perm is not None else 2048, triton.next_power_of_2(K))
+        num_warps = 2 if block_k > 2048 else 1
+    with device_context(x.device):
+        compile_time_only_triton_wrap(_permute_routed_rows_kernel)[(num_rows, triton.cdiv(K, block_k))](
+            x,
+            perm,
+            pre_quant_scale,
+            quant_scale,
+            unit_scale,
+            gather_idx,
+            expert_start,
+            expert_ids,
+            out,
+            K,
+            x.stride(0),
+            perm.stride(0) if perm is not None else 0,
+            stride_scale_e,
+            global_scale_stride(quant_scale),
+            num_experts,
+            NUM_EXPERTS_POW2=triton.next_power_of_2(num_experts),
+            BLOCK_K=block_k,
+            UNIT_GROUP=unit_group,
+            num_warps=num_warps,
+        )
+    return out

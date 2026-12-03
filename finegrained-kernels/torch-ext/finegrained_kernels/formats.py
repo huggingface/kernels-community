@@ -12,10 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
 import torch
 import triton
 
 from .compat import MX_SCALE_GROUP_K, NIBBLES_PER_BYTE, NVFP4_SCALE_GROUP_K, UE8M0_DTYPE
+
+# The MX weight-only grouped GEMM (gate|up) offers staged BF16 weights, dequantized once for the BF16
+# grouped GEMM, from this many routed rows per expert, and their path tuners time staging against the in-loop
+# conversion. Below it staging cannot amortize, and it would write a BF16 copy of every expert (29 GB for a
+# 6144-wide 256-expert MoE) just to lose a timing.
+WEIGHT_ONLY_STAGE_MIN_ROWS = 256
 
 
 def ue8m0_as_uint8(scale: torch.Tensor | None) -> torch.Tensor | None:
@@ -82,8 +89,8 @@ def is_mxfp4(weight: torch.Tensor, scale: torch.Tensor) -> bool:
 
 def is_nvfp4(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     """NVFP4 weight/scale pair: packed E2M1 weights (``int8``, two codes/byte) with E4M3
-    group-16 block scales — the scale DTYPE is the format carrier (UE8M0 = MX, E4M3 = NV), and
-    the group falls out of the shape. This predicate reads the block scale; the per-tensor
+    group-16 block scales. The dtype identifies the scale
+    encoding, and the group falls out of the shape. This predicate reads the block scale; the per-tensor
     second-level global is a separate ``b_global_scale`` argument (``nvfp4_quantize_two_level``).
     Layout-agnostic questions ("is this NVFP4, swizzled or not?") go through ``weight_format``,
     which carries the same dtype rule without the shape check."""
@@ -104,11 +111,26 @@ def is_preswizzled_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     return weight.dtype in (torch.float8_e4m3fn, torch.int8) and scale.ndim in (5, 6) and scale.element_size() == 1
 
 
+_IS_MX: dict = {}
+
+
 def is_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     """Any microscaled weight/scale pair — MXFP8 (``float8_e4m3fn`` values), MXFP4
     (``int8``, two E2M1 codes/byte), both UE8M0 group-32, or NVFP4 (packed E2M1 + E4M3
     group-16); also an already-swizzled MX scale (``is_preswizzled_mx``). The dispatchers route
-    on this into the ``mx_*`` kernels; the op picks the format from the dtypes."""
+    on this into the ``mx_*`` kernels; the op picks the format from the dtypes. Eager calls memoize
+    the answer per dtypes and shapes: dispatch asks it several times per launch, ~1.5us each."""
+    if scale is None or torch.compiler.is_compiling():
+        return _is_mx(weight, scale)
+    key = (weight.dtype, weight.shape, scale.dtype, scale.shape)
+    answer = _IS_MX.get(key)
+    if answer is None:
+        answer = _IS_MX[key] = _is_mx(weight, scale)
+    return answer
+
+
+def _is_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
+    """``is_mx`` without the memo."""
     return (
         is_mxfp8(weight, scale)
         or is_mxfp4(weight, scale)
@@ -117,20 +139,20 @@ def is_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     )
 
 
-def is_tensor_wide(block_size, weight: torch.Tensor) -> bool:
-    """True when ``block_size`` selects per-tensor (tensor-dynamic) scaling: ``None`` or
-    equal to the weight's full ``(N, K)`` — one scale block spanning the whole matrix.
-    Handles 2D ``(N, K)`` and 3D ``(E, N, K)`` weights via the last two dims. (2D path
-    only — the grouped/batched dispatchers derive the format from the SCALE shape via
-    ``weight_block_size``.)"""
-    return block_size is None or (block_size[0] == weight.shape[-2] and block_size[1] == weight.shape[-1])
+def per_token_activations(B: torch.Tensor, Bs: torch.Tensor | None) -> bool:
+    """Whether the weights take one activation scale per token: FP8 with a per-tensor scale. The scale spans the
+    whole row, so a tile-local epilogue cannot form it — such a GEMM never fuses the requant of its output."""
+    if Bs is None or is_mx(B, Bs):
+        return False
+    return Bs.numel() == (B.shape[0] if B.ndim == 3 else 1)
 
 
 def weight_block_size(B: torch.Tensor, Bs: torch.Tensor) -> list[int] | None:
     """The fp8 weight-quantization block ``[block_n, block_k]``, derived from the scale
     tensor's shape — the data already says how it was quantized, so no ``block_size``
-    parameter exists to disagree with it. ``None`` = tensor-wide (one scalar per expert:
-    ``Bs`` ``(E,)`` or ``(E, 1, 1)`` spanning the full ``(N, K)``). Expects a 3D
+    parameter exists to disagree with it. ``None`` = a scale constant along K, folded after
+    the K-loop by the tensor-wide kernels: one scalar per expert (``Bs`` ``(E,)`` or
+    ``(E, 1, 1)``). Expects a 3D
     ``(E, N, K)`` fp8 ``B``; MX weights never reach here (format keyed by scale dtype)."""
     num_experts, n_rows, K = B.shape
     if Bs.numel() == num_experts:
@@ -164,7 +186,7 @@ def validate_dense_2d_operands(A: torch.Tensor, B: torch.Tensor) -> None:
     layout without a fixed row stride raises instead of being copied, and read its row stride.
 
     B may be row-major or a transposed view of a row-major tensor. The kernels read both of B's
-    strides, and ``descriptor_box_pruner`` keeps the TMA arms — which require a unit-stride
+    strides, and ``descriptor_support_pruner`` keeps the TMA arms — which require a unit-stride
     innermost dim — off the transposed form, so a caller can contract over the other axis by
     passing ``B.t()`` (with its scale grid transposed to match) instead of materializing a copy."""
     assert A.shape[-1] == B.shape[-1], f"K mismatch: A has K={A.shape[-1]}, B has K={B.shape[-1]}"
@@ -209,13 +231,18 @@ def routed_rows(A, gather_idx, scatter_idx, expert_start, num_experts) -> int:
 
 
 def tokens_per_expert_bucket(S: int, num_experts: int) -> int:
-    """log2 bucket of the average routed rows per expert — the grouped kernels' autotune
-    key (raw S would retune per unique token count)."""
-    return int((S + num_experts - 1) // num_experts).bit_length()
+    """log2 bucket of the average routed rows per expert — the grouped kernels' autotune key (raw S
+    would retune per unique token count). From one row per expert up, the bucket of ``ceil(S / E)``
+    (``tile_order_pruner``'s regime boundary falls on these); below it, sixteenths of a row: the
+    ceiling alone put every decode batch in one bucket (Qwen3-30B-A3B, E=128 top-8: T=1, 8 and 16),
+    and T=16 ran T=1's crown (81 vs 46 us)."""
+    if S < num_experts:
+        return (16 * S // num_experts).bit_length()  # 0..4
+    return triton.cdiv(S, num_experts).bit_length() + 4
 
 
 def normalize_global_scale(g: torch.Tensor | None, num_experts: int) -> torch.Tensor | None:
-    """An NVFP4 second-level global in one of the kernels' fp32 load layouts: ``(1,)`` per tensor
+    """A calibrated/global scale in the kernels' fp32 load layouts: ``(1,)`` per tensor
     or ``(num_experts,)`` per expert (``(E, 1, 1)`` accepted for the latter). The kernels index it
     through ``global_scale_stride``, so a shared value broadcasts by stride and nothing is
     materialized per call. ``None`` passes through.
@@ -246,8 +273,12 @@ def global_scale_stride(g: torch.Tensor | None) -> int:
 
 
 def normalize_per_expert_scale(Bs: torch.Tensor, num_experts: int) -> torch.Tensor:
-    """One per-tensor scale per expert, normalized to ``(num_experts, 1, 1)`` from
-    either that or a bare ``(num_experts,)``."""
+    """A K-constant weight scale in the tensor-wide kernels' ``(num_experts, rows, 1)`` layout:
+    one per-tensor scale per expert (``rows`` 1, from that or a bare ``(num_experts,)``), or a
+    row-wise ``(num_experts, N, 1)`` passed through. The kernels read row ``n`` at
+    ``n * stride(1)``, so ``row_scale_stride`` broadcasts the per-tensor one."""
+    if Bs.ndim == 3 and Bs.shape[0] == num_experts and Bs.shape[1] > 1 and Bs.shape[2] == 1:
+        return Bs
     if Bs.ndim == 1:
         assert Bs.shape[0] == num_experts, f"Bs shape {tuple(Bs.shape)} != expected ({num_experts},)"
         return Bs.reshape(num_experts, 1, 1)
@@ -255,19 +286,24 @@ def normalize_per_expert_scale(Bs: torch.Tensor, num_experts: int) -> torch.Tens
     return Bs
 
 
+def row_scale_stride(Bs: torch.Tensor) -> int:
+    """The output-row stride of a K-constant weight scale (``normalize_per_expert_scale``, or a
+    2D ``(N, 1)`` / scalar one): 0 broadcasts a per-tensor scale to every row."""
+    return 0 if Bs.ndim < 2 or Bs.shape[-2] == 1 else Bs.stride(-2)
+
+
 def mx_scale_family(Bs: torch.Tensor, K: int) -> int:
     """The group size of an MX/NV weight-scale tensor, in either layout — the wrapper hands ``Bs``
     as-is and this reads the group off its shape. Row-major (2D/3D): ``K // Bs.shape[-1]``.
     SWIZZLE_32_4_4 (5D ``(G, row_blocks, cols // 4, 2, 256)``): ``K // (Bs.shape[2] * 4)``. The scale
-    dtype IS the format carrier (E4M3 = NVFP4 group-16, UE8M0 = MX group-32) and the pairing is
-    validated; callers that need the format read it off ``Bs.dtype`` (``== torch.float8_e4m3fn``
-    is NVFP4)."""
+    dtype identifies the scale encoding (E4M3 for NVFP4 group-16 or FP4/FP8 group-32; UE8M0 for
+    MX group-32), while shape identifies its group width. Both are validated."""
     nvfp4 = Bs.dtype == torch.float8_e4m3fn
     assert nvfp4 or Bs.dtype in UE8M0_SCALE_DTYPES, (
         f"Bs must be UE8M0 (float8_e8m0fnu/uint8) or E4M3 (NVFP4), got {Bs.dtype}"
     )
     scale_group = K // (Bs.shape[2] * 4) if Bs.ndim == 5 else K // Bs.shape[-1]
-    assert scale_group == (NVFP4_SCALE_GROUP_K if nvfp4 else MX_SCALE_GROUP_K), (
+    assert scale_group in ((NVFP4_SCALE_GROUP_K, MX_SCALE_GROUP_K) if nvfp4 else (MX_SCALE_GROUP_K,)), (
         f"scale group {scale_group} does not match the scale dtype {Bs.dtype}"
     )
     assert K % scale_group == 0, f"K (={K}) must be a multiple of {scale_group}"
@@ -306,19 +342,47 @@ def check_activation_format(activation_format: str | None, quantize_output: bool
     ==================  ===============================================================
     block-dynamic FP8   None / "fp8" (E4M3 + per-block scales); quantize_output ok
     tensor-wide FP8     None / "fp8" (E4M3 + per-token scales); no quantize_output
-    MXFP8 / MXFP4       None / "mxfp8" (E4M3 + UE8M0) / "mxfp4" (packed E2M1 + UE8M0) / "bf16"
-    NVFP4               None / "nvfp4" (packed E2M1 + E4M3 group-16) / "bf16"
+    MXFP8 / MXFP4       None / "mxfp8" / "mxfp4" / "bf16"
+    NVFP4               None / "nvfp4" (group-16) / "bf16"
     full-precision      None (nothing to quantize)
     ==================  ===============================================================
 
-    (Tensor-wide's whole-row activation scale can't be formed by a tile-local epilogue; the unfused
-    path quantizes on the host between GEMMs.) A format the weight family doesn't support fails
+    (A per-token activation scale spans the whole row, which a tile-local epilogue can't form; the
+    next GEMM quantizes the intermediate instead.) A format the weight family doesn't support fails
     loudly at the op."""
     assert activation_format in ACTIVATION_FORMATS, (
         f"unknown activation_format {activation_format!r}; expected one of {ACTIVATION_FORMATS}"
     )
     assert not (quantize_output and activation_format == "bf16"), (
         "quantize_output needs quantized activations (activation_format='bf16' is weight-only)"
+    )
+
+
+def validate_quantization_args(
+    A,
+    As,
+    B,
+    Bs,
+    a_global_scale,
+    b_global_scale,
+    output_global_scale,
+    a_pre_quant_scale,
+    activation_format,
+    quantize_output,
+):
+    """Shared recipe and metadata checks for the dense and routed dispatchers."""
+    assert a_pre_quant_scale is None or (Bs is not None and is_mx(B, Bs) and activation_format != "bf16"), (
+        "a_pre_quant_scale requires an MX/FP4 activation-quantized path"
+    )
+    check_activation_format(activation_format, quantize_output)
+    assert (a_global_scale is None and b_global_scale is None) or (
+        Bs is not None and weight_format(B, Bs) == "nvfp4"
+    ), "global scales require NVFP4"
+    assert output_global_scale is None or (
+        Bs is not None and quantize_output and resolve_activation_format(activation_format, B, Bs) == "nvfp4"
+    ), (
+        "output_global_scale is the NVFP4 requant second level — it requires quantize_output=True on NVFP4 "
+        "(the epilogue would otherwise normalize by it with nothing downstream to compensate)"
     )
 
 
@@ -337,12 +401,15 @@ def weight_format(B: torch.Tensor, Bs: torch.Tensor) -> str:
 
 def resolve_activation_format(activation_format: str | None, B: torch.Tensor, Bs: torch.Tensor) -> str:
     """The format an MX/NVFP4 GEMM quantizes its activations to. ``None`` resolves to the weights'
-    own format (``weight_format``): NVFP4 weights pin ``"nvfp4"`` (the MMA kind needs matching
+    own format (``weight_format``): group-16 NVFP4 weights pin ``"nvfp4"`` (the MMA kind needs matching
     scale formats on both operands), packed E2M1 -> ``"mxfp4"`` (the all-fp4 W4A4 chain), else
     ``"mxfp8"``. An explicit name overrides (e.g. ``"mxfp8"`` on MXFP4 weights = the W4A8 chain)
     and is validated against the family. ``"bf16"`` never reaches here — a weight-only chain is
     routed to its own kernel by the dispatcher."""
     if Bs.dtype == torch.float8_e4m3fn:
+        assert mx_scale_family(Bs, B.shape[-1] * NIBBLES_PER_BYTE) == NVFP4_SCALE_GROUP_K, (
+            "NVFP4 weights use group-16 E4M3 scales"
+        )
         assert activation_format in (None, "nvfp4"), (
             f"NVFP4 activations are packed E2M1 + E4M3 scales, got {activation_format!r}"
         )
@@ -364,3 +431,27 @@ def resolve_output_dtype(
     if output_dtype is not None:
         return output_dtype
     return activation.dtype if act_scale is None else torch.bfloat16
+
+
+def block_fp8_weight_scale_grid(B: torch.Tensor, Bs: torch.Tensor, gate: bool = False):
+    """Normalize scalar/block FP8 scales and infer their block size from the grid.
+
+    A partial square block on N retains the size implied by K. Separately
+    calibrated gate/up scale rows alternate per block under ``gate``.
+    """
+    assert B.dtype == torch.float8_e4m3fn and B.ndim in (2, 3)
+    experts = B.shape[0] if B.ndim == 3 else 1
+    rows, K = B.shape[-2:]
+    if Bs.numel() == experts:
+        return Bs.reshape(*B.shape[:-2], 1, 1), rows, K
+    assert Bs.ndim == B.ndim and Bs.shape[:-2] == B.shape[:-2]
+    assert K % Bs.shape[-1] == 0, "the weight scale grid must tile K evenly"
+    block_k = K // Bs.shape[-1]
+    if gate and Bs.shape[-2] > 1:
+        assert rows % 2 == 0 and Bs.shape[-2] % 2 == 0, "gate/up scale rows must occur in pairs"
+        scale_rows, weight_rows = Bs.shape[-2] // 2, rows // 2
+    else:
+        scale_rows, weight_rows = Bs.shape[-2], rows
+    block_n = block_k if triton.cdiv(weight_rows, block_k) == scale_rows else weight_rows // scale_rows
+    assert block_n > 0 and triton.cdiv(weight_rows, block_n) == scale_rows
+    return Bs, block_n, block_k
