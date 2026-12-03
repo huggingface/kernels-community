@@ -423,6 +423,25 @@ class XeFMHAFwdKernel {
       FragARow tA_max;
       FragSPartialRow tA_sum_partial;
 
+      // LSE store coordinates, computed while their inputs are live and
+      // parked in private memory (volatile, so they really leave the register
+      // file): keeping them in registers across the K loop makes the mainloop
+      // spill, ~5% on hd256.
+      volatile int lse_coord[2];
+      if constexpr (SoftmaxLSE) {
+        // Same row ownership as the XE2 kernel: after the key reduction a
+        // subgroup's logical row r lives in lane (r % sg_size), register
+        // (r / sg_size). Lanes past q_sg_tile hold no row.
+        int lane_id = thr_id % intel::sg_size;
+        int q0 = blk_q * get<0>(TileShapeQK{}) + q_offset_sg + lane_id;
+        int qo_cumul = 0;
+        if constexpr (is_var_len) {
+          qo_cumul = s.seq_len_qo.cumulative_length[idx_b];
+        }
+        lse_coord[0] = head_q * p.lse_stride + qo_cumul + q0;
+        lse_coord[1] = cute::min(seq_len_qo - q0, q_sg_tile - lane_id);
+      }
+
       // Main loop
       int l_coord = is_var_len ? 0 : idx_b;
       CollectiveMainloop mainloop(params.mainloop, shared_storage.mainloop);
@@ -468,24 +487,11 @@ class XeFMHAFwdKernel {
         if (get<1>(blk_qv) == 0) {
           using ElementA = typename FragA::value_type;
           constexpr float kLn2 = 0.6931471805599453f;
-          int q_tile_start = blk_q * get<0>(TileShapeQK{});
-          int qo_cumul = 0;
-          if constexpr (is_var_len) {
-            qo_cumul = s.seq_len_qo.cumulative_length[idx_b];
-          }
-
-          // Same row ownership as the XE2 kernel: after the key reduction a
-          // subgroup's logical row r lives in lane (r % sg_size), register
-          // (r / sg_size), so every work-item writes the rows it owns. Only
-          // lane 0 used to write, which stored one row in sg_size and left the
-          // rest of the LSE uninitialized. Lanes past q_sg_tile hold no row.
-          int lane_id = thr_id % intel::sg_size;
+          int lse_idx0 = lse_coord[0];
+          int lse_rows = lse_coord[1];
           CUTLASS_PRAGMA_UNROLL
           for (int i = 0; i < tA_sum.size(); i++) {
-            int row_in_sg = lane_id + intel::sg_size * i;
-            if (row_in_sg >= q_sg_tile) continue;
-            int q_in_batch = q_tile_start + q_offset_sg + row_in_sg;
-            if (q_in_batch < seq_len_qo) {
+            if (intel::sg_size * i < lse_rows) {
               ElementA sum_val = tA_sum(i);
               // Include sink contribution for LSE computation
               if constexpr (Sink) {
@@ -496,10 +502,9 @@ class XeFMHAFwdKernel {
               }
               float lse = static_cast<float>(tA_max(i)) * kLn2 +
                           sycl::log(static_cast<float>(sum_val));
-              int global_q = qo_cumul + q_in_batch;
               // softmax_lse is (num_heads_q, total_seqlen_q); write directly
               // in that layout so no transpose/copy is needed by callers.
-              p.softmax_lse[head_q * p.lse_stride + global_q] = lse;
+              p.softmax_lse[lse_idx0 + intel::sg_size * i] = lse;
             }
           }
         }

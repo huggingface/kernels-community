@@ -250,9 +250,11 @@ class FMHAFwdEpilogue {
             static_cast<ElementA>(tSink * kLog2e) - tA_max(i));
       }
       // Fully-masked rows have a zero row sum; write 0 instead of 1/0 == inf
-      // so O == 0 instead of NaN (mirrors DecodeFwdEpilogue).
-      rA_sum(i) =
-          rA_sum(i) > ElementA(0) ? ElementA(1) / rA_sum(i) : ElementA(0);
+      // so O == 0 instead of NaN (mirrors DecodeFwdEpilogue). native::recip:
+      // the IEEE division of -foffload-fp32-prec-div pushes the mainloop
+      // into spilling.
+      rA_sum(i) = rA_sum(i) > ElementA(0) ? sycl::native::recip(rA_sum(i))
+                                          : ElementA(0);
     }
 
     /* Tile output */
@@ -558,8 +560,8 @@ class DecodeFwdEpilogue {
     for (int i = 0; i < rA_sum.size(); i++)
       // Fully-masked rows have a zero row sum; write 0 instead of 1/0 == inf
       // so O == 0 instead of NaN (mirrors DecodeFwdEpilogue).
-      rA_sum(i) =
-          rA_sum(i) > ElementA(0) ? ElementA(1) / rA_sum(i) : ElementA(0);
+      rA_sum(i) = rA_sum(i) > ElementA(0) ? sycl::native::recip(rA_sum(i))
+                                          : ElementA(0);
 
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA.size(); i++)
@@ -656,8 +658,8 @@ class DecodeFwdEpilogue {
     // (e.g. packed spec decode) has a zero row sum; write O = 0 instead of NaN.
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < rA_sum.size(); i++) {
-      rA_sum(i) =
-          rA_sum(i) > ElementA(0) ? ElementA(1) / rA_sum(i) : ElementA(0);
+      rA_sum(i) = rA_sum(i) > ElementA(0) ? sycl::native::recip(rA_sum(i))
+                                          : ElementA(0);
     }
 
     CUTLASS_PRAGMA_UNROLL
