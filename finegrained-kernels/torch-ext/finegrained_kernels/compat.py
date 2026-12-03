@@ -586,6 +586,21 @@ def pipeline_autotuning_configs(configs, pipelines, *, num_warps=None):
     ]
 
 
+def int_scale_mode_configs(configs):
+    """Cross the integer weight-only ``SCALE_MODE`` axis into a kernel's configs: every tile keeps ``"tile"``; ``"acc"``
+    goes onto the decode tiles' MMA configs (BM <= 32), where the replicated scale's registers capped occupancy (B200,
+    Qwen3-30B-A3B INT4 grouped T=64, BM16 BN128 BK128: 237-255 -> 93-178 registers, MoE 108-110 -> 104-106 us
+    symmetric, 125 -> 118 us with zero points); prefill tiles accumulate in tensor memory, where a second accumulator
+    costs a round trip per K step (and BM128 x BN256 runs out of registers). ``int_scale_group_tile_pruner`` admits
+    ``"acc"`` only where one scale group spans the K tile."""
+    return [
+        clone_config(config, SCALE_MODE=mode)
+        for config in configs
+        for mode in ("tile", "acc")
+        if mode == "tile" or (config.kwargs.get("COMPUTE_MODE", "dot") == "dot" and config.kwargs["BLOCK_SIZE_M"] <= 32)
+    ]
+
+
 def block_fp8_scale_mode_configs(configs):
     """Cross the FP8 weight-only ``SCALE_MODE`` axis into a kernel's configs: every tile keeps ``"tile"``; ``"acc"`` and
     ``"act"`` go only onto the decode tiles where they measured a win (B200, 2D N=8192 K=6144 block-128: acc M=1 13.0 ->
@@ -639,6 +654,33 @@ def split_k_autotuning_configs(splits, configs):
     in-kernel."""
     return [
         clone_config(c, pre_hook=zero_split_k_counters(c.pre_hook), SPLIT_K=split) for c in configs for split in splits
+    ]
+
+
+def narrow_dot_autotuning_configs(
+    memory_modes=("descriptor", "pointer"),
+    pre_hook=None,
+    block_ms=(16,),
+    block_ns=(16,),
+    **fixed,
+):
+    """Narrow decode ``dot`` tiles, by default BM=16/BN=16: the union span's narrowest BN=32 leaves a
+    decode grid of ``N / 32`` programs, fewer than the SMs at N=4096 (128 on a 148-SM B200); BN=16 doubles it. BK
+    {128, 256, 512} (the longer bursts win where the K-loop is long), crossed with both operands' memory modes
+    (matched), warps {2, 4} and stages 2-6; ``fixed`` adds kwargs."""
+    modes = resolve_memory_modes(memory_modes)
+    blocks = [
+        {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk, "A_MEMORY_MODE": m, "B_MEMORY_MODE": m, **fixed}
+        for m in modes
+        for bm in block_ms
+        for bn in block_ns
+        for bk in (128, 256, 512)
+    ]
+    return [
+        triton.Config(b, num_warps=w, num_stages=s, pre_hook=pre_hook)
+        for b in blocks
+        for w in (2, 4)
+        for s in (2, 3, 4, 5, 6)
     ]
 
 
