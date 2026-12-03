@@ -27,7 +27,7 @@ from ._kernels.rope import (
     _get_neox_rotated_x,
     _get_gptj_rotated_x,
 )
-from .utils import on_input_device
+from ._device import on_input_device
 from .utils.logger import AiterTritonLogger
 
 __all__ = [
