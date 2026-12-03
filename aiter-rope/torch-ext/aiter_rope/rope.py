@@ -27,6 +27,7 @@ from ._kernels.rope import (
     _get_neox_rotated_x,
     _get_gptj_rotated_x,
 )
+from .utils import on_input_device
 from .utils.logger import AiterTritonLogger
 
 __all__ = [
@@ -45,6 +46,7 @@ class RotateStyle(IntEnum):
 
 
 # TODO: For now BLOCK_D is assumed to be power of 2. Expand to handle other value of D.
+@on_input_device
 def _rope_fwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -152,6 +154,7 @@ def rope_fwd_inplace(
     return out
 
 
+@on_input_device
 def _rope_bwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -235,6 +238,7 @@ def rope_bwd(
     return out
 
 
+@on_input_device
 def _rope_thd_fwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -348,6 +352,7 @@ def rope_thd_fwd_inplace(
     return out
 
 
+@on_input_device
 def _rope_thd_bwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -436,6 +441,7 @@ def rope_thd_bwd(
 
 
 # TODO: For now BLOCK_D is assumed to be power of 2. Expand to handle other value of D.
+@on_input_device
 def _rope_cached_fwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -681,6 +687,7 @@ def rope_cached_positions_offsets_fwd_inplace(
     return out
 
 
+@on_input_device
 def _rope_cached_bwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -839,6 +846,7 @@ def rope_cached_positions_offsets_bwd(
     return out
 
 
+@on_input_device
 def _rope_cached_thd_2c_fwd(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -1155,6 +1163,7 @@ def rope_cached_thd_positions_offsets_2c_fwd_inplace(
     return out_x, out_y
 
 
+@on_input_device
 def _rope_cached_thd_positions_offsets_2c_bwd(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -1404,6 +1413,7 @@ def rope_cached_thd_positions_offsets_2c_bwd(
     return out_x, out_y
 
 
+@on_input_device
 def _rope_fwd_2d(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -1512,6 +1522,7 @@ def rope_fwd_2d_inplace(
     return out
 
 
+@on_input_device
 def rope_fwd_3d(
     x,
     grid_sizes: tl.constexpr,

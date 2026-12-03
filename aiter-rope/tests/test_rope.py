@@ -49,6 +49,26 @@ def test_apply_rotary_transformers_matches_reference():
     torch.testing.assert_close(k_out, k_ref, atol=5e-3, rtol=5e-3)
 
 
+@pytest.mark.kernels_ci
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 CUDA/ROCm devices")
+def test_apply_rotary_transformers_input_on_other_device():
+    # With `device_map="auto"`, a layer can get inputs on another device than the current one.
+    torch.cuda.set_device(0)
+    torch.manual_seed(0)
+    B, H, S, D = 1, 32, 1024, 128
+    q = torch.randn(B, H, S, D, device="cuda:1", dtype=torch.float16)
+    k = torch.randn(B, 8, S, D, device="cuda:1", dtype=torch.float16)
+    cos = torch.randn(B, S, D // 2, device="cuda:1", dtype=torch.float16)
+    sin = torch.randn(B, S, D // 2, device="cuda:1", dtype=torch.float16)
+
+    q_out, k_out = aiter_rope.apply_rotary_transformers(q, k, cos, sin)
+
+    cos_ref = cos.unsqueeze(1)
+    sin_ref = sin.unsqueeze(1)
+    torch.testing.assert_close(q_out, _apply_rotary_emb_ref(q, cos_ref, sin_ref), atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(k_out, _apply_rotary_emb_ref(k, cos_ref, sin_ref), atol=5e-3, rtol=5e-3)
+
+
 def _apply_rotary_pos_emb_ref(x, cos, sin):
     """Pure-PyTorch RoPE matching transformers' `apply_rotary_pos_emb` (full head_dim cos / sin)."""
     first_half, second_half = torch.chunk(x, 2, dim=-1)
