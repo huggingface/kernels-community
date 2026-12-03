@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 
 import torch
 import triton
 
 from .compat import MX_SCALE_GROUP_K, NIBBLES_PER_BYTE, NVFP4_SCALE_GROUP_K, UE8M0_DTYPE
 
-# The MX weight-only grouped GEMM (gate|up) offers staged BF16 weights, dequantized once for the BF16
+# The weight-only grouped GEMMs (FP8, MX gate|up) offer staged BF16 weights, dequantized once for the BF16
 # grouped GEMM, from this many routed rows per expert, and their path tuners time staging against the in-loop
 # conversion. Below it staging cannot amortize, and it would write a BF16 copy of every expert (29 GB for a
 # 6144-wide 256-expert MoE) just to lose a timing.
@@ -139,12 +140,23 @@ def _is_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     )
 
 
+def is_rowwise(weight: torch.Tensor, scale: torch.Tensor) -> bool:
+    """Row-wise FP8 weight/scale pair: E4M3 weights with one fp32 scale per output row —
+    ``scale`` ``(N, 1)`` for a 2D ``(N, K)`` weight, ``(E, N, 1)`` for a 3D stack (e.g. Llama 4
+    FP8). The block is ``(1, K)``: the scale is constant along K, so it folds once after the
+    K-loop, like a per-tensor one."""
+    return (
+        weight.dtype == torch.float8_e4m3fn and scale.dtype == torch.float32 and scale.shape == weight.shape[:-1] + (1,)
+    )
+
+
 def per_token_activations(B: torch.Tensor, Bs: torch.Tensor | None) -> bool:
-    """Whether the weights take one activation scale per token: FP8 with a per-tensor scale. The scale spans the
-    whole row, so a tile-local epilogue cannot form it — such a GEMM never fuses the requant of its output."""
+    """Whether the weights take one activation scale per token: FP8 with a K-constant scale
+    (tensor-wide or row-wise). The scale spans the whole row, so a tile-local epilogue cannot
+    form it — such a GEMM never fuses the requant of its output."""
     if Bs is None or is_mx(B, Bs):
         return False
-    return Bs.numel() == (B.shape[0] if B.ndim == 3 else 1)
+    return Bs.numel() == (B.shape[0] if B.ndim == 3 else 1) or is_rowwise(B, Bs)
 
 
 def weight_block_size(B: torch.Tensor, Bs: torch.Tensor) -> list[int] | None:
@@ -152,10 +164,10 @@ def weight_block_size(B: torch.Tensor, Bs: torch.Tensor) -> list[int] | None:
     tensor's shape — the data already says how it was quantized, so no ``block_size``
     parameter exists to disagree with it. ``None`` = a scale constant along K, folded after
     the K-loop by the tensor-wide kernels: one scalar per expert (``Bs`` ``(E,)`` or
-    ``(E, 1, 1)``). Expects a 3D
+    ``(E, 1, 1)``) or one per output row (``(E, N, 1)``, ``is_rowwise``). Expects a 3D
     ``(E, N, K)`` fp8 ``B``; MX weights never reach here (format keyed by scale dtype)."""
     num_experts, n_rows, K = B.shape
-    if Bs.numel() == num_experts:
+    if Bs.numel() == num_experts or is_rowwise(B, Bs):
         return None
     assert Bs.ndim == 3 and K % Bs.shape[2] == 0, f"Bs shape {tuple(Bs.shape)} does not tile B {tuple(B.shape)} along K"
     # K tiles evenly, so block_k is exact; N (n_rows) may be non-aligned (a partial last block,
@@ -342,6 +354,7 @@ def check_activation_format(activation_format: str | None, quantize_output: bool
     ==================  ===============================================================
     block-dynamic FP8   None / "fp8" (E4M3 + per-block scales); quantize_output ok
     tensor-wide FP8     None / "fp8" (E4M3 + per-token scales); no quantize_output
+    row-wise FP8        None / "fp8" (E4M3 + per-token scales); no quantize_output
     MXFP8 / MXFP4       None / "mxfp8" / "mxfp4" / "bf16"
     NVFP4               None / "nvfp4" (group-16) / "bf16"
     full-precision      None (nothing to quantize)
@@ -369,12 +382,14 @@ def validate_quantization_args(
     a_pre_quant_scale,
     activation_format,
     quantize_output,
+    activation_scale_ub,
 ):
     """Shared recipe and metadata checks for the dense and routed dispatchers."""
     assert a_pre_quant_scale is None or (Bs is not None and is_mx(B, Bs) and activation_format != "bf16"), (
         "a_pre_quant_scale requires an MX/FP4 activation-quantized path"
     )
     check_activation_format(activation_format, quantize_output)
+    check_activation_scale_ub(A, As, B, Bs, activation_format, activation_scale_ub)
     assert (a_global_scale is None and b_global_scale is None) or (
         Bs is not None and weight_format(B, Bs) == "nvfp4"
     ), "global scales require NVFP4"
@@ -384,6 +399,18 @@ def validate_quantization_args(
         "output_global_scale is the NVFP4 requant second level — it requires quantize_output=True on NVFP4 "
         "(the epilogue would otherwise normalize by it with nothing downstream to compensate)"
     )
+
+
+def check_activation_scale_ub(A, As, B, Bs, activation_format, activation_scale_ub):
+    """An amax cap controls dynamic per-token FP8 quantization on row-wise weights."""
+    if activation_scale_ub is None:
+        return
+    if not math.isfinite(activation_scale_ub) or activation_scale_ub <= 0:
+        raise ValueError("activation_scale_ub must be finite and positive")
+    if Bs is None or not is_rowwise(B, Bs) or activation_format not in (None, "fp8"):
+        raise ValueError("activation_scale_ub requires row-wise FP8 weights and FP8 activations")
+    if As is not None or A.dtype == torch.float8_e4m3fn:
+        raise ValueError("activation_scale_ub requires raw activations without a calibrated activation scale")
 
 
 def weight_format(B: torch.Tensor, Bs: torch.Tensor) -> str:

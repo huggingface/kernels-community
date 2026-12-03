@@ -270,7 +270,7 @@ def test_inference_path_is_untouched():
 
 
 # Row-wise FP8 and integer formats leave gradients to the separate dgrad stream.
-QUANT_WEIGHTS = [r for r in WEIGHTS if r not in ("bf16", "fp16")]
+QUANT_WEIGHTS = [r for r in WEIGHTS if r not in ("bf16", "fp16", "fp8_rowwise")]
 
 
 @pytest.mark.parametrize("weights", QUANT_WEIGHTS)

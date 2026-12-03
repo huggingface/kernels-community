@@ -62,6 +62,7 @@ Run: python bench/bench_moe.py                         (all rows, single GPU)
      python bench/bench_moe.py --smoke                 (fast compile check)
      python bench/bench_moe.py --no-preswizzle         (affine MX scales instead of the fast path)
      python bench/bench_moe.py gpt-oss                 (substring filter on row/problem names)
+     python bench/bench_moe.py Llama-4                 (Llama4 rowwise FP8 routed experts + QKV linear)
      python bench/bench_moe.py --replot                (rebuild the figure from bench_moe.csv)
      python bench/bench_moe.py --mock                  (no GPU: random latencies, validates the figure layout)
      python bench/bench_moe.py --help
@@ -77,6 +78,7 @@ import subprocess
 import threading
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from types import SimpleNamespace
 from textwrap import fill
 
@@ -168,6 +170,7 @@ sys.path.insert(0, os.path.join(_ROOT, "torch-ext"))
 sys.path.insert(0, os.path.join(_ROOT, "tests"))
 import finegrained_kernels as fgm  # noqa: E402  local branch
 from finegrained_kernels.autotune.timing import active_experts, do_bench, free_device_bytes, rotation_count  # noqa: E402
+from finegrained_kernels.quant import fp8_act_quant_tensor_wide  # noqa: E402
 from finegrained_kernels.loading.scales import dequant_block_fp8_weight, dequant_mx_weight  # noqa: E402  reference arms
 from kernels import get_kernel  # noqa: E402
 
@@ -338,6 +341,32 @@ try:
 except ImportError:
     prepare_moe_mxfp4_layer_for_marlin = None
 
+try:
+    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (  # noqa: E402
+        apply_fp8_marlin_linear,
+        prepare_fp8_layer_for_marlin,
+        prepare_fp8_moe_layer_for_marlin,
+    )
+except ImportError:
+    apply_fp8_marlin_linear = None
+
+
+try:
+    import fbgemm_gpu.experimental.gen_ai  # noqa: E402,F401  registers the native operators
+
+    _fbgemm_rowwise_grouped = torch.ops.fbgemm.f8f8bf16_rowwise_grouped_stacked
+    _fbgemm_rowwise = torch.ops.fbgemm.f8f8bf16_rowwise
+    _fbgemm_rowwise_quant = torch.ops.fbgemm.quantize_fp8_per_row
+except (ImportError, AttributeError, OSError):
+    try:
+        import mslk.gemm  # noqa: E402,F401  registers the grouped GEMM and its compile metadata
+        from mslk.quantize.triton.fp8_quantize import quantize_fp8_row as _fbgemm_rowwise_quant  # noqa: E402
+
+        _fbgemm_rowwise_grouped = torch.ops.mslk.f8f8bf16_rowwise_grouped_stacked
+        _fbgemm_rowwise = torch.ops.mslk.f8f8bf16_rowwise
+    except (ImportError, AttributeError, OSError):
+        _fbgemm_rowwise_grouped = None
+        _fbgemm_rowwise = None
 
 # vllm-project/humming: the JIT GEMM library behind vLLM's Humming linear and MoE backends (any
 # <=8-bit weight against BF16/FP16/FP8 activations; FP4 activations are SM120+ only). Loaded from
@@ -493,6 +522,7 @@ CANONICAL_MODEL_ORDER = [
     "GPT-OSS-120B",
     "GLM-5.2",
     "Mistral-4",
+    "Llama-4-Scout",
     "Qwen3-30B-A3B",
     "Qwen2.5-7B",
     "Gemma-4-31B",
@@ -639,6 +669,56 @@ FULL_MOE_PROBLEMS = {
         act="silu",
         swiglu_alpha=1.702,
         swiglu_limit=7.0,
+    ),
+    "meta-llama/Llama-4-Scout-17B-16E-Instruct FP8 rowwise (E16 H5120 I8192 top1)": dict(
+        # hugging-quants/Llama-4-Scout-17B-16E-Instruct-fbgemm: one scale per weight row,
+        # dynamic per-token activations. Compare routed experts only: sigmoid input routing
+        # is prepared once for all arms; the router projection and shared expert are excluded.
+        E=16,
+        H=5120,
+        I=8192,
+        top_k=1,
+        weights="fp8_rowwise",
+        activation_format="fp8",
+        baselines=("torch_rowwise", "fbgemm", "vllm", "humming"),
+        fp8_block=None,
+        block_size=(1, 5120),
+        act="silu",
+        swiglu_alpha=None,
+        swiglu_limit=None,
+        router_weight_on_input=True,
+        weight_std=0.02,
+        activation_scale_ub=1200.0,
+    ),
+    "unknown model FP8 W8A16 tensor (E128 H6144 I6144 top4)": dict(
+        E=128,
+        H=6144,
+        I=6144,
+        top_k=4,
+        weights="fp8_tensor",
+        activation_format="bf16",
+        baselines=("finegrained-kernels-unfused", "torch_weight_only", "marlin", "humming"),
+        fp8_block=None,
+        block_size=None,
+        act="silu",
+        swiglu_alpha=None,
+        swiglu_limit=None,
+        weight_std=0.02,
+    ),
+    "unknown model FP8 W8A16 block128 (E128 H6144 I6144 top4)": dict(
+        E=128,
+        H=6144,
+        I=6144,
+        top_k=4,
+        weights="fp8_128x128",
+        activation_format="bf16",
+        baselines=("finegrained-kernels-unfused", "torch_weight_only", "marlin", "humming"),
+        fp8_block=[128, 128],
+        block_size=(128, 128),
+        act="silu",
+        swiglu_alpha=None,
+        swiglu_limit=None,
+        weight_std=0.02,
     ),
 }
 # BF16 reference roster: one shape per base model.
@@ -941,6 +1021,35 @@ LINEAR_PROBLEMS = {
         block=None,
         baselines=("flashinfer_mm", "humming"),
     ),
+    "meta-llama/Llama-4-Scout-17B-16E-Instruct qkv FP8 rowwise (N=7168 K=5120)": dict(
+        # Scout uses GQA: (40 query heads + 2 * 8 KV heads) * head_dim 128.
+        N=7168,
+        K=5120,
+        weights="fp8_rowwise",
+        activation_format="fp8",
+        block=None,
+        baselines=("fbgemm", "vllm_mm", "humming"),
+        weight_std=0.02,
+        activation_scale_ub=1200.0,
+    ),
+    "unknown model FP8 W8A16 tensor linear (N=8192 K=6144)": dict(
+        N=8192,
+        K=6144,
+        weights="fp8_tensor",
+        activation_format="bf16",
+        block=None,
+        baselines=("torch_weight_only", "marlin", "humming"),
+        weight_std=0.02,
+    ),
+    "unknown model FP8 W8A16 block128 linear (N=8192 K=6144)": dict(
+        N=8192,
+        K=6144,
+        weights="fp8_128x128",
+        activation_format="bf16",
+        block=[128, 128],
+        baselines=("torch_weight_only", "marlin", "humming"),
+        weight_std=0.02,
+    ),
 }
 MODES = ["eager", "cudagraph", "compile"]
 CACHE_POLICY = "rotating_gt_2l2" if DEVICE == "cuda" else "backend_default"
@@ -959,9 +1068,13 @@ IMPL_COLORS = {
     "trtllm_per_tensor": "#dd0000",
     "transformers@main": "#dd8800",
     "torch": "#aa88ff",
+    "torch_rowwise": "#aaddaa",
     "flashinfer_cutlass_moe": "#aa0066",
+    "fbgemm": "#660044",
     "finegrained-kernels-unfused": "#00aa99",
+    "marlin": "#77ee00",
     "vllm_marlin": "#ffaaff",
+    "torch_weight_only": "#660044",
     "triton_kernels": "#aa88ff",
     "torch_mm": "#dd0000",
     "nvfp4_gemm": "#00aa99",
@@ -981,7 +1094,11 @@ IMPL_COLORS = {
 
 _IMPL_LABELS = {
     "finegrained-kernels-unfused": "finegrained-kernels unfused",
+    "torch_weight_only": "torch runtime dequant + BF16 GEMM",
+    "marlin": "vLLM Marlin FP8 W8A16",
     "torch": "torch.nn.functional.scaled_grouped_mm",
+    "torch_rowwise": "torch.nn.functional.scaled_mm (per expert)",
+    "fbgemm": "FBGEMM / MSLK",
     "torch_mm": "torch.nn.functional.scaled_mm",
     "nvfp4_gemm": "nvfp4-gemm",
     "vllm_marlin": "vLLM Marlin",
@@ -1159,6 +1276,7 @@ def moe_fused_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, lo
         swiglu_alpha=cfg["swiglu_alpha"],
         swiglu_limit=cfg["swiglu_limit"],
         activation_format=_activation_format(cfg),
+        activation_scale_ub=cfg.get("activation_scale_ub"),
         simulate_unfused=True,
         gate_up_proj_weight_global_scale=gu_g,
         down_proj_weight_global_scale=dn_g,
@@ -1185,6 +1303,7 @@ def moe_unfused_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, 
         swiglu_alpha=cfg["swiglu_alpha"],
         swiglu_limit=cfg["swiglu_limit"],
         activation_format=_activation_format(cfg),
+        activation_scale_ub=cfg.get("activation_scale_ub"),
         gate_up_proj_weight_global_scale=gu_g,
         down_proj_weight_global_scale=dn_g,
         **nvfp4_kw,
@@ -1247,6 +1366,39 @@ def transformers_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
     return lambda: fwd(mod, hidden, idx, w)
 
 
+def dequantize_fp8_weight(weight, scale, block):
+    """Native dequantization of aligned blocks without materializing repeated scales."""
+    if block is None:
+        return (weight.float() * scale.float()).to(torch.bfloat16)
+    n, k = weight.shape[-2:]
+    shape = (*weight.shape[:-2], n // block[0], block[0], k // block[1], block[1])
+    values = weight.float().reshape(shape) * scale.float()[..., :, None, :, None]
+    return values.reshape(weight.shape).to(torch.bfloat16)
+
+
+def torch_weight_only_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
+    """Runtime dequantization: selected experts for decode, grouped BF16 GEMMs for prefill."""
+    block = cfg["fp8_block"]
+    if grouped:
+
+        def run():
+            experts = _Experts(cfg, dequantize_fp8_weight(gu, gus, block), dequantize_fp8_weight(dn, dns, block))
+            return grouped_mm_experts_forward(experts, hidden, idx, w)
+    else:
+
+        def run():
+            expert_ids = idx.flatten().long()
+            gu_bf16 = dequantize_fp8_weight(gu[expert_ids], gus[expert_ids], block)
+            dn_bf16 = dequantize_fp8_weight(dn[expert_ids], dns[expert_ids], block)
+            selected = hidden.repeat_interleave(cfg["top_k"], dim=0)
+            gate, up = torch.bmm(selected[:, None, :], gu_bf16.transpose(1, 2)).squeeze(1).chunk(2, dim=-1)
+            inter = _glu(gate, up, cfg).to(hidden.dtype)
+            down = torch.bmm(inter[:, None, :], dn_bf16.transpose(1, 2)).squeeze(1)
+            return (down.view(hidden.shape[0], cfg["top_k"], -1) * w[..., None]).sum(1).to(hidden.dtype)
+
+    return run
+
+
 def _fg_dequant(cfg, W, Ws, W_g, K, dtype, expert_start=None, gate=False):
     """The row's weight in the activation ``dtype`` (BF16 or FP16) through our own dequant kernels, the ones the
     weight-only ops stage before their prefill GEMM: FP8 (block / tensor / rowwise) and MX / NVFP4 skip expert planes
@@ -1302,6 +1454,29 @@ def loadtime_dequant_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g=No
     _mark_static(gu16, dn16)
     forward = _bf16_moe_forward(cfg, grouped, hidden, idx, w)
     return lambda: forward(gu16, dn16)
+
+
+def marlin_weight_only_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
+    layer = torch.nn.Module()
+    layer.num_experts, layer.hidden_size = cfg["E"], cfg["H"]
+    layer.intermediate_size_per_partition = cfg["I"]
+    layer.weight_block_size, layer.orig_dtype = cfg["fp8_block"], hidden.dtype
+    layer.w13_weight = torch.nn.Parameter(gu, requires_grad=False)
+    gu, dn, gus, dns = prepare_fp8_moe_layer_for_marlin(layer, gu, dn, gus, dns)
+    _mark_static(gu, dn, gus, dns, layer.workspace)
+    return lambda: fused_marlin_moe(
+        hidden,
+        gu,
+        dn,
+        None,
+        None,
+        gus,
+        dns,
+        w,
+        idx,
+        scalar_types.float8_e4m3fn.id,
+        workspace=layer.workspace,
+    )
 
 
 def transformers_main_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
@@ -1630,6 +1805,62 @@ def trtllm_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g=None, dn
     return run
 
 
+def rowwise_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_, fbgemm=False):
+    """Native rowwise GEMMs, with sort/GLU/scatter included in the forward.
+
+    Torch uses the shared Triton activation quantizer; FBGEMM uses its own per-row quantizer.
+    Both consume the same FP8 weights and per-output-channel scales without dequantizing them.
+    Torch 2.13's grouped rowwise kernel targets Hopper, so use its dense op per active expert.
+    Slice bounds are prepared once for this benchmark's fixed routing; no host sync is timed.
+    """
+    gus, dns = gus.squeeze(-1).contiguous(), dns.squeeze(-1).contiguous()
+    upper_bound = cfg["activation_scale_ub"]
+    scale_ub = torch.tensor([upper_bound], device=hidden.device)
+    _mark_static(gus, dns, scale_ub)
+    slices = []
+    if not fbgemm:
+        start = 0
+        for expert, count in enumerate(torch.bincount(idx.flatten().long(), minlength=cfg["E"]).tolist()):
+            if count:
+                slices.append((expert, start, start + count))
+            start += count
+
+    def mm(a, weight, scale, counts):
+        if fbgemm:
+            aq, a_scale = _fbgemm_rowwise_quant(a, scale_ub=scale_ub)
+            return _fbgemm_rowwise_grouped(aq, weight, a_scale, scale, counts)
+        aq, a_scale = fp8_act_quant_tensor_wide(a, a.shape[-1], amax_upper_bound=upper_bound)
+        outputs = [
+            scaled_mm(
+                aq[start:end],
+                weight[expert].t(),
+                a_scale[start:end].reshape(-1, 1),
+                ScalingType.RowWise,
+                scale[expert].unsqueeze(0),
+                ScalingType.RowWise,
+                output_dtype=hidden.dtype,
+                use_fast_accum=True,
+            )
+            for expert, start, end in slices
+        ]
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+
+    def run():
+        experts, order = torch.sort(idx.reshape(-1))
+        counts = (
+            torch.histc(experts.float(), bins=cfg["E"], min=0, max=cfg["E"] - 1).to(torch.int64) if fbgemm else None
+        )
+        tokens = order // cfg["top_k"]
+        gate_up = mm(hidden[tokens], gu, gus, counts)
+        gate, up = gate_up.chunk(2, dim=-1)
+        inter = _glu(gate, up, cfg).to(hidden.dtype)
+        down = mm(inter, dn, dns, counts)
+        weighted = down * w.reshape(-1)[order, None].to(down.dtype)
+        return torch.zeros_like(hidden).index_add_(0, tokens, weighted)
+
+    return run
+
+
 def vllm_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
     """vLLM triton fused-MoE — the kernel its serving path runs for bf16, for
     block-fp8 W8A8 (the DeepSeek scheme; dynamic per-token-group act quant inside) and for
@@ -1650,7 +1881,9 @@ def vllm_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
         act, gu = _VllmAct.SWIGLUOAI, _interleave_rows(gu)
         _mark_static(gu)
     qc = None
-    if cfg["fp8_block"] is not None:
+    if cfg["weights"] == "fp8_rowwise":
+        qc = _vllm_fp8_qc(w1_scale=gus, w2_scale=dns, per_act_token_quant=True, per_out_ch_quant=True)
+    elif cfg["fp8_block"] is not None:
         qc = _vllm_fp8_qc(w1_scale=gus.float(), w2_scale=dns.float(), block_shape=list(cfg["fp8_block"]))
     elif cfg.get("static"):
         # per-tensor W8A8 against CALIBRATED activation scales: no block_shape, no per-token
@@ -1732,6 +1965,8 @@ def _humming_configs(cfg):
         wc = {"dtype": _HUMMING_F8, "group_size": 128, "group_size_n": 128}
     elif w == "fp8_tensor":
         wc = {"dtype": _HUMMING_F8, "scale_type": "tensor"}
+    elif w == "fp8_rowwise":
+        wc = {"dtype": _HUMMING_F8}  # group 0: one scale per output channel
     elif w == "mxfp8" or (w == "mxfp4" and act in ("bf16", "mxfp8")):
         wc = {"dtype": _HUMMING_F8 if w == "mxfp8" else "float4e2m1", **_HUMMING_MX}
     else:
@@ -1740,6 +1975,8 @@ def _humming_configs(cfg):
         return wc, None
     if cfg.get("static"):
         return wc, {"dtype": _HUMMING_F8, "quant_mode": "static_tensor"}
+    if w == "fp8_rowwise":
+        return wc, {"dtype": _HUMMING_F8}  # dynamic per token
     if w in ("mxfp8", "mxfp4"):
         return wc, {"dtype": _HUMMING_F8, **_HUMMING_MX}
     return wc, {"dtype": _HUMMING_F8, "group_size": 128}  # block FP8: dynamic 1x128 groups
@@ -2038,6 +2275,8 @@ ARMS = {
     "finegrained-kernels": moe_fused_arm,
     "finegrained-kernels_unfused": moe_unfused_arm,
     "finegrained-kernels-unfused": moe_unfused_arm,
+    "torch_weight_only": torch_weight_only_arm,
+    "marlin": marlin_weight_only_arm,
     "transformers": transformers_arm,
     "transformers@main": transformers_main_arm,
     "sonicmoe": sonicmoe_arm,
@@ -2050,6 +2289,8 @@ ARMS = {
     "deepgemm_bf16": deepgemm_bf16_arm,
     "triton_kernels": triton_kernels_arm,
     "torch": torch_arm,
+    "torch_rowwise": rowwise_moe_arm,
+    "fbgemm": partial(rowwise_moe_arm, fbgemm=True),
     "megablocks": megablocks_arm,
     "humming": humming_moe_arm,
     "runtime_dequant": runtime_dequant_arm,
@@ -2343,7 +2584,8 @@ def bench_problem_row(row, pname, cfg, arms, weights, rows_out):
         # them in per call
         for bank in inputs:
             _mark_static(*bank)
-        reference = None
+        first_args = (cfg, grouped, hidden, idx, w, *banks[0][:6], logits)
+        reference = torch_weight_only_arm(*first_args)() if "torch_weight_only" in cfg["baselines"] else None
         # without our arm as the parity anchor, a decode dequant reference checks the others
         # (unquantized weights carry no scales to dequantize: the plain reference already checks them)
         dequant_check = (
@@ -2461,6 +2703,35 @@ def _linear_arms(cfg, x, weights):
                 return torch.nn.functional.scaled_mm(
                     aq, mat_b, sa, rb, sb, rb, swizzle_a=swz, swizzle_b=swz, output_dtype=torch.bfloat16
                 )
+    elif cfg["weights"] == "fp8_rowwise":
+        mat_b = W.t()
+        _mark_static(mat_b)
+        scale_ub = torch.tensor([cfg["activation_scale_ub"]], device=W.device)
+        _mark_static(scale_ub)
+
+        def torch_mm(a, a_scale=None):
+            aq, a_s = fp8_act_quant_tensor_wide(a, K, amax_upper_bound=cfg["activation_scale_ub"])
+            return scaled_mm(
+                aq,
+                mat_b,
+                a_s,
+                ScalingType.RowWise,
+                Ws.t(),
+                ScalingType.RowWise,
+                output_dtype=a.dtype,
+                use_fast_accum=True,
+            )
+
+        def fbgemm_mm(a):
+            aq, a_s = _fbgemm_rowwise_quant(a, scale_ub=scale_ub)
+            return _fbgemm_rowwise(aq, W, a_s, Ws.flatten(), use_fast_accum=True)
+
+        def vllm_mm(a):
+            aq, a_s = _vllm_tensor_quant(a, scale_ub=scale_ub, use_per_token_if_dynamic=True)
+            return _vllm_scaled_mm(aq, mat_b, a_s, Ws.t(), out_dtype=a.dtype)
+
+        if scaled_mm is None:
+            torch_mm = None
     elif cfg["weights"] == "fp8_tensor" and cfg.get("static") and not (MOCK or REPLOT):
         # per-tensor static: one fp32 scale per operand IS scaled_mm's TensorWise, so this row
         # has a like-for-like cuBLAS bar after all. The calibrated activation scale is passed in
@@ -2481,6 +2752,14 @@ def _linear_arms(cfg, x, weights):
                 output_dtype=torch.bfloat16,
             )
 
+    if "marlin" in cfg["baselines"] and fused_marlin_moe is not None:
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(W, requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(Ws, requires_grad=False)
+        layer.output_size_per_partition, layer.input_size_per_partition = N, K
+        layer.weight_block_size, layer.orig_dtype = block, torch.bfloat16
+        prepare_fp8_layer_for_marlin(layer, size_k_first=False)
+        _mark_static(layer.weight, layer.weight_scale, layer.workspace)
     # a STATIC row's calibrated activation scale replaces the inline quant: one value, since a
     # dense module is one quantized module (the MoE's per-expert form has no dense analogue)
     linear_act_scale = (x.float().abs().amax() / 448.0).clamp(min=1e-12).reshape(1) if cfg.get("static") else None
@@ -2496,11 +2775,23 @@ def _linear_arms(cfg, x, weights):
             Ws_fgm,
             activation_format=_activation_format(cfg),
             output_dtype=x.dtype,
+            activation_scale_ub=cfg.get("activation_scale_ub"),
             b_global_scale=W_g,
         ),
     }
+    if "torch_weight_only" in cfg["baselines"]:
+        linear_arms["torch_weight_only"] = lambda: torch.nn.functional.linear(x, dequantize_fp8_weight(W, Ws, block))
+    if "marlin" in cfg["baselines"] and fused_marlin_moe is not None:
+        linear_arms["marlin"] = lambda: apply_fp8_marlin_linear(
+            x, layer.weight, layer.weight_scale, layer.workspace, N, K, None
+        )
     if torch_mm is not None:
         linear_arms["torch_mm"] = lambda: torch_mm(x, linear_act_scale)
+    if cfg["weights"] == "fp8_rowwise":
+        if "fbgemm" in cfg["baselines"] and _fbgemm_rowwise is not None:
+            linear_arms["fbgemm"] = lambda: fbgemm_mm(x)
+        if "vllm_mm" in cfg["baselines"] and vllm_fused_experts is not None:
+            linear_arms["vllm_mm"] = lambda: vllm_mm(x)
     if "deepgemm" in cfg["baselines"]:
         linear_arms["deepgemm"] = lambda: deepgemm_fp8_fp4_linear(
             x, W, Ws, block_size=dg_block, output_dtype=torch.bfloat16
@@ -2522,7 +2813,7 @@ def _linear_arms(cfg, x, weights):
         _pw = _nvfp4_gemm.pack(_w_bf16, device=x.device)
         _mark_static(_pw.qweight, _pw.sf, _pw.global_scale, _pw.sf_rowmajor)
         linear_arms["nvfp4_gemm"] = lambda: _nvfp4_gemm.gemm(_pw, x)
-    if "vllm_mm" in cfg["baselines"] and vllm_fused_experts is not None:
+    if "vllm_mm" in cfg["baselines"] and vllm_fused_experts is not None and cfg["weights"] != "fp8_rowwise":
         linear_arms["vllm_mm"] = _vllm_linear_arm(cfg, x, W, Ws, W_g, linear_act_scale)
     if "flashinfer_mm" in cfg["baselines"] and _fi_mm_fp4 is not None:
         linear_arms["flashinfer_mm"] = _flashinfer_linear_arm(cfg, x, W, Ws, W_g)
@@ -2648,7 +2939,7 @@ def bench_linear_row(row, pname, cfg, rows_out):
         # them in per call
         _mark_static(*inputs)
         bank_arms = [_linear_arms(cfg, hidden, bank) for bank, hidden in zip(banks, inputs)]
-        reference = None
+        reference = bank_arms[0]["torch_weight_only"]() if "torch_weight_only" in bank_arms[0] else None
         if ONLY_ARMS is not None:
             bank_arms = [{k: v for k, v in arms.items() if k in ONLY_ARMS} for arms in bank_arms]
             if reference is None and not _quantized_acts(cfg):
@@ -2825,8 +3116,11 @@ def _run_task(kind, pname, cfg, rows_out):
         trtllm_gated_gap = cfg["weights"] not in ("mxfp4", "nvfp4") and not (
             cfg["swiglu_alpha"] is None and cfg["swiglu_limit"] is None
         )
-        unavailable = (("vllm",) if vllm_fused_experts is None else ()) + (
-            ("trtllm",) if trtllm_fp8_block_scale_routed_moe is None or trtllm_gated_gap else ()
+        unavailable = (
+            (("vllm",) if vllm_fused_experts is None else ())
+            + (("trtllm",) if trtllm_fp8_block_scale_routed_moe is None or trtllm_gated_gap else ())
+            + (("fbgemm",) if _fbgemm_rowwise_grouped is None else ())
+            + (("torch_rowwise",) if scaled_mm is None else ())
         )
         unavailable += ("vllm_marlin",) if fused_marlin_moe is None else ()
         unavailable += ("flashinfer_cutlass_moe",) if _fi_cutlass_moe is None else ()
@@ -2834,7 +3128,12 @@ def _run_task(kind, pname, cfg, rows_out):
         for name in cfg["baselines"]:
             if name in unavailable:
                 print(f"      [{name} unavailable on this installation]", flush=True)
-        quant_arms = tuple(a for a in quant_arms if a not in unavailable)
+        quant_arms = tuple(
+            a
+            for a in quant_arms
+            if a not in unavailable
+            and (a != "marlin" or fused_marlin_moe is not None and apply_fp8_marlin_linear is not None)
+        )
         # transformers@main runs the legacy finegrained-fp8 hub kernel: keep it last so an
         # unexpected CUDA fault there preserves the other timings
         _TRAP_RISK = ("transformers@main",)
@@ -3196,8 +3495,11 @@ def _plot_summary(csv_path, out_path, reference, quantized, reference_label):
         "vllm": "vLLM fused_moe",
         "vllm_mm": "vLLM CUTLASS",
         "vllm_marlin": "vLLM Marlin",
+        "marlin": "Marlin W8A16",
         "torch_mm": "torch scaled_mm",
         "torch": "torch scaled_grouped_mm",
+        "torch_rowwise": "torch scaled_mm/expert",
+        "torch_weight_only": "torch dequant+GEMM",
         "transformers": "torch grouped_mm",
         "transformers@main": "transformers@main",
         "flashinfer_cutlass_moe": "FlashInfer CUTLASS",
@@ -3206,6 +3508,7 @@ def _plot_summary(csv_path, out_path, reference, quantized, reference_label):
         "deepgemm": "DeepGEMM",
         "deepgemm_bf16": "DeepGEMM",
         "megablocks": "MegaBlocks",
+        "fbgemm": "FBGEMM",
         "triton_kernels": "triton_kernels",
         "flashinfer_mm": "FlashInfer",
         "nvfp4_gemm": "nvfp4-gemm",
@@ -3417,8 +3720,11 @@ def _plot_table(csv_path, out_path):
         "vllm": "vLLM fused_moe",
         "vllm_mm": "vLLM CUTLASS",
         "vllm_marlin": "vLLM Marlin",
+        "marlin": "Marlin",
         "torch_mm": "torch scaled_mm",
         "torch": "torch scaled_grouped_mm",
+        "torch_rowwise": "torch scaled_mm",
+        "torch_weight_only": "torch dequant",
         "transformers": "torch grouped_mm",
         "transformers@main": "transformers@main",
         "flashinfer_cutlass_moe": "FlashInfer",
@@ -3427,6 +3733,7 @@ def _plot_table(csv_path, out_path):
         "deepgemm": "DeepGEMM",
         "deepgemm_bf16": "DeepGEMM",
         "megablocks": "MegaBlocks",
+        "fbgemm": "FBGEMM",
         "triton_kernels": "triton_kernels",
         "flashinfer_mm": "FlashInfer",
         "nvfp4_gemm": "nvfp4-gemm",

@@ -61,6 +61,7 @@ from .formats import (
     get_supported_act_fns,
     is_mx,
     is_per_expert_global,
+    is_rowwise,
     mx_scale_family,
     normalize_global_scale,
     per_token_activations,
@@ -218,7 +219,8 @@ def _validate_moe(
         matching = weight_format(gate_up_proj, gate_up_proj_scale) == weight_format(down_proj, down_proj_scale)
         if matching and not gate_up_is_mx:
             matching = (
-                weight_block_size(gate_up_proj, gate_up_proj_scale) == weight_block_size(down_proj, down_proj_scale)
+                is_rowwise(gate_up_proj, gate_up_proj_scale) == is_rowwise(down_proj, down_proj_scale)
+                and weight_block_size(gate_up_proj, gate_up_proj_scale) == weight_block_size(down_proj, down_proj_scale)
                 and gate_up_proj_scale.element_size() == down_proj_scale.element_size()
             )
     if not matching:
@@ -465,6 +467,7 @@ def moe_fused_grouped(
     simulate_unfused: bool = False,
     activation_format: str | None = None,
     gate: bool = True,
+    activation_scale_ub: float | None = None,
     gate_up_proj_pre_quant_scale: torch.Tensor | None = None,
     down_proj_pre_quant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -486,6 +489,7 @@ def moe_fused_grouped(
     callable applied on the host to the raw gate_up output; ``gate=False`` runs an ungated
     projection. Scales are affine or pre-swizzled (``SWIZZLE_32_4_4``, self-describing 5-D)
     — the swizzled layout is for the dot_scaled arm; weight-only chains take affine.
+    ``activation_scale_ub`` caps dynamic row-wise FP8 activations at both projections.
     ``*_proj_scale_exceptions``/``*_proj_scale_exception_offsets`` mark that projection's
     ``*_proj_scale_inv`` as a CSF-compressed NVFP4 fixed stream (``prepare_nvfp4_csf_scales``);
     the block decodes it, only the routed experts, before its GEMMs.
@@ -568,6 +572,7 @@ def moe_fused_grouped(
         # fmt is the resolved format; "bf16" (weight-only) leaves the GLU intermediate bf16,
         # no requant. So does static, whose epilogue has no calibrated scale to requant against.
         activation_format=fmt,
+        activation_scale_ub=activation_scale_ub,
         quantize_output=(
             fused and fmt != "bf16" and not static_act and not per_token and down_proj_pre_quant_scale is None
         ),
@@ -591,6 +596,7 @@ def moe_fused_grouped(
         bias=down_proj_bias,
         # weight-only: the intermediate is bf16 (As None) — the down goes weight-only too; a
         # quantized intermediate carries its format in its own dtypes.
+        activation_scale_ub=activation_scale_ub,
         activation_format=fmt if inter_scale is None else None,
         output_dtype=hidden_states.dtype,
         scatter_idx=scatter_idx,
@@ -636,6 +642,7 @@ def moe_fused_batched(
     simulate_unfused: bool = False,
     activation_format: str | None = None,
     gate: bool = True,
+    activation_scale_ub: float | None = None,
     gate_up_proj_pre_quant_scale: torch.Tensor | None = None,
     down_proj_pre_quant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -659,6 +666,7 @@ def moe_fused_batched(
     callable applied on the host to the raw gate_up output; ``gate=False`` runs an ungated
     projection. Scales are affine or pre-swizzled (``SWIZZLE_32_4_4``, self-describing 5-D)
     — the swizzled layout is for the dot_scaled arm; weight-only chains take affine.
+    ``activation_scale_ub`` caps dynamic row-wise FP8 activations at both projections.
     ``*_proj_scale_exceptions``/``*_proj_scale_exception_offsets`` mark that projection's
     ``*_proj_scale_inv`` as a CSF-compressed NVFP4 fixed stream (``prepare_nvfp4_csf_scales``);
     the block decodes it, only the routed experts, before its GEMMs."""
@@ -712,6 +720,7 @@ def moe_fused_batched(
         # (down inline-quants) stays the win there. Static keeps bf16 either way, its epilogue
         # having no calibrated scale to requant against.
         activation_format=fmt,
+        activation_scale_ub=activation_scale_ub,
         quantize_output=(
             fused
             and fmt != "bf16"
@@ -740,6 +749,7 @@ def moe_fused_batched(
         # weight-only / block-FP8: the intermediate is bf16 (As is None), so the down carries the
         # format and quantizes it, mirroring the unfused sibling; a quantized MX intermediate
         # carries its format in its own dtypes.
+        activation_scale_ub=activation_scale_ub,
         activation_format=fmt if inter_scale is None or fmt == "fp8" else None,
         output_dtype=hidden_states.dtype,
     )
@@ -785,6 +795,7 @@ def moe_unfused_grouped(
     swiglu_limit: float | None = None,
     activation_format: str | None = None,
     gate: bool = True,
+    activation_scale_ub: float | None = None,
     gate_up_proj_pre_quant_scale: torch.Tensor | None = None,
     down_proj_pre_quant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -801,6 +812,7 @@ def moe_unfused_grouped(
     callable applied on the host to the raw gate_up output; ``gate=False`` runs an ungated
     projection. Scales are affine or pre-swizzled (``SWIZZLE_32_4_4``, self-describing 5-D)
     — the swizzled layout is for the dot_scaled arm; weight-only chains take affine.
+    ``activation_scale_ub`` caps dynamic row-wise FP8 activations at both projections.
     ``*_proj_scale_exceptions``/``*_proj_scale_exception_offsets`` mark that projection's
     ``*_proj_scale_inv`` as a CSF-compressed NVFP4 fixed stream (``prepare_nvfp4_csf_scales``);
     the block decodes it, only the routed experts, before its GEMMs."""
@@ -849,6 +861,7 @@ def moe_unfused_grouped(
         gate=gate,
         act_fn=None,  # raw gate|up output, the GLU runs on the host
         activation_format=fmt,
+        activation_scale_ub=activation_scale_ub,
         output_dtype=hidden_states.dtype,
         gather_idx=gather_idx,
     )
@@ -866,6 +879,7 @@ def moe_unfused_grouped(
         expert_start=expert_start,
         bias=down_proj_bias,
         activation_format=fmt,
+        activation_scale_ub=activation_scale_ub,
         output_dtype=hidden_states.dtype,
         scatter_idx=scatter_idx,
     )
@@ -1090,6 +1104,7 @@ def moe_unfused_batched(
     swiglu_limit: float | None = None,
     activation_format: str | None = None,
     gate: bool = True,
+    activation_scale_ub: float | None = None,
     gate_up_proj_pre_quant_scale: torch.Tensor | None = None,
     down_proj_pre_quant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -1105,6 +1120,7 @@ def moe_unfused_batched(
     callable applied on the host to the raw gate_up output; ``gate=False`` runs an ungated
     projection. Scales are affine or pre-swizzled (``SWIZZLE_32_4_4``, self-describing 5-D)
     — the swizzled layout is for the dot_scaled arm; weight-only chains take affine.
+    ``activation_scale_ub`` caps dynamic row-wise FP8 activations at both projections.
     ``*_proj_scale_exceptions``/``*_proj_scale_exception_offsets`` mark that projection's
     ``*_proj_scale_inv`` as a CSF-compressed NVFP4 fixed stream (``prepare_nvfp4_csf_scales``);
     the block decodes it, only the routed experts, before its GEMMs."""
@@ -1142,6 +1158,7 @@ def moe_unfused_batched(
         gate=gate,
         act_fn=None,  # raw gate|up output, the GLU runs on the host
         activation_format=fmt,
+        activation_scale_ub=activation_scale_ub,
         output_dtype=hidden_states.dtype,
     )
     inter = _host_glu(gate_up_out, act_fn, swiglu_alpha, swiglu_limit, gate)
@@ -1157,6 +1174,7 @@ def moe_unfused_batched(
         expert_ids=expert_ids,
         bias=down_proj_bias,
         activation_format=fmt,
+        activation_scale_ub=activation_scale_ub,
         output_dtype=hidden_states.dtype,
     )
     return _torch_weighted_reduce(
