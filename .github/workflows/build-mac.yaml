@@ -376,7 +376,9 @@ jobs:
       - name: Install Metal toolchain
         run: xcodebuild -downloadComponent MetalToolchain
 
-      # On aarch64-darwin, ci-test selects Metal ahead of CPU.
+      # On aarch64-darwin, ci-test selects Metal ahead of CPU. Exported as a binary cache
+      # directory rather than nix-store --export, which drops signatures: sign-ci-test signs it
+      # in a job that runs no code from the PR, so the signing key never reaches PR code.
       - name: Build and export Metal ci-test
         id: export-closure
         shell: bash
@@ -386,7 +388,7 @@ jobs:
           CI_TEST_PATH=$(cd "$KERNEL" && nix build -L .#ci-test --no-link --print-out-paths)
           echo "ci-test-path=$CI_TEST_PATH" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/metal-ci"
-          nix-store --export $(nix-store -qR "$CI_TEST_PATH") | nix run nixpkgs#zstd -- -T0 > "$RUNNER_TEMP/metal-ci/ci-test-closure.nar.zst"
+          nix copy --to "file://$RUNNER_TEMP/metal-ci/cache?compression=zstd" "$CI_TEST_PATH"
           cp .github/scripts/require_mps.py "$RUNNER_TEMP/metal-ci/"
 
       - name: Upload Metal ci-test closure
@@ -397,21 +399,16 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # Execute the prebuilt test environment on a Mac with access to the Metal GPU.
-  # Wait for both builds so staging tests run after the kernel upload.
-  test-kernel-metal:
+  # Sign the ci-test closure for the Mac runners: their Nix daemon only lets the jobs (untrusted
+  # Nix users) import store paths signed by a key it trusts. Kept out of build-ci-test, which runs
+  # code from the PR with sudo, so that code never sees the key.
+  sign-ci-test:
     permissions: {}
-    needs: [setup, build-kernel, build-ci-test]
+    needs: [setup, build-ci-test]
     if: needs.setup.outputs.skip == 'false' && inputs.skip_build != true && (inputs.mode == 'pr' || inputs.mode == 'stage')
-    runs-on:
-      group: hfc-mac-mini-m1-16
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
     steps:
       - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-        with:
-          extra-conf: |
-            max-jobs = 1
-            cores = 2
 
       - name: Download Metal ci-test closure
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -419,11 +416,50 @@ jobs:
           name: metal-ci-test-closure
           path: ${{ runner.temp }}/metal-ci
 
+      - name: Sign Metal ci-test closure
+        working-directory: ${{ runner.temp }}/metal-ci
+        env:
+          NIX_SIGNING_KEY: ${{ secrets.METAL_CI_NIX_SIGNING_KEY }}
+          CI_TEST_PATH: ${{ needs.build-ci-test.outputs.ci-test-path }}
+        run: |
+          umask 077
+          printf '%s' "$NIX_SIGNING_KEY" > "$RUNNER_TEMP/signing-key"
+          nix store sign --store "file://$PWD/cache" --key-file "$RUNNER_TEMP/signing-key" \
+            --recursive "$CI_TEST_PATH"
+          rm -f "$RUNNER_TEMP/signing-key"
+
+      - name: Upload signed Metal ci-test closure
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: metal-ci-test-closure-signed
+          path: ${{ runner.temp }}/metal-ci/
+          retention-days: 1
+          if-no-files-found: error
+
+  # Execute the prebuilt test environment on a Mac with access to the Metal GPU.
+  # Wait for both builds so staging tests run after the kernel upload.
+  test-kernel-metal:
+    permissions: {}
+    needs: [setup, build-kernel, build-ci-test, sign-ci-test]
+    if: needs.setup.outputs.skip == 'false' && inputs.skip_build != true && (inputs.mode == 'pr' || inputs.mode == 'stage')
+    # Nix is installed on these hosts (nix-installer-action needs sudo, which jobs don't have).
+    # Each job gets the whole host and an emptied Nix store.
+    runs-on:
+      group: hfc-mac-mini-m1-16-whole
+    timeout-minutes: 60
+    steps:
+      - name: Download Metal ci-test closure
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: metal-ci-test-closure-signed
+          path: ${{ runner.temp }}/metal-ci
+
       - name: Import Metal ci-test closure
         working-directory: ${{ runner.temp }}/metal-ci
         shell: bash
-        run: |
-          nix run nixpkgs#zstd -- -d ci-test-closure.nar.zst -c | nix-store --import
+        env:
+          CI_TEST_PATH: ${{ needs.build-ci-test.outputs.ci-test-path }}
+        run: nix copy --from "file://$PWD/cache" "$CI_TEST_PATH"
 
       - name: Run Metal tests
         # ci-test invokes python -m pytest, which puts this directory on sys.path.
@@ -438,7 +474,7 @@ jobs:
   # Report the final build/test outcome as a commit status on the PR head SHA.
   report-status:
     if: always() && inputs.head_sha != ''
-    needs: [setup, build-kernel, build-ci-test, test-kernel-metal]
+    needs: [setup, build-kernel, build-ci-test, sign-ci-test, test-kernel-metal]
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -507,7 +543,7 @@ jobs:
   # flake.lock), never executed, because this job holds a Hub write token.
   emit-status-event:
     if: always() && inputs.skip_build != true && needs.setup.outputs.skip != 'true'
-    needs: [setup, build-kernel, build-ci-test, test-kernel-metal]
+    needs: [setup, build-kernel, build-ci-test, sign-ci-test, test-kernel-metal]
     continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
