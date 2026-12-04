@@ -287,18 +287,40 @@ jobs:
           ARCH: ${{ matrix.arch }}
           TORCH: ${{ inputs.torch }}
         run: |
+          set -o pipefail
           if [ "$BACKEND" = "tpu" ]; then
-            ( cd "$KERNEL" && nix build -L .#redistributable.torch-tpu && ls -l result/ )
+            TARGET=.#redistributable.torch-tpu
           elif [ -n "$TORCH" ]; then
-            DRV=$(cd "$KERNEL" && nix eval --raw ".#lib.$ARCH.filterBundle" \
+            TARGET=$(cd "$KERNEL" && nix eval --raw ".#lib.$ARCH.filterBundle" \
               --apply "f: (f (c: c.torchVersion == \"$TORCH\" && c.backend == \"$BACKEND\")).drvPath")
-            ( cd "$KERNEL" && nix build -L "$DRV^*" && ls -l result/ )
           elif [ "$MODE" = "pr" ]; then
-            ( cd "$KERNEL" && nix build -L ".#backendCi.$BACKEND" && ls -l result/ )
+            TARGET=".#backendCi.$BACKEND"
           else
-            ( cd "$KERNEL" && nix build -L ".#backendBundle.$BACKEND" && ls -l result/ )
+            TARGET=".#backendBundle.$BACKEND"
           fi
-          ( cd "$KERNEL" && cp -rL result build && rm result && chmod -R u+w build )
+          python3 .github/scripts/variant_report.py plan "$KERNEL" "$ARCH" "$TARGET" > "$RUNNER_TEMP/plan.json" || true
+          case "$TARGET" in *.drv) TARGET="$TARGET^*" ;; esac
+          ( cd "$KERNEL" && nix build -L "$TARGET" ) 2>&1 | tee "$RUNNER_TEMP/build.log"
+          ( cd "$KERNEL" && ls -l result/ && cp -rL result build && rm result && chmod -R u+w build )
+
+      - name: Report variants
+        if: always()
+        continue-on-error: true
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/variants"
+          python3 .github/scripts/variant_report.py finalize \
+            "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/build.log" "$ARCH" "$RUNNER_TEMP/variants/results.json"
+
+      - name: Upload variant results
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: variants-${{ matrix.backend }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/variants/results.json
+          if-no-files-found: ignore
 
       # Direct builds already contain the variant directory, but lack the bundle card.
       - name: Fill TPU kernel card
@@ -840,6 +862,25 @@ jobs:
     env:
       REPORT_HUB_UPLOAD: ${{ needs.build-kernel.result == 'success' && inputs.bot_comment_id != '' && inputs.mode != 'pr' && inputs.upload != false }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        continue-on-error: true
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-src
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        continue-on-error: true
+        with:
+          pattern: variants-*
+          path: variants
+
+      - name: Summarize variants
+        id: variants
+        continue-on-error: true
+        run: python3 workflow-src/.github/scripts/variant_report.py aggregate variants
+
       - name: Set commit status
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -847,6 +888,7 @@ jobs:
           HEAD_SHA: ${{ inputs.head_sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           STATUS_CONTEXT: ${{ github.workflow }} / ${{ inputs.kernel_name }}
+          VARIANTS: ${{ steps.variants.outputs.description }}
         run: |
           BUILD="${{ needs.build-kernel.result }}"
 
@@ -862,6 +904,10 @@ jobs:
           else
             STATE="error"
             DESC="Build or tests did not complete"
+          fi
+          if [ -n "$VARIANTS" ]; then
+            DESC="${DESC}: ${VARIANTS}"
+            DESC="${DESC:0:140}"
           fi
 
           gh api "repos/$REPO/statuses/$HEAD_SHA" \
