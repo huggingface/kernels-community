@@ -422,6 +422,11 @@ jobs:
           NIX_SIGNING_KEY: ${{ secrets.METAL_CI_NIX_SIGNING_KEY }}
           CI_TEST_PATH: ${{ needs.build-ci-test.outputs.ci-test-path }}
         run: |
+          # The path comes from build-ci-test, which runs PR code: only a store path, never options.
+          [[ "$CI_TEST_PATH" =~ ^/nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+$ ]] || {
+            echo "Invalid ci-test path: $CI_TEST_PATH"
+            exit 1
+          }
           umask 077
           printf '%s' "$NIX_SIGNING_KEY" > "$RUNNER_TEMP/signing-key"
           nix store sign --store "file://$PWD/cache" --key-file "$RUNNER_TEMP/signing-key" \
