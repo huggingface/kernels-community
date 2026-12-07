@@ -600,9 +600,14 @@ void kc_launch(sycl::queue& queue, const chunk_prefill_args_t& args) {
           queue, args);
     }
   }
+  // Each WG of a sliding window reads window + tile rows of K, so the
+  // window runs on the smallest causal tile instead of the 512-row one.
+  if constexpr (Local && Mid::enabled) {
+    return kc_launch_shapes<Mid, T, Paged, Causal, Local, LSE>(queue, args);
+  }
   kc_launch_shapes<
-      chunk_policy_dispatch_shapes<Policy, Causal>, T, Paged, Causal, Local,
-      LSE>(queue, args);
+      chunk_policy_dispatch_shapes<Policy, Causal || Local>, T, Paged, Causal,
+      Local, LSE>(queue, args);
 }
 
 template <typename Policy, typename T, bool Paged>

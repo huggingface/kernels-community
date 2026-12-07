@@ -365,8 +365,10 @@ class XeFMHAFwdKernel {
       // Per-element causal / local / remainder masking inside the mainloop
       // handles the widened range safely for SGs that didn't need it.
       // The Xe3 causal-only kernel bounds each subgroup by its own rows
-      // instead: it stops and masks at its own diagonal.
-      constexpr bool kSgCausal = kXe3Mainloop && CausalMask && !LocalMask;
+      // instead: it stops and masks at its own diagonal. 32-subgroup tiles
+      // (head 192/512) keep the shared bounds.
+      constexpr bool kSgCausal =
+          kXe3Mainloop && CausalMask && !LocalMask && SGPerWG::value < 32;
       auto wg = sycl::ext::oneapi::this_work_item::get_work_group<3>();
       const int k_block0 =
           LocalMask
