@@ -59,6 +59,18 @@ struct chunk_policy_head128 {
   using ShapePV_Causal = Shape<_256, _64, _64>;
   using ShapeOut_Causal = Shape<_256, _128>;
   using SubgroupLayoutQK_Causal = Layout<Shape<_16, _1, _1>>;
+
+  // Causal tiles picked per launch by causal_tile_rows(): 128 rows.
+  using ShapeQK_CausalMidQ = Shape<_128, _64, _64>;
+  using ShapePV_CausalMidQ = Shape<_128, _64, _64>;
+  using ShapeOut_CausalMidQ = Shape<_128, _128>;
+  using SubgroupLayoutQK_CausalMidQ = Layout<Shape<_8, _1, _1>>;
+
+  // 64 rows of 8 subgroups x 8 rows on 32-key K tiles.
+  using ShapeQK_CausalSmallQ = Shape<_64, _32, _64>;
+  using ShapePV_CausalSmallQ = Shape<_64, _64, _32>;
+  using ShapeOut_CausalSmallQ = Shape<_64, _128>;
+  using SubgroupLayoutQK_CausalSmallQ = Layout<Shape<_8, _1, _1>>;
 };
 
 struct chunk_policy_head256 {
@@ -169,6 +181,55 @@ struct chunk_policy_dispatch_shapes<
   using ShapeOut = typename Policy::ShapeOut_Causal;
   using SubgroupLayoutQK = typename Policy::SubgroupLayoutQK_Causal;
 };
+
+// 128-row causal tile, if the policy defines one (with a 64-row one).
+template <typename Policy, typename = void>
+struct chunk_policy_mid_q_shapes {
+  static constexpr bool enabled = false;
+};
+
+template <typename Policy>
+struct chunk_policy_mid_q_shapes<
+    Policy,
+    cute::void_t<typename Policy::ShapeQK_CausalMidQ>> {
+  static constexpr bool enabled = true;
+  using ShapeQK = typename Policy::ShapeQK_CausalMidQ;
+  using ShapePV = typename Policy::ShapePV_CausalMidQ;
+  using ShapeOut = typename Policy::ShapeOut_CausalMidQ;
+  using SubgroupLayoutQK = typename Policy::SubgroupLayoutQK_CausalMidQ;
+};
+
+template <typename Policy>
+struct chunk_policy_small_q_shapes {
+  using ShapeQK = typename Policy::ShapeQK_CausalSmallQ;
+  using ShapePV = typename Policy::ShapePV_CausalSmallQ;
+  using ShapeOut = typename Policy::ShapeOut_CausalSmallQ;
+  using SubgroupLayoutQK = typename Policy::SubgroupLayoutQK_CausalSmallQ;
+};
+
+// Q rows of the hd128 causal tile.
+inline int causal_tile_rows(const chunk_prefill_args_t& args, int sg_per_wg) {
+  int const q = args.max_queries;
+  int64_t const cache = cute::max(args.max_keys - q, 0);
+  // 16-bit K and V bytes of the batch.
+  int64_t const kv_bytes = int64_t(args.batch_size) * args.max_keys *
+                           args.num_heads_k * args.head_size * 4;
+  // 256 rows halve K/V reads: long prompts / caches, 64 MB+ of MHA-like K/V.
+  if (q > 8192 || (q >= 256 && cache >= 4ll * q) ||
+      (q >= 1024 && args.num_heads_q < 4 * args.num_heads_k &&
+       kv_bytes >= (int64_t(64) << 20)))
+    return 256;
+  int64_t const cores =
+      cutlass::KernelHardwareInfo::query_device_multiprocessor_count();
+  constexpr int kSGsPerCore = 8 * 8 * 256 / FLASH_XPU_GRF_SIZE;
+  int64_t const wave = cores * kSGsPerCore / sg_per_wg;
+  int64_t const wgs =
+      int64_t(args.batch_size) * args.num_heads_q * cute::ceil_div(q, 128);
+  // 64 rows for little-cache prompts that are tiny or under one wave.
+  if (args.max_keys <= 2 * q && (q <= 32 || (q <= 384 && wgs < wave)))
+    return 64;
+  return 128;
+}
 
 template <class FMHAKernel, bool isVarLen>
 struct KernelLauncher {
@@ -424,12 +485,19 @@ struct FMHAConfig {
         TensorO,
         GmemTiledCopyO>;
 
+    // Block-table look-ahead: tiles of 8+ subgroups x 16+ query rows.
+    constexpr int kSGsQK = cute::size(SubgroupLayoutQK{});
+    constexpr bool kPageLookaheadTile =
+        kSGsQK >= 8 && get<0>(TileShapeQK{}) / kSGsQK >= 16;
+
     using FMHAKernel = cutlass::fmha::kernel::XeFMHAFwdKernel<
         ProblemShapeType,
         CollectiveMainloop,
         CollectiveEpilogue,
         Scheduler,
-        SoftmaxLSE>;
+        SoftmaxLSE,
+        false,
+        kPageLookaheadTile>;
 
     // K/V taller than one 2D block-load surface needs the sub-surface variant.
     if constexpr (Paged) {
@@ -442,6 +510,37 @@ struct FMHAConfig {
             SoftmaxLSE,
             true>;
         KernelLauncher<LargeSurfaceKernel, VarLen> launcher;
+        launcher.run(queue, args, hw_info);
+        return;
+      }
+    }
+
+    // In-loop read for single-tile K/V and for K/V too long or wide for L3.
+    if constexpr (FMHAKernel::PageLookahead) {
+      // K and V bytes of the longest sequence; 8K keys x 40 hd128 heads fit.
+      int64_t const kv_bytes = int64_t(args.max_keys) * args.num_heads_k *
+                               args.head_size * 2 * sizeof(ElementK);
+      bool in_loop = args.max_keys <= get<1>(TileShapeQK{}) ||
+                     args.max_keys > 16384 ||
+                     kv_bytes > (int64_t(160) << 20);
+      // 16-key tiles on up to 8 subgroups need over one work-group per core.
+      if constexpr (get<1>(TileShapeQK{}) <= 16 && kSGsQK <= 8) {
+        int64_t const wgs =
+            int64_t(args.batch_size) * args.num_heads_q *
+            cute::ceil_div(args.max_queries, int(get<0>(TileShapeQK{})));
+        in_loop = in_loop || wgs <= cutlass::KernelHardwareInfo::
+                                        query_device_multiprocessor_count();
+      }
+      if (in_loop) {
+        using InLoopPageKernel = cutlass::fmha::kernel::XeFMHAFwdKernel<
+            ProblemShapeType,
+            CollectiveMainloop,
+            CollectiveEpilogue,
+            Scheduler,
+            SoftmaxLSE,
+            false,
+            false>;
+        KernelLauncher<InLoopPageKernel, VarLen> launcher;
         launcher.run(queue, args, hw_info);
         return;
       }
@@ -464,10 +563,9 @@ struct FMHAConfig {
 // kc entry: half/bf16 only (no fp8 K/V), Sink off. Mirrors vllm-xpu-kernels'
 // policy_dispatch_impl (causal-specific tile shapes) and
 // cutlass_chunk_prefill_impl.
-template <typename Policy, typename T, bool Paged, bool Causal, bool Local,
+template <typename S, typename T, bool Paged, bool Causal, bool Local,
           bool LSE>
-void kc_launch(sycl::queue& queue, const chunk_prefill_args_t& args) {
-  using S = chunk_policy_dispatch_shapes<Policy, Causal>;
+void kc_launch_shapes(sycl::queue& queue, const chunk_prefill_args_t& args) {
   FMHAConfig<
       typename S::ShapeQK,
       typename S::ShapePV,
@@ -484,6 +582,27 @@ void kc_launch(sycl::queue& queue, const chunk_prefill_args_t& args) {
       T,
       T,
       T>::kernel_dispatch(queue, args);
+}
+
+template <typename Policy, typename T, bool Paged, bool Causal, bool Local,
+          bool LSE>
+void kc_launch(sycl::queue& queue, const chunk_prefill_args_t& args) {
+  using Mid = chunk_policy_mid_q_shapes<Policy>;
+  if constexpr (Causal && !Local && Mid::enabled) {
+    int const rows = causal_tile_rows(
+        args, cute::size(typename Mid::SubgroupLayoutQK{}));
+    if (rows == 128) {
+      return kc_launch_shapes<Mid, T, Paged, Causal, Local, LSE>(queue, args);
+    }
+    if (rows == 64) {
+      return kc_launch_shapes<
+          chunk_policy_small_q_shapes<Policy>, T, Paged, Causal, Local, LSE>(
+          queue, args);
+    }
+  }
+  kc_launch_shapes<
+      chunk_policy_dispatch_shapes<Policy, Causal>, T, Paged, Causal, Local,
+      LSE>(queue, args);
 }
 
 template <typename Policy, typename T, bool Paged>

@@ -72,7 +72,8 @@ template <
     class CollectiveEpilogue_,
     class TileScheduler_,
     bool SoftmaxLSE_ = false,
-    bool LargeSurface_ = false>
+    bool LargeSurface_ = false,
+    bool PageLookahead_ = true>
 class XeFMHAFwdKernel {
  public:
   //
@@ -130,6 +131,17 @@ class XeFMHAFwdKernel {
   static constexpr bool LargeSurface = LargeSurface_;
   static_assert(
       !LargeSurface || PagedKV, "LargeSurface only applies to paged K/V");
+#if FLASH_XPU_SPLITKV_TARGET_ARCH >= 35
+  // Xe3: subgroups run their K loops without workgroup barriers, and the
+  // paged block table can be read a K tile ahead (16-bit K/V).
+  static constexpr bool kXe3Mainloop = true;
+  static constexpr bool PageLookahead = PageLookahead_ && PagedKV &&
+                                        !CollectiveMainloop::Fp8KV &&
+                                        !LargeSurface;
+#else
+  static constexpr bool kXe3Mainloop = false;
+  static constexpr bool PageLookahead = false;
+#endif
   using ElementSink = typename CollectiveEpilogue::ElementSink;
 
   // Kernel level shared memory storage
@@ -338,7 +350,7 @@ class XeFMHAFwdKernel {
                     1
               : 0;
 
-      // The mainloop wraps each K iteration in a workgroup-scoped barrier
+      // The Xe2 mainloop wraps each K iteration in a workgroup-scoped barrier
       // pair, so every subgroup in the workgroup must execute the same
       // K-loop trip count. Reduce the per-SG bounds across the WG:
       //   k_block0        = min across WG (start no later than any SG)
@@ -352,22 +364,41 @@ class XeFMHAFwdKernel {
       //                                         than any SG needs it on)
       // Per-element causal / local / remainder masking inside the mainloop
       // handles the widened range safely for SGs that didn't need it.
+      // The Xe3 causal-only kernel bounds each subgroup by its own rows
+      // instead: it stops and masks at its own diagonal.
+      constexpr bool kSgCausal = kXe3Mainloop && CausalMask && !LocalMask;
       auto wg = sycl::ext::oneapi::this_work_item::get_work_group<3>();
       const int k_block0 =
           LocalMask
               ? sycl::reduce_over_group(wg, sg_k_block0, sycl::minimum<int>{})
               : 0;
-      const int k_blocks =
-          (CausalMask || LocalMask)
-              ? sycl::reduce_over_group(wg, sg_k_blocks, sycl::maximum<int>{})
-              : sg_k_blocks;
+      int k_blocks = sg_k_blocks;
+      int k_blocks_causal = 0;
+      [[maybe_unused]] bool join_sgs = false;
+      if constexpr (kSgCausal) {
+        // The work-group's K range ends at its last subgroup's diagonal.
+        int const last_coord = cute::min(
+            seq_len_qo,
+            blk_q * get<0>(TileShapeQK{}) + get<0>(TileShapeQK{}) - q_sg_tile);
+        int const wg_k_blocks = cute::ceil_div(
+            cute::min(seq_len_kv, full_tile_offset + last_coord + q_sg_tile),
+            get<1>(TileShapeQK{}));
+        // Over 8K keys the subgroups leave together (end of tile).
+        join_sgs = wg_k_blocks * get<1>(TileShapeQK{}) > 8192;
+        k_blocks_causal = sg_k_blocks_causal;
+      } else {
+        if constexpr (CausalMask || LocalMask) {
+          k_blocks =
+              sycl::reduce_over_group(wg, sg_k_blocks, sycl::maximum<int>{});
+        }
+        if constexpr (CausalMask) {
+          k_blocks_causal = sycl::reduce_over_group(
+              wg, sg_k_blocks_causal, sycl::minimum<int>{});
+        }
+      }
       const int seq_len = LocalMask ? sycl::reduce_over_group(
                                           wg, sg_seq_len, sycl::maximum<int>{})
                                     : sg_seq_len;
-      const int k_blocks_causal =
-          CausalMask ? sycl::reduce_over_group(
-                           wg, sg_k_blocks_causal, sycl::minimum<int>{})
-                     : 0;
       const int k_block_local_l_safe =
           LocalMask ? sycl::reduce_over_group(
                           wg, sg_k_block_local_l_safe, sycl::maximum<int>{})
@@ -445,7 +476,11 @@ class XeFMHAFwdKernel {
       // Main loop
       int l_coord = is_var_len ? 0 : idx_b;
       CollectiveMainloop mainloop(params.mainloop, shared_storage.mainloop);
+#if FLASH_XPU_SPLITKV_TARGET_ARCH >= 35
+      mainloop.template operator()<LargeSurface, PageLookahead>(
+#else
       mainloop.template operator()<LargeSurface>(
+#endif
           Q(_, _, head_q, l_coord),
           K(_, _, head, l_coord),
           V(_, _, head, l_coord),
@@ -537,6 +572,13 @@ class XeFMHAFwdKernel {
             blk_qv,
             static_cast<ElementSink>(0),
             thr_id);
+      }
+      // Long K ranges: keep the streams of the next work-groups in step.
+      if constexpr (kSgCausal) {
+        if (join_sgs) {
+          barrier_arrive(ScopeWorkgroup);
+          barrier_wait(ScopeWorkgroup);
+        }
       }
     }
   }

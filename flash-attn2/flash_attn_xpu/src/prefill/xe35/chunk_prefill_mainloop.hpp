@@ -375,6 +375,35 @@ CUTLASS_DEVICE void reorder_to_P_fp8(FragS& tSrS, FragP& tArP) {
   }
 }
 
+// S -> P operand; Native converts to bf16 P with round-to-nearest-even.
+template <bool Native, class FragS, class FragP>
+CUTLASS_DEVICE void reorder_to_P(FragS const& tSrS, FragP& tArP) {
+  using ElementS = cute::remove_cvref_t<decltype(tSrS(0))>;
+  using ElementP = cute::remove_cvref_t<decltype(tArP(0))>;
+  auto p_sl0 = cute::detail::subbyte_sg_tv_swizzle<ElementS>(
+      project_strides(tSrS.tv_layout()));
+  auto p_dl0 = cute::detail::subbyte_sg_tv_swizzle<ElementP>(
+      project_strides(tArP.tv_layout()));
+  using PReorderLayout =
+      decltype(coalesce(composition(right_inverse(p_dl0), p_sl0)));
+  constexpr auto kKind = cute::classify_xe_reorder<
+      32 / cute::sizeof_bits_v<ElementS>,
+      32 / cute::sizeof_bits_v<ElementP>,
+      PReorderLayout>();
+  constexpr bool kFloatToBf16 = std::is_same_v<ElementS, float> &&
+                                std::is_same_v<ElementP, cutlass::bfloat16_t>;
+  if constexpr (Native && kFloatToBf16 && kKind == cute::ReorderKind::UU) {
+    cute::reorder_impl(
+        cute::Universal_Reorder_UU<ElementS, ElementP>{},
+        tSrS,
+        tArP,
+        p_sl0,
+        p_dl0);
+  } else {
+    reorder(tSrS, tArP);
+  }
+}
+
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <
@@ -604,7 +633,55 @@ struct FMHAFwdMainloop<
     return block_idx * page_stride_tiles + tile_in_page;
   }
 
-  template <bool has_large_surface, typename QVCoord>
+  // Walks consecutive KV tiles of one sequence without a divide or branch.
+  struct PagedTileWalker {
+    int const* page_table;  // this sequence's block-table row
+    int page;               // logical page of the next tile
+    int tile;               // tile within that page
+    int last_page;          // max_pages_per_seq - 1
+    int tiles_per_page;
+    int page_stride_tiles;  // physical page stride in KV tiles
+
+    CUTLASS_DEVICE int next() {
+      // Clamp to the row: tiles past the sequence are only prefetched.
+      int const block_idx = page_table[cute::min(page, last_page)];
+      int const idx = block_idx * page_stride_tiles + tile;
+      bool const wrap = tile + 1 == tiles_per_page;
+      tile = wrap ? 0 : tile + 1;
+      page = wrap ? page + 1 : page;
+      return idx;
+    }
+  };
+
+  // Walker positioned at KV tile K of batch idx_b.
+  CUTLASS_DEVICE PagedTileWalker paged_tile_walker(int K, int idx_b) const {
+    constexpr int kv_tile = get<1>(TileShapeQK{});
+    // At least one tile per page keeps pages smaller than the tile in bounds.
+    int const tiles_per_page = cute::max(params.page_size / kv_tile, 1);
+    int page, tile;
+    // Shift/mask for power-of-two tiles_per_page, else one divide.
+    if ((tiles_per_page & (tiles_per_page - 1)) == 0) {
+      unsigned const shift = static_cast<unsigned>(
+          __builtin_ctz(static_cast<unsigned>(tiles_per_page)));
+      page = K >> shift;
+      tile = K & (tiles_per_page - 1);
+    } else {
+      page = K / tiles_per_page;
+      tile = K - page * tiles_per_page;
+    }
+    return PagedTileWalker{
+        params.ptr_page_table + idx_b * params.max_pages_per_seq,
+        page,
+        tile,
+        params.max_pages_per_seq - 1,
+        tiles_per_page,
+        params.page_stride_elements / kv_tile};
+  }
+
+  template <
+      bool has_large_surface,
+      bool PageLookahead = false,  // read the block table a K tile ahead
+      typename QVCoord>
   CUTLASS_DEVICE void operator()(
       TensorQ2D const& Q_2D,    // (q,d)
       TensorK2D const& K_2D,    // (k,d)
@@ -778,10 +855,19 @@ struct FMHAFwdMainloop<
     int row_base = get<0>(blk_qv) * get<0>(TileShapeQK{}) +
                    (thr_id / intel::sg_size) * sg_tile_q;
 
-    // PagedKV
+    // PagedKV. kPageLookahead reads the block table one K tile ahead.
     constexpr int kv_stride = get<1>(TileShapeQK{});
+    constexpr bool kPageLookahead =
+        PagedKV && !Fp8KV && !has_large_surface && PageLookahead;
+    // Native bf16 P conversion: look-ahead kernels on K tiles of 64+ keys.
+    constexpr bool kNativeP = kPageLookahead && kv_stride >= 64;
     int page_idx, next_page_idx = blk_k0, page_offset = kv_stride;
-    if constexpr (PagedKV) {
+    [[maybe_unused]] int next2_page_idx = 0;
+    [[maybe_unused]] PagedTileWalker page_walk{};
+    if constexpr (kPageLookahead) {
+      page_walk = paged_tile_walker(blk_k0, idx_b);
+      next_page_idx = page_walk.next();
+    } else if constexpr (PagedKV) {
       next_page_idx = get_paged_idx(blk_k0, idx_b);
     }
 
@@ -831,6 +917,9 @@ struct FMHAFwdMainloop<
       prefetch_with_payloads(prefetch_k, prepared_pk, shape(pKgK(_, _, _, 0)));
       prefetch_with_payloads(prefetch_v, prepared_pv, shape(pVgV(_, _, _, 0)));
     }
+    if constexpr (kPageLookahead) {
+      next2_page_idx = page_walk.next();
+    }
 
     clear(tArA);
     fill(tA_max, cutlass::platform::numeric_limits<ElementA>::lowest());
@@ -867,7 +956,11 @@ struct FMHAFwdMainloop<
       page_idx = next_page_idx;
       next_page_idx = K + 1;
       // next paged_idx
-      if constexpr (PagedKV) {
+      if constexpr (kPageLookahead) {
+        next_page_idx = next2_page_idx;
+        next2_page_idx = page_walk.next();
+        page_offset = (next_page_idx - page_idx) * kv_stride;
+      } else if constexpr (PagedKV) {
         next_page_idx = get_paged_idx(next_page_idx, idx_b);
         page_offset = (next_page_idx - page_idx) * kv_stride;
       }
@@ -994,7 +1087,7 @@ struct FMHAFwdMainloop<
       constexpr bool kSumDivVT = (kSumSize % VTiles == 0);
       constexpr int kSumPerVT = kSumDivVT ? (kSumSize / VTiles) : 0;
 
-      reorder(tSrS, tArP);
+      reorder_to_P<kNativeP>(tSrS, tArP);
 
       /* GEMM 2: A += P * V, split in v dimension.
        * VV=0 pre-loaded before softmax; VV>0 loaded inline. */
