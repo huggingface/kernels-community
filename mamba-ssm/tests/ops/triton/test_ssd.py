@@ -1,3 +1,4 @@
+import ctypes
 import math
 
 import kernels
@@ -16,6 +17,8 @@ repeat = einops.repeat
 
 chunk_state = mamba_ssm.ops.triton.ssd_chunk_state.chunk_state
 _chunk_cumsum_fwd = mamba_ssm.ops.triton.ssd_chunk_state._chunk_cumsum_fwd
+_chunk_cumsum_bwd = mamba_ssm.ops.triton.ssd_chunk_state._chunk_cumsum_bwd
+_chunk_cumsum_bwd_kernel = mamba_ssm.ops.triton.ssd_chunk_state._chunk_cumsum_bwd_kernel
 _chunk_state_fwd = mamba_ssm.ops.triton.ssd_chunk_state._chunk_state_fwd
 chunk_state_varlen = mamba_ssm.ops.triton.ssd_chunk_state.chunk_state_varlen
 _state_passing_fwd = mamba_ssm.ops.triton.ssd_state_passing._state_passing_fwd
@@ -105,3 +108,28 @@ def test_dD_head_split_across_blocks(block_size_n, monkeypatch):
     dout = torch.randn_like(out)
     out.backward(dout)
     torch.testing.assert_close(D.grad, (dout * x).sum(dim=(0, 1, 3)), rtol=1e-4, atol=1e-3)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("chunk_size", [64, 128, 256])
+@pytest.mark.skipif(torch.version.hip is not None, reason="reads the stack limit through the CUDA driver API")
+def test_chunk_cumsum_bwd_autotune_keeps_stack_limit(chunk_size, dtype, monkeypatch):
+    # A config that spills registers raises the CUDA per-thread stack limit, which is reserved for every resident
+    # thread and never lowered (~1 GB on an H100). Autotuning launches every config, so none of them may spill.
+    cuda = ctypes.CDLL("libcuda.so.1")
+    CU_LIMIT_STACK_SIZE = 0
+    monkeypatch.setattr(_chunk_cumsum_bwd_kernel, "cache", {})
+    device = "cuda"
+    batch, seqlen, nheads = 2, 512, 4
+    ddA = torch.randn(batch, nheads, seqlen // chunk_size, chunk_size, device=device)
+    ddt_out = torch.randn_like(ddA)
+    dt = torch.randn(batch, seqlen, nheads, device=device, dtype=dtype)
+    A = -torch.rand(nheads, device=device)
+    dt_bias = torch.randn(nheads, device=device)
+    torch.cuda.synchronize()
+    assert cuda.cuCtxSetLimit(CU_LIMIT_STACK_SIZE, ctypes.c_size_t(1024)) == 0
+    _chunk_cumsum_bwd(ddA, ddt_out, dt, A, dt_bias=dt_bias, dt_softplus=True)
+    torch.cuda.synchronize()
+    limit = ctypes.c_size_t()
+    assert cuda.cuCtxGetLimit(ctypes.byref(limit), CU_LIMIT_STACK_SIZE) == 0
+    assert limit.value == 1024
