@@ -235,9 +235,9 @@ jobs:
             echo "TPU support is build-only: hardware tests are not run and test closures are not uploaded." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # Experimental: pr/stage builds are incremental when the kernel's kernel-builder pin supports it; release never is.
+      # Experimental: pr builds are incremental when the kernel's kernel-builder pin supports it.
       - name: Check incremental build support
-        if: steps.validate.outputs.skip == 'false' && steps.matrix.outputs.empty != 'true' && (inputs.mode == 'pr' || inputs.mode == 'stage') && inputs.torch == ''
+        if: steps.validate.outputs.skip == 'false' && steps.matrix.outputs.empty != 'true' && inputs.mode == 'pr' && inputs.torch == ''
         id: incremental
         env:
           KERNEL: ${{ steps.validate.outputs.kernel }}
@@ -306,6 +306,8 @@ jobs:
       - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
         with:
           name: huggingface
+          # Push incremental compilation units so later builds can reuse them.
+          authToken: ${{ env.INCREMENTAL == 'true' && secrets.CACHIX_AUTH_TOKEN || '' }}
         env:
           USER: runner
 
