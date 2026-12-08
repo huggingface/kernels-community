@@ -96,6 +96,7 @@ jobs:
       config: ${{ steps.validate.outputs.config }}
       matrix: ${{ steps.matrix.outputs.matrix }}
       tpu-kernel: ${{ steps.matrix.outputs.tpu-kernel }}
+      incremental: ${{ steps.incremental.outputs.enabled }}
     steps:
       # Reject kernel names outside the safe charset before any step uses them.
       # Accepts e.g.: flash-attn3, rejects: $(myevilcommand).
@@ -234,6 +235,18 @@ jobs:
             echo "TPU support is build-only: hardware tests are not run and test closures are not uploaded." >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # Experimental: pr/stage builds are incremental when the kernel's kernel-builder pin supports it; release never is.
+      - name: Check incremental build support
+        if: steps.validate.outputs.skip == 'false' && steps.matrix.outputs.empty != 'true' && (inputs.mode == 'pr' || inputs.mode == 'stage') && inputs.torch == ''
+        id: incremental
+        env:
+          KERNEL: ${{ steps.validate.outputs.kernel }}
+        run: |
+          if (cd "$KERNEL" && nix eval .#incremental --apply 'x: true' --system x86_64-linux) > /dev/null 2>&1; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Building incrementally (experimental) for cpu/cuda/rocm." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   # Compile the kernel for each (backend, arch) pair; release mode also uploads to the Hub.
   build-kernel:
     needs: setup
@@ -250,6 +263,8 @@ jobs:
       contents: read
       statuses: write
       id-token: write
+    env:
+      INCREMENTAL: ${{ needs.setup.outputs.incremental == 'true' && contains(fromJSON('["cpu","cuda","rocm"]'), matrix.backend) }}
     steps:
       # When building for a PR, check out the PR head; otherwise use default branch.
       - name: Checkout PR branch
@@ -264,13 +279,30 @@ jobs:
 
       # Nix toolchain + binary cache setup (uses matrix-specific concurrency limits).
       - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        if: env.INCREMENTAL != 'true'
         with:
           extra-conf: |
             max-jobs = ${{ matrix.max_jobs }}
             cores = ${{ matrix.cores }}
             sandbox-fallback = false
+      # Incremental builds need Nix >= 2.36 for client and daemon, which Determinate Nix does not ship yet.
+      - uses: NixOS/nix-installer-action@525a109640dd0e2661aece85cabc342927c86c4e # v1.1.0
+        if: env.INCREMENTAL == 'true'
+        with:
+          installer-version: 2.36.0
+          extra-conf: |
+            experimental-features = nix-command flakes ca-derivations dynamic-derivations recursive-nix
+            max-jobs = ${{ matrix.max_jobs }}
+            cores = ${{ matrix.cores }}
+            sandbox-fallback = false
       - name: Nix info
+        if: env.INCREMENTAL != 'true'
         run: nix-shell -p nix-info --run "nix-info -m"
+      - name: Nix info (incremental)
+        if: env.INCREMENTAL == 'true'
+        run: |
+          nix --version | grep -F "nix (Nix) 2.36."
+          nix config show experimental-features
       - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
         with:
           name: huggingface
@@ -287,6 +319,10 @@ jobs:
           ARCH: ${{ matrix.arch }}
           TORCH: ${{ inputs.torch }}
         run: |
+          PREFIX=""
+          if [ "$INCREMENTAL" = "true" ]; then
+            PREFIX="incremental."
+          fi
           if [ "$BACKEND" = "tpu" ]; then
             ( cd "$KERNEL" && nix build -L .#redistributable.torch-tpu && ls -l result/ )
           elif [ -n "$TORCH" ]; then
@@ -294,9 +330,9 @@ jobs:
               --apply "f: (f (c: c.torchVersion == \"$TORCH\" && c.backend == \"$BACKEND\")).drvPath")
             ( cd "$KERNEL" && nix build -L "$DRV^*" && ls -l result/ )
           elif [ "$MODE" = "pr" ]; then
-            ( cd "$KERNEL" && nix build -L ".#backendCi.$BACKEND" && ls -l result/ )
+            ( cd "$KERNEL" && nix build -L ".#${PREFIX}backendCi.$BACKEND" && ls -l result/ )
           else
-            ( cd "$KERNEL" && nix build -L ".#backendBundle.$BACKEND" && ls -l result/ )
+            ( cd "$KERNEL" && nix build -L ".#${PREFIX}backendBundle.$BACKEND" && ls -l result/ )
           fi
           ( cd "$KERNEL" && cp -rL result build && rm result && chmod -R u+w build )
 
