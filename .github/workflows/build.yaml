@@ -96,7 +96,6 @@ jobs:
       config: ${{ steps.validate.outputs.config }}
       matrix: ${{ steps.matrix.outputs.matrix }}
       tpu-kernel: ${{ steps.matrix.outputs.tpu-kernel }}
-      incremental: ${{ steps.incremental.outputs.enabled }}
     steps:
       # Reject kernel names outside the safe charset before any step uses them.
       # Accepts e.g.: flash-attn3, rejects: $(myevilcommand).
@@ -195,12 +194,28 @@ jobs:
             exit 1
           fi
 
+      # Experimental: pr builds are incremental when the kernel's kernel-builder pin supports it.
+      - name: Check incremental build support
+        if: steps.validate.outputs.skip == 'false' && inputs.mode == 'pr' && inputs.torch == ''
+        id: incremental
+        env:
+          KERNEL: ${{ steps.validate.outputs.kernel }}
+        run: |
+          if (cd "$KERNEL" && nix eval .#incremental --apply 'x: true' --system x86_64-linux) > /dev/null 2>&1; then
+            KERNEL_BUILDER=$(cd "$KERNEL" && nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.kernel-builder.outPath')
+            echo "kernel-builder=$KERNEL_BUILDER" >> "$GITHUB_OUTPUT"
+            echo "Building incrementally (experimental) for cpu/cuda/rocm/xpu." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       # PR mode uses backendCi (lighter, faster); release uses backendBundle (all variants).
+      # The matrix marks incremental entries and sizes their max_jobs/cores.
       - name: Generate build matrix
         if: steps.validate.outputs.skip == 'false'
         id: matrix
         env:
           KERNEL: ${{ steps.validate.outputs.kernel }}
+          BUILD_TOML: ${{ steps.validate.outputs.config }}/build.toml
+          KERNEL_BUILDER: ${{ steps.incremental.outputs.kernel-builder }}
           MODE: ${{ inputs.mode }}
           BACKENDS_FILTER: ${{ inputs.backends }}
           TORCH: ${{ inputs.torch }}
@@ -235,18 +250,6 @@ jobs:
             echo "TPU support is build-only: hardware tests are not run and test closures are not uploaded." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # Experimental: pr builds are incremental when the kernel's kernel-builder pin supports it.
-      - name: Check incremental build support
-        if: steps.validate.outputs.skip == 'false' && steps.matrix.outputs.empty != 'true' && inputs.mode == 'pr' && inputs.torch == ''
-        id: incremental
-        env:
-          KERNEL: ${{ steps.validate.outputs.kernel }}
-        run: |
-          if (cd "$KERNEL" && nix eval .#incremental --apply 'x: true' --system x86_64-linux) > /dev/null 2>&1; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "Building incrementally (experimental) for cpu/cuda/rocm." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
   # Compile the kernel for each (backend, arch) pair; release mode also uploads to the Hub.
   build-kernel:
     needs: setup
@@ -264,7 +267,7 @@ jobs:
       statuses: write
       id-token: write
     env:
-      INCREMENTAL: ${{ needs.setup.outputs.incremental == 'true' && contains(fromJSON('["cpu","cuda","rocm"]'), matrix.backend) }}
+      INCREMENTAL: ${{ matrix.incremental == true }}
     steps:
       # When building for a PR, check out the PR head; otherwise use default branch.
       - name: Checkout PR branch
@@ -304,10 +307,17 @@ jobs:
           nix --version | grep -F "nix (Nix) 2.36."
           nix config show experimental-features
       - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        if: env.INCREMENTAL != 'true'
         with:
           name: huggingface
-          # Push incremental compilation units so later builds can reuse them.
-          authToken: ${{ env.INCREMENTAL == 'true' && secrets.CACHIX_AUTH_TOKEN || '' }}
+        env:
+          USER: runner
+      # Push incremental compilation units so later builds can reuse them.
+      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        if: env.INCREMENTAL == 'true'
+        with:
+          name: huggingface
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
         env:
           USER: runner
 
