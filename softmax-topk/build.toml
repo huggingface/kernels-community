@@ -1,11 +1,11 @@
 [general]
-name = "topk-triton"
+name = "softmax-topk"
 version = 1
 edition = 6
 license = "Apache-2.0"
 backends = ["cuda"]
 
 [general.hub]
-repo-id = "kernels-community/topk-triton"
+repo-id = "kernels-community/softmax-topk"
 
 [torch-noarch]

@@ -1,5 +1,5 @@
 {
-  description = "Flake for topk-triton (Triton softmax top-k for MoE routing) kernels";
+  description = "Flake for softmax-topk (Triton softmax top-k for MoE routing) kernels";
   inputs = {
     kernel-builder.url = "github:huggingface/kernels";
   };

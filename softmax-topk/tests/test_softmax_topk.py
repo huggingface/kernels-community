@@ -14,7 +14,7 @@ from kernels import LayerRepository, Mode, kernelize, use_kernel_forward_from_hu
 import kernels
 
 
-topk_triton = kernels.get_kernel("kernels-community/topk-triton", version=1)
+softmax_topk = kernels.get_kernel("kernels-community/softmax-topk", version=1)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -53,7 +53,7 @@ class Router(nn.Module):
 def test_matches_reference(rows, experts, top_k, renormalize):
     torch.manual_seed(0)
     logits = torch.randn(rows, experts, device="cuda")
-    values, indices = topk_triton.softmax_topk(logits, top_k, renormalize)
+    values, indices = softmax_topk.softmax_topk(logits, top_k, renormalize)
     ref_values, ref_indices = reference(logits, top_k, renormalize)
     assert torch.equal(indices, ref_indices)
     torch.testing.assert_close(values, ref_values)
@@ -63,7 +63,7 @@ def test_matches_reference(rows, experts, top_k, renormalize):
 def test_bfloat16_differs_only_on_ties():
     torch.manual_seed(0)
     logits = torch.randn(2048, 128, device="cuda", dtype=torch.bfloat16)
-    values, indices = topk_triton.softmax_topk(logits, 8, True)
+    values, indices = softmax_topk.softmax_topk(logits, 8, True)
     ref_values, ref_indices = reference(logits, 8, True)
     probs = torch.softmax(logits, dim=-1, dtype=torch.float32)
     assert torch.equal(probs.gather(-1, indices), probs.gather(-1, ref_indices))
@@ -77,7 +77,7 @@ def test_backward_matches_reference(renormalize):
     torch.manual_seed(0)
     logits = torch.randn(97, 128, device="cuda", requires_grad=True)
     grad = torch.randn(97, 8, device="cuda")
-    values, _ = topk_triton.softmax_topk(logits, 8, renormalize)
+    values, _ = softmax_topk.softmax_topk(logits, 8, renormalize)
     (values * grad).sum().backward()
     ref_logits = logits.detach().clone().requires_grad_()
     ref_values, _ = reference(ref_logits, 8, renormalize)
@@ -95,12 +95,12 @@ def test_layer_matches_router(mode, norm_topk_prob):
     ref_logits, ref_scores, ref_indices = router(hidden_states)
     mapping = {
         "SoftmaxTopKRouter": {
-            "cuda": LayerRepository(repo_id="kernels-community/topk-triton", layer_name="SoftmaxTopKRouter", version=1)
+            "cuda": LayerRepository(repo_id="kernels-community/softmax-topk", layer_name="SoftmaxTopKRouter", version=1)
         }
     }
     with use_kernel_mapping(mapping, inherit_mapping=False):
         router = kernelize(router, mode=mode, device="cuda")
-    assert router.forward.__func__ is topk_triton.layers.SoftmaxTopKRouter.forward
+    assert router.forward.__func__ is softmax_topk.layers.SoftmaxTopKRouter.forward
     logits, scores, indices = router(hidden_states)
     torch.testing.assert_close(logits, ref_logits)
     torch.testing.assert_close(scores, ref_scores)
@@ -115,7 +115,7 @@ def test_layer_renormalizes_without_norm_topk_prob():
     hidden_states = torch.randn(10, 64, device="cuda")
     ref_logits, ref_scores, ref_indices = router(hidden_states)
     del router.norm_topk_prob
-    logits, scores, indices = topk_triton.layers.SoftmaxTopKRouter.forward(router, hidden_states)
+    logits, scores, indices = softmax_topk.layers.SoftmaxTopKRouter.forward(router, hidden_states)
     torch.testing.assert_close(scores, ref_scores)
     assert torch.equal(indices, ref_indices)
 
@@ -125,7 +125,7 @@ def test_compiles_without_graph_breaks():
     torch.manual_seed(0)
 
     def route(logits, grad):
-        values, indices = topk_triton.softmax_topk(logits, 8, True)
+        values, indices = softmax_topk.softmax_topk(logits, 8, True)
         return (values * grad).sum(), indices
 
     compiled = torch.compile(route, fullgraph=True, dynamic=True)

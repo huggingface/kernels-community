@@ -5,7 +5,7 @@ tags:
   - kernel
 ---
 
-## topk-triton
+## softmax-topk
 
 The softmax, the top-k and the renormalization of a softmax MoE router in one Triton kernel, with its backward.
 A router makes these four library calls once per layer on a few tens of KB, so at decode row counts they are
@@ -19,12 +19,12 @@ launch-bound: one kernel instead of four is what makes it faster. It is the CUDA
 import torch
 from kernels import get_kernel
 
-topk_triton = get_kernel("kernels-community/topk-triton", version=1)
+softmax_topk = get_kernel("kernels-community/softmax-topk", version=1)
 
 logits = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)  # one row of router logits per token
 
 # topk(softmax(logits)), renormalized to sum to one over the 8 selected experts
-weights, experts = topk_triton.softmax_topk(logits, 8, True)
+weights, experts = softmax_topk.softmax_topk(logits, 8, True)
 ```
 
 ## Layers
