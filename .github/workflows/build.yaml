@@ -408,25 +408,32 @@ jobs:
           path: ${{ runner.temp }}/upload*.json
           retention-days: 1
 
-      - name: Package XPU tests
+      - name: Build and export the XPU ci-test closure
         if: needs.setup.outputs.test-xpu == 'true' && matrix.backend == 'xpu' && matrix.arch == 'x86_64-linux'
         env:
           KERNEL: ${{ needs.setup.outputs.kernel }}
-          CONFIG: ${{ needs.setup.outputs.config }}
           TORCH: ${{ inputs.torch }}
         run: |
-          python3 .github/scripts/xpu_ci.py package "$KERNEL" "$CONFIG" "$RUNNER_TEMP/xpu-ci" --torch "$TORCH"
+          variant=$(python3 .github/scripts/xpu_ci.py "$KERNEL" --torch "$TORCH")
+          artifact="$RUNNER_TEMP/xpu-ci"
+          mkdir -p "$artifact"
+          nix build -L --impure --file .github/scripts/xpu-ci.nix \
+            --argstr kernel "git+file://$PWD?dir=$KERNEL" --argstr variant "$variant" \
+            --out-link "$RUNNER_TEMP/xpu-test" --print-out-paths > "$artifact/test-path"
+          nix-store -qR "$RUNNER_TEMP/xpu-test" > "$RUNNER_TEMP/xpu-paths"
+          mapfile -t closure < "$RUNNER_TEMP/xpu-paths"
+          nix-store --export "${closure[@]}" | nix run nixpkgs#zstd -- -T0 > "$artifact/closure.nar.zst"
 
-      - name: Upload XPU test artifact
+      - name: Upload XPU ci-test closure
         if: needs.setup.outputs.test-xpu == 'true' && matrix.backend == 'xpu' && matrix.arch == 'x86_64-linux'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: xpu-ci-tests
+          name: xpu-ci-test-closure
           path: ${{ runner.temp }}/xpu-ci/
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
 
-  # The B60 runners require a prebuilt container with Intel's userspace drivers.
   test-kernel-xpu:
     permissions: {}
     needs: [setup, build-kernel]
@@ -434,44 +441,24 @@ jobs:
     runs-on:
       group: hfc-intel-b60-1gpu
     container:
-      image: intel/pytorch:xpu-2.14.0-ubi9
+      image: ubuntu:24.04
       options: --device=/dev/dri
     timeout-minutes: 120
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: xpu-ci-tests
+          name: xpu-ci-test-closure
 
-      - name: Install build dependencies for the loader and Triton
-        run: |
-          dnf install -y --allowerasing gcc gcc-c++ make ca-certificates curl git jq pkgconf-pkg-config openssl-devel level-zero-devel
-      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
-        with:
-          enable-cache: false
-
-      - name: Install matching XPU Torch and test dependencies
+      - name: Import the closure and run the XPU tests
         shell: bash
+        env:
+          NIX_REMOTE: local
         run: |
-          uv venv --managed-python --python "$(jq -r .python environment.json)" .venv
-          wheel=$(jq -r .wheel environment.json)
-          case "$wheel" in
-            */pytorch-rc/*|*/whl/test/*) index=https://download.pytorch.org/whl/test/xpu ;;
-            *) index=https://download.pytorch.org/whl/xpu ;;
-          esac
-          uv pip install --index-url "$index" "$wheel"
-          .venv/bin/python -c 'import importlib.metadata as m; print("torch==" + m.version("torch"))' > torch-constraint.txt
-          jq -r '.requirements[]' environment.json > test-requirements.txt
-          revision=$(jq -r .loader_rev environment.json)
-          uv pip install -c torch-constraint.txt -r test-requirements.txt numpy expecttest \
-            "kernels @ git+https://github.com/huggingface/kernels.git@$revision#subdirectory=kernels"
-
-      - name: Run XPU tests
-        shell: bash
-        run: |
-          tar -xf kernel.tar
-          source .venv/bin/activate
-          python xpu_ci.py test
+          apt-get update
+          apt-get install -y --no-install-recommends nix-bin zstd
+          nix-store --init
+          zstd -dc closure.nar.zst | nix-store --import > /dev/null
+          "$(cat test-path)/bin/ci-test-xpu"
 
   # Build the ci-test derivation and export its Nix closure as an artifact
   # so the GPU test job can import it on a GPU-enabled runner.
