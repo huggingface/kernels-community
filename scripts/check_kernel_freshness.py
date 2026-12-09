@@ -23,7 +23,7 @@ KERNEL_SOURCE_MAPPING = {
     "finegrained-kernels": "",
     "flash-attn-ops": "https://github.com/Dao-AILab/flash-attention",
     "topk": "",
-    "softmax-topk": "",
+    "triton-routers": "",
     "flash-attn2": "https://github.com/Dao-AILab/flash-attention",
     "flash-attn3": "https://github.com/Dao-AILab/flash-attention",
     "flash-attn4": "https://github.com/Dao-AILab/flash-attention",

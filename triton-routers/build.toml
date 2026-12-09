@@ -1,5 +1,5 @@
 [general]
-name = "softmax-topk"
+name = "triton-routers"
 version = 1
 edition = 6
 license = "Apache-2.0"
@@ -10,6 +10,6 @@ backends = [
 ]
 
 [general.hub]
-repo-id = "kernels-community/softmax-topk"
+repo-id = "kernels-community/triton-routers"
 
 [torch-noarch]

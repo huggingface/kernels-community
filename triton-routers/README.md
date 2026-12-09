@@ -5,9 +5,10 @@ tags:
   - kernel
 ---
 
-## softmax-topk
+## triton-routers
 
-The softmax, the top-k and the renormalization of a softmax MoE router in one Triton kernel, with its backward.
+MoE router kernels in Triton, with their backward. For now the softmax router: the softmax, the top-k and the
+renormalization in one kernel.
 A router makes these four library calls once per layer on a few tens of KB, so at decode row counts they are
 launch-bound: one kernel instead of four is what makes it faster. It is the Triton counterpart of the Metal
 [`transformers-community/topk`](https://huggingface.co/transformers-community/topk), behind the same
@@ -19,12 +20,12 @@ launch-bound: one kernel instead of four is what makes it faster. It is the Trit
 import torch
 from kernels import get_kernel
 
-softmax_topk = get_kernel("kernels-community/softmax-topk", version=1)
+triton_routers = get_kernel("kernels-community/triton-routers", version=1)
 
 logits = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)  # one row of router logits per token
 
 # topk(softmax(logits)), renormalized to sum to one over the 8 selected experts
-weights, experts = softmax_topk.softmax_topk(logits, 8, True)
+weights, experts = triton_routers.softmax_topk(logits, 8, True)
 ```
 
 ## Layers
