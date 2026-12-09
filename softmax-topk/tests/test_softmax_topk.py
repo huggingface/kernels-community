@@ -72,6 +72,16 @@ def test_bfloat16_differs_only_on_ties():
 
 
 @pytest.mark.kernels_ci
+def test_non_contiguous_logits():
+    torch.manual_seed(0)
+    logits = torch.randn(128, 64, device="cuda").t()
+    values, indices = softmax_topk.softmax_topk(logits, 8, True)
+    ref_values, ref_indices = reference(logits, 8, True)
+    assert torch.equal(indices, ref_indices)
+    torch.testing.assert_close(values, ref_values)
+
+
+@pytest.mark.kernels_ci
 @pytest.mark.parametrize("renormalize", [True, False])
 def test_backward_matches_reference(renormalize):
     torch.manual_seed(0)

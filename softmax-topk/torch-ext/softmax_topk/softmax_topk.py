@@ -213,7 +213,7 @@ def softmax_topk(logits: torch.Tensor, top_k: int, renormalize: bool) -> tuple[t
 
     Args:
         logits (`torch.Tensor`):
-            Router logits of shape `(num_tokens, num_experts)`, contiguous.
+            Router logits of shape `(num_tokens, num_experts)`.
         top_k (`int`):
             Number of experts each token is routed to.
         renormalize (`bool`):
@@ -225,4 +225,4 @@ def softmax_topk(logits: torch.Tensor, top_k: int, renormalize: bool) -> tuple[t
             - indices (`torch.Tensor`): the selected experts, `(num_tokens, top_k)`, `int64`, in descending order of
               probability.
     """
-    return _SoftmaxTopK.apply(logits, top_k, renormalize)
+    return _SoftmaxTopK.apply(logits.contiguous(), top_k, renormalize)
