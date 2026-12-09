@@ -62,6 +62,7 @@
   "topk": ["U0586KAH2E9"],
   "trimul-gpumode": [],
   "triton-kernels": [],
+  "triton-routers": ["U06MHHAAXEG"],
   "vllm-flash-attn3": [],
   "vllm-moe": [],
   "yoso": [],
