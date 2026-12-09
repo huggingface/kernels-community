@@ -16,7 +16,8 @@ import kernels
 
 softmax_topk = kernels.get_kernel("kernels-community/softmax-topk", version=1)
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+# ROCm GPUs are "cuda" devices in PyTorch
+DEVICE = "xpu" if torch.xpu.is_available() else "cuda"
 
 
 def reference(logits, top_k, renormalize):
@@ -52,7 +53,7 @@ class Router(nn.Module):
 )
 def test_matches_reference(rows, experts, top_k, renormalize):
     torch.manual_seed(0)
-    logits = torch.randn(rows, experts, device="cuda")
+    logits = torch.randn(rows, experts, device=DEVICE)
     values, indices = softmax_topk.softmax_topk(logits, top_k, renormalize)
     ref_values, ref_indices = reference(logits, top_k, renormalize)
     assert torch.equal(indices, ref_indices)
@@ -62,7 +63,7 @@ def test_matches_reference(rows, experts, top_k, renormalize):
 @pytest.mark.kernels_ci
 def test_bfloat16_differs_only_on_ties():
     torch.manual_seed(0)
-    logits = torch.randn(2048, 128, device="cuda", dtype=torch.bfloat16)
+    logits = torch.randn(2048, 128, device=DEVICE, dtype=torch.bfloat16)
     values, indices = softmax_topk.softmax_topk(logits, 8, True)
     ref_values, ref_indices = reference(logits, 8, True)
     probs = torch.softmax(logits, dim=-1, dtype=torch.float32)
@@ -74,7 +75,7 @@ def test_bfloat16_differs_only_on_ties():
 @pytest.mark.kernels_ci
 def test_non_contiguous_logits():
     torch.manual_seed(0)
-    logits = torch.randn(128, 64, device="cuda").t()
+    logits = torch.randn(128, 64, device=DEVICE).t()
     values, indices = softmax_topk.softmax_topk(logits, 8, True)
     ref_values, ref_indices = reference(logits, 8, True)
     assert torch.equal(indices, ref_indices)
@@ -85,8 +86,8 @@ def test_non_contiguous_logits():
 @pytest.mark.parametrize("renormalize", [True, False])
 def test_backward_matches_reference(renormalize):
     torch.manual_seed(0)
-    logits = torch.randn(97, 128, device="cuda", requires_grad=True)
-    grad = torch.randn(97, 8, device="cuda")
+    logits = torch.randn(97, 128, device=DEVICE, requires_grad=True)
+    grad = torch.randn(97, 8, device=DEVICE)
     values, _ = softmax_topk.softmax_topk(logits, 8, renormalize)
     (values * grad).sum().backward()
     ref_logits = logits.detach().clone().requires_grad_()
@@ -100,16 +101,16 @@ def test_backward_matches_reference(renormalize):
 @pytest.mark.parametrize("norm_topk_prob", [True, False])
 def test_layer_matches_router(mode, norm_topk_prob):
     torch.manual_seed(0)
-    router = Router(hidden_dim=64, num_experts=128, top_k=8, norm_topk_prob=norm_topk_prob).cuda()
-    hidden_states = torch.randn(2, 5, 64, device="cuda")
+    router = Router(hidden_dim=64, num_experts=128, top_k=8, norm_topk_prob=norm_topk_prob).to(DEVICE)
+    hidden_states = torch.randn(2, 5, 64, device=DEVICE)
     ref_logits, ref_scores, ref_indices = router(hidden_states)
     mapping = {
         "SoftmaxTopKRouter": {
-            "cuda": LayerRepository(repo_id="kernels-community/softmax-topk", layer_name="SoftmaxTopKRouter", version=1)
+            DEVICE: LayerRepository(repo_id="kernels-community/softmax-topk", layer_name="SoftmaxTopKRouter", version=1)
         }
     }
     with use_kernel_mapping(mapping, inherit_mapping=False):
-        router = kernelize(router, mode=mode, device="cuda")
+        router = kernelize(router, mode=mode, device=DEVICE)
     assert router.forward.__func__ is softmax_topk.layers.SoftmaxTopKRouter.forward
     logits, scores, indices = router(hidden_states)
     torch.testing.assert_close(logits, ref_logits)
@@ -121,8 +122,8 @@ def test_layer_matches_router(mode, norm_topk_prob):
 def test_layer_renormalizes_without_norm_topk_prob():
     """A router without `norm_topk_prob`, like Qwen3.5-MoE's, always renormalizes."""
     torch.manual_seed(0)
-    router = Router(hidden_dim=64, num_experts=128, top_k=8, norm_topk_prob=True).cuda()
-    hidden_states = torch.randn(10, 64, device="cuda")
+    router = Router(hidden_dim=64, num_experts=128, top_k=8, norm_topk_prob=True).to(DEVICE)
+    hidden_states = torch.randn(10, 64, device=DEVICE)
     ref_logits, ref_scores, ref_indices = router(hidden_states)
     del router.norm_topk_prob
     logits, scores, indices = softmax_topk.layers.SoftmaxTopKRouter.forward(router, hidden_states)
@@ -140,8 +141,8 @@ def test_compiles_without_graph_breaks():
 
     compiled = torch.compile(route, fullgraph=True, dynamic=True)
     for rows in (3, 17):
-        logits = torch.randn(rows, 128, device="cuda", requires_grad=True)
-        grad = torch.randn(rows, 8, device="cuda")
+        logits = torch.randn(rows, 128, device=DEVICE, requires_grad=True)
+        grad = torch.randn(rows, 8, device=DEVICE)
         loss, indices = compiled(logits, grad)
         loss.backward()
         ref_logits = logits.detach().clone().requires_grad_()

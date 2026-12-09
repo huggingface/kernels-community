@@ -9,7 +9,7 @@ tags:
 
 The softmax, the top-k and the renormalization of a softmax MoE router in one Triton kernel, with its backward.
 A router makes these four library calls once per layer on a few tens of KB, so at decode row counts they are
-launch-bound: one kernel instead of four is what makes it faster. It is the CUDA counterpart of the Metal
+launch-bound: one kernel instead of four is what makes it faster. It is the Triton counterpart of the Metal
 [`transformers-community/topk`](https://huggingface.co/transformers-community/topk), behind the same
 `SoftmaxTopKRouter` layer name.
 
