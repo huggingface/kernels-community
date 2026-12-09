@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 
-from .rope import RotateStyle, rope_cached_fwd, rope_cached_positions_fwd
+from .rope import RoPECachedPositions
 
 
 def _to_sbhd(t: torch.Tensor) -> torch.Tensor:
@@ -18,18 +18,12 @@ def _apply_rotary(q, k, cos, sin):
     q_sbhd = _to_sbhd(q)
     k_sbhd = _to_sbhd(k)
 
-    common = dict(
-        rotate_style=int(RotateStyle.NEOX),
-        reuse_freqs_front_part=True,
-        nope_first=False,
-    )
     batch, seq_len, dim = cos.shape
     if batch == 1:
         # All batch rows share the same positions: index cos / sin by sequence position.
         cos_freqs = cos[0].unsqueeze(1).unsqueeze(1).contiguous()
         sin_freqs = sin[0].unsqueeze(1).unsqueeze(1).contiguous()
-        q_out_sbhd = rope_cached_fwd(q_sbhd, cos_freqs, sin_freqs, **common)
-        k_out_sbhd = rope_cached_fwd(k_sbhd, cos_freqs, sin_freqs, **common)
+        positions = None
     else:
         # Rows can have different positions (e.g. left padding). The kernel ignores the batch
         # stride of cos / sin, so flatten them into a (batch * seq, dim) table and look up row
@@ -39,21 +33,34 @@ def _apply_rotary(q, k, cos, sin):
         positions = (
             torch.arange(batch * seq_len, device=cos.device).view(batch, seq_len).t()
         )
-        q_out_sbhd = rope_cached_positions_fwd(
-            q_sbhd, cos_freqs, sin_freqs, positions, **common
-        )
-        k_out_sbhd = rope_cached_positions_fwd(
-            k_sbhd, cos_freqs, sin_freqs, positions, **common
-        )
+    q_out_sbhd = RoPECachedPositions.apply(q_sbhd, cos_freqs, sin_freqs, positions)
+    k_out_sbhd = RoPECachedPositions.apply(k_sbhd, cos_freqs, sin_freqs, positions)
 
     return _to_bhsd(q_out_sbhd), _to_bhsd(k_out_sbhd)
+
+
+def _apply_rotary_transformers(q, k, cos, sin, unsqueeze_dim=1):
+    # Follow the broadcasting of transformers' `apply_rotary_pos_emb`, where `cos.unsqueeze(unsqueeze_dim)` must
+    # broadcast against q / k, and bring everything to the layout `_apply_rotary` expects.
+    if cos.dim() == 2:
+        # (seq, head_dim) without a batch dimension, e.g. Pixtral's 2D RoPE called with unsqueeze_dim=0
+        cos, sin = cos[None], sin[None]
+        unsqueeze_dim += 1
+    if unsqueeze_dim == 1:
+        # q / k as (batch, heads, seq, head_dim)
+        return _apply_rotary(q, k, cos, sin)
+    if unsqueeze_dim == 2:
+        # q / k as (batch, seq, heads, head_dim)
+        q_out, k_out = _apply_rotary(q.transpose(1, 2), k.transpose(1, 2), cos, sin)
+        return q_out.transpose(1, 2), k_out.transpose(1, 2)
+    raise ValueError(f"Unsupported layout: cos of shape {tuple(cos.shape)} with unsqueeze_dim={unsqueeze_dim}")
 
 
 class apply_rotary_transformers(nn.Module):
     can_torch_compile: bool = True
 
     def forward(self, q, k, cos, sin, unsqueeze_dim=1):
-        return _apply_rotary(q, k, cos, sin)
+        return _apply_rotary_transformers(q, k, cos, sin, unsqueeze_dim)
 
 
 __all__ = ["apply_rotary_transformers"]

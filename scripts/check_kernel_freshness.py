@@ -16,8 +16,10 @@ KERNEL_SOURCE_MAPPING = {
     "aiter-rope": "https://github.com/ROCm/aiter",
     "causal-conv1d": "https://github.com/Dao-AILab/causal-conv1d",
     "deformable-detr": "",
+    "dynamic-conv1d": "",
     "einops": "https://github.com/arogozhnikov/einops",
     "finegrained-fp8": "",
+    "flydsl": "https://github.com/ROCm/FlyDSL",
     "finegrained-kernels": "",
     "flash-attn-ops": "https://github.com/Dao-AILab/flash-attention",
     "topk": "",
@@ -42,6 +44,7 @@ KERNEL_SOURCE_MAPPING = {
     "quantization-bitsandbytes": "https://github.com/bitsandbytes-foundation/bitsandbytes",
     "quantization-eetq": "https://github.com/NetEase-FuXi/EETQ",
     "quantization-gptq": "",
+    "ragged-dot-tpu": "",
     "rmsnorm": "https://github.com/intel/intel-extension-for-pytorch",
     "rotary": "https://github.com/Dao-AILab/flash-attention",
     "rwkv": "https://github.com/BlinkDL/RWKV-LM",
@@ -63,6 +66,7 @@ KERNEL_SOURCE_MAPPING = {
     "sage-attention": "https://github.com/thu-ml/SageAttention",
     "sage-blackwell": "https://github.com/thu-ml/SageAttention",
     "deep-gemm": "https://github.com/deepseek-ai/DeepGEMM",
+    "deep-ep": "https://github.com/deepseek-ai/DeepEP",
     "bitsandbytes-mps": "",
     "aiter-flash-attn": "https://github.com/ROCm/aiter",
     "aiter-flash-attn-ck": "https://github.com/ROCm/aiter",
@@ -77,6 +81,7 @@ KERNEL_SOURCE_MAPPING = {
     # Written for this repo, so there is no upstream to track.
     "weathernext2-banded-attention": "",
     "gemma-quant-kernels": "",
+    "tokamax": "https://github.com/openxla/tokamax",
 }
 
 def parse_args() -> argparse.Namespace:

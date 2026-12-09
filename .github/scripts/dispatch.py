@@ -192,6 +192,7 @@ def _build_inputs(
     upload: bool,
     bot_comment_id: str,
     requested_by: str = "",
+    torch_version: str = "",
 ) -> dict:
     inputs = {
         "kernel_name": kernel_name,
@@ -214,6 +215,8 @@ def _build_inputs(
         inputs["bot_comment_id"] = bot_comment_id
     if requested_by:
         inputs["requested_by"] = requested_by
+    if torch_version:
+        inputs["torch"] = torch_version
     return inputs
 
 
@@ -281,6 +284,7 @@ def _plan_build_actions(
     metadata_ref: str = "",
     requested_backends: list[str] | None = None,
     requested_by: str = "",
+    torch_version: str = "",
 ) -> None:
     backends = read_backends(kernel_name, metadata_ref)
     if requested_backends is not None and backends is not None:
@@ -294,6 +298,9 @@ def _plan_build_actions(
             return
 
     workflows = select_workflows(kernel_name, backends, notes=plan.notes)
+    if torch_version and "build-windows.yaml" in workflows:
+        plan.notes.append(f"Skipping Windows build for {kernel_name} (it pins its own Torch versions)")
+        workflows.discard("build-windows.yaml")
     plan.skipped = sorted(set(WORKFLOWS["build"]) - workflows)
     backends = backends or []
 
@@ -334,6 +341,7 @@ def _plan_build_actions(
                         upload=upload,
                         bot_comment_id=bot_comment_id,
                         requested_by=requested_by,
+                        torch_version=torch_version,
                     ),
                 },
                 description=f"for kernel `{kernel_name}` on ref `{ref}`",
@@ -360,6 +368,7 @@ def plan_dispatch(
     metadata_ref: str = "",
     requested_backends: list[str] | None = None,
     requested_by: str = "",
+    torch_version: str = "",
 ) -> DispatchPlan:
     want_security = run_security or security_only
     plan = DispatchPlan(kernel_name=kernel_name, head_sha=head_sha)
@@ -381,6 +390,7 @@ def plan_dispatch(
             bot_comment_id=bot_comment_id,
             requested_backends=requested_backends,
             requested_by=requested_by,
+            torch_version=torch_version,
         )
 
     if want_security:
@@ -534,6 +544,7 @@ def dispatch(
     metadata_ref: str = "",
     requested_backends: list[str] | None = None,
     requested_by: str = "",
+    torch_version: str = "",
 ) -> DispatchResult:
     if not security_only and (not kernel_name or not KERNEL_NAME_RE.match(kernel_name)):
         result = DispatchResult(kernel_name=kernel_name)
@@ -559,6 +570,7 @@ def dispatch(
         metadata_ref=metadata_ref,
         requested_backends=requested_backends,
         requested_by=requested_by,
+        torch_version=torch_version,
     )
     if dry_run:
         return _result_from_plan(plan)

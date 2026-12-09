@@ -159,13 +159,11 @@ def scenarios() -> list[Problem]:
         out.append(Problem(weights=w))
         for fmt in row["requant_formats"]:
             out.append(Problem(weights=w, gate=True, activation_format=fmt, quantize_output=True))
-                # swizzled-in -> swizzled-out: swizzled MX weights + requant emit a swizzled (5D
-                # SWIZZLE_32_4_4) Cs — the down's fast-path input. Format-general (nvfp4 group-16
-                # differs only in column count). Reference un-swizzles the 5D Cs to the affine cell.
+            # swizzled-in -> swizzled-out: swizzled MX weights + requant emit a swizzled (5D
+            # SWIZZLE_32_4_4) Cs — the down's fast-path input. Format-general (nvfp4 group-16
+            # differs only in column count). Reference un-swizzles the 5D Cs to the affine cell.
             if w in ("mxfp8", "mxfp8_u8", "mxfp4", "nvfp4"):
-                out.append(
-                    Problem(weights=w, gate=True, activation_format=fmt, quantize_output=True, swizzled=True)
-                )
+                out.append(Problem(weights=w, gate=True, activation_format=fmt, quantize_output=True, swizzled=True))
         default_in = {"fp8_128x128": "fp8", "fp8_tensor": "fp8"}.get(w)
         for fmt in row["activation_formats"]:
             if fmt != default_in:
@@ -181,7 +179,8 @@ def scenarios() -> list[Problem]:
             gate=True,
             swiglu_alpha=1.702,
             swiglu_limit=7.0,
-            activation_format="mxfp8", quantize_output=True,
+            activation_format="mxfp8",
+            quantize_output=True,
         ),
         Problem(weights="fp8_128x128", prequant=True),
         Problem(weights="mxfp8", prequant=True),
@@ -229,8 +228,12 @@ def scenarios() -> list[Problem]:
         Problem(weights="mxfp8", gate=True, swizzled=True, N=256, K=512),
         # the interleave-divergence guard per fp4 family: packed-E2M1 byte-halving and nvfp4's
         # group-16 column count are exactly the axes the mxfp8 cell above can't cover
-        Problem(weights="mxfp4", gate=True, activation_format="mxfp4", quantize_output=True, swizzled=True, N=256, K=512),
-        Problem(weights="nvfp4", gate=True, activation_format="nvfp4", quantize_output=True, swizzled=True, N=256, K=512),
+        Problem(
+            weights="mxfp4", gate=True, activation_format="mxfp4", quantize_output=True, swizzled=True, N=256, K=512
+        ),
+        Problem(
+            weights="nvfp4", gate=True, activation_format="nvfp4", quantize_output=True, swizzled=True, N=256, K=512
+        ),
         # NVFP4 second-level globals as modelopt calibrates them: one weight global per (expert,
         # half) of a gate|up stack, and per-expert activation / requant-output globals. Affine and
         # per-expert activation and requant-output globals (a checkpoint's calibrated
@@ -240,7 +243,9 @@ def scenarios() -> list[Problem]:
         Problem(weights="nvfp4", csf_encoding=True, S=8),
         Problem(weights="nvfp4", csf_encoding=True, empty_expert=True, sentinel_fraction=0.25, compile=True),
         Problem(weights="nvfp4", csf_encoding=True, activation_format="bf16"),
-        Problem(weights="nvfp4", csf_encoding=True, gate=True, activation_format="nvfp4", quantize_output=True, compile=True),
+        Problem(
+            weights="nvfp4", csf_encoding=True, gate=True, activation_format="nvfp4", quantize_output=True, compile=True
+        ),
         # swizzled decode (S=8) — the bench's pre-swizzled batched decode arm per fp4 family
         Problem(weights="mxfp4", swizzled=True, S=8),
         Problem(weights="nvfp4", swizzled=True, S=8),
@@ -275,7 +280,9 @@ def scenarios() -> list[Problem]:
         Problem(weights="mxfp8", gate=True, activation_format="bf16", N=320, K=1024),
         Problem(weights="mxfp8", N=320, K=1024, swizzled=True),  # non-128 N on the swizzled arm (bf16 out, all 3 ops)
         Problem(weights="mxfp4", activation_format="mxfp4", N=320, K=320),  # W4A4 non-128 N and K
-        Problem(weights="mxfp4", gate=True, activation_format="mxfp4", quantize_output=True, N=320, K=320),  # gated W4A4 non-128 (gpt-oss gate_up)
+        Problem(
+            weights="mxfp4", gate=True, activation_format="mxfp4", quantize_output=True, N=320, K=320
+        ),  # gated W4A4 non-128 (gpt-oss gate_up)
         # output/input dtype coverage (fp16 + fp32) across the FP8 and MX kernels — the format matrix
         # above rides bf16.
         Problem(weights="fp8_128x128", dtype=torch.float16),
@@ -300,7 +307,9 @@ def scenarios() -> list[Problem]:
         Problem(weights="fp8_128x128", gate=True, S=8, bias=True),
         Problem(weights="mxfp8", gate=True, activation_format="mxfp8", quantize_output=True, bias=True),
         Problem(weights="mxfp4", activation_format="bf16", gate=True, swiglu_alpha=1.702, swiglu_limit=7.0, bias=True),
-        Problem(weights="mxfp4", activation_format="bf16", gate=True, swiglu_alpha=1.702, swiglu_limit=7.0, bias=True, S=8),
+        Problem(
+            weights="mxfp4", activation_format="bf16", gate=True, swiglu_alpha=1.702, swiglu_limit=7.0, bias=True, S=8
+        ),
     ]
     return out
 
@@ -315,13 +324,9 @@ def _routed(problem: Problem):
     torch.manual_seed(0)
     A = torch.randn(problem.S, problem.K, device=TEST_DEVICE, dtype=problem.dtype)
     high = problem.E - 1 if problem.empty_expert else problem.E
-    expert_ids = torch.randint(
-        0, high, (problem.S,), device=TEST_DEVICE, dtype=torch.int32
-    )
+    expert_ids = torch.randint(0, high, (problem.S,), device=TEST_DEVICE, dtype=torch.int32)
     if problem.sentinel_fraction:
-        idx = torch.randperm(problem.S, device=TEST_DEVICE)[
-            : int(problem.S * problem.sentinel_fraction)
-        ]
+        idx = torch.randperm(problem.S, device=TEST_DEVICE)[: int(problem.S * problem.sentinel_fraction)]
         expert_ids[idx] = problem.E
     if problem.noncontiguous:
         expert_ids = _make_noncontig(expert_ids)
@@ -437,9 +442,7 @@ def _act_dequant(problem: Problem, op, A, As=None, As_global=None, expert_ids=No
     if As is None:
         return _dequant_a(problem, op, A, expert_ids)[0]
     if As_global is not None:  # nvfp4 two-level: block scale As, global As_global
-        return dq_grouped(A.view(torch.int8), As, NVFP4_SCALE_GROUP_K) * _rowwise(
-            problem, As_global, expert_ids
-        )
+        return dq_grouped(A.view(torch.int8), As, NVFP4_SCALE_GROUP_K) * _rowwise(problem, As_global, expert_ids)
     return WEIGHTS[problem.weights]["dq_act"](A, As)
 
 
@@ -466,9 +469,7 @@ def _fp32_intermediate(problem: Problem, op, A, expert_ids, B, Bs, Bs_global, As
         ref[expert_ids.long() >= problem.E] = 0
     if problem.gate:
         gate_v, up_v = ref[..., 0::2], ref[..., 1::2]
-        ref = apply_glu(
-            gate_v, up_v, problem.act_fn, problem.swiglu_alpha, problem.swiglu_limit
-        ).float()
+        ref = apply_glu(gate_v, up_v, problem.act_fn, problem.swiglu_alpha, problem.swiglu_limit).float()
     return ref
 
 
@@ -478,9 +479,7 @@ def _out_global(problem: Problem, op, A, expert_ids, B, Bs, Bs_global, As=None, 
     and the op share the identical scalar; None for MX / dense output (no second level)."""
     if not (problem.quantize_output and problem.activation_format == "nvfp4"):
         return None
-    g = _nvfp4_global(
-        _fp32_intermediate(problem, op, A, expert_ids, B, Bs, Bs_global, As, As_global)
-    )
+    g = _nvfp4_global(_fp32_intermediate(problem, op, A, expert_ids, B, Bs, Bs_global, As, As_global))
     if not problem.per_expert_globals:
         return g
     # the NEXT projection's input_scale is calibrated per expert too (what modelopt writes);
@@ -551,9 +550,7 @@ def _op(problem: Problem, op, A, expert_ids, B, Bs, Bs_global, As=None, As_globa
     if op == "batched":
         fn = prepare_weight_scales(bs, problem.csf_encoding, finegrained_kernels.matmul_batched, problem.compile)
         return fn(A, B, As, bs, expert_ids=expert_ids, **globals_kw, **kw)
-    expert_start, gather_idx, scatter_idx = internals.scheduling.compute_grouped_scheduling(
-        expert_ids, problem.E, 1
-    )
+    expert_start, gather_idx, scatter_idx = internals.scheduling.compute_grouped_scheduling(expert_ids, problem.E, 1)
     fn = prepare_weight_scales(bs, problem.csf_encoding, finegrained_kernels.matmul_grouped, problem.compile)
     raw = fn(
         A,
@@ -581,9 +578,7 @@ def _dequant(problem: Problem, out, out_global=None, expert_ids=None):
     C, Cs = out
     if problem.activation_format == "fp8":
         # dq_scale decodes by dtype — fp32 passes through, UE8M0 (uint8) is 2^(exp-127).
-        return C.float() * torch.repeat_interleave(
-            dq_scale(Cs), C.shape[1] // Cs.shape[1], dim=-1
-        )
+        return C.float() * torch.repeat_interleave(dq_scale(Cs), C.shape[1] // Cs.shape[1], dim=-1)
     group = REQUANT_GROUP[problem.activation_format]
     if Cs.ndim == 5:
         # packed-E2M1 output (mxfp4/nvfp4) stores N/2 bytes, but the scale spans the logical N —
@@ -626,14 +621,9 @@ def _check(problem: Problem, dq_out, ref_cmp, expert_ids, op):
         atol, rtol = DTYPE_TO_TOL[problem.dtype]
         if IS_SM89:
             atol = max(atol, 1e-2 * ref_cmp[keep].abs().max().item())
-        torch.testing.assert_close(
-            dq_out[keep], ref_cmp[keep].to(problem.dtype).float(), atol=atol, rtol=rtol
-        )
+        torch.testing.assert_close(dq_out[keep], ref_cmp[keep].to(problem.dtype).float(), atol=atol, rtol=rtol)
         return
-    rel = (
-        (dq_out[keep] - ref_cmp[keep]).abs().mean()
-        / ref_cmp[keep].abs().mean().clamp(min=1e-6)
-    ).item()
+    rel = ((dq_out[keep] - ref_cmp[keep]).abs().mean() / ref_cmp[keep].abs().mean().clamp(min=1e-6)).item()
     assert rel < 0.06, f"requant dequant mean-rel {rel:.4f} vs offline reference"
     # The mean bound alone is blind to a corrupted minority (one garbage row in 64 still
     # passes it — the historical broken-winner signature). Bound the per-row error too:
@@ -644,8 +634,7 @@ def _check(problem: Problem, dq_out, ref_cmp, expert_ids, op):
     row_ref = ref_cmp[keep].abs().amax(dim=-1).clamp(min=1e-6)
     worst = (row_err / row_ref).max().item()
     assert worst < 0.75, (
-        f"requant dequant worst-row rel {worst:.4f} (mean {rel:.4f}) — a localized "
-        f"corruption the mean bound cannot see"
+        f"requant dequant worst-row rel {worst:.4f} (mean {rel:.4f}) — a localized corruption the mean bound cannot see"
     )
 
 
@@ -763,9 +752,7 @@ def _run_ref_vs_op(problem: Problem, op, A, expert_ids, B, Bs, Bs_global, shared
         if shared is not None:
             shared.update(A=A, As=As, As_global=As_global, g_out=g_out, ref=ref)
     else:
-        A, As, As_global, g_out, ref = (
-            shared["A"], shared["As"], shared["As_global"], shared["g_out"], shared["ref"]
-        )
+        A, As, As_global, g_out, ref = (shared["A"], shared["As"], shared["As_global"], shared["g_out"], shared["ref"])
     out = _op(problem, op, A, expert_ids, B, Bs, Bs_global, As=As, As_global=As_global, out_global=g_out)
     _assert_op_layout(problem, op, out)
     _check(
@@ -784,16 +771,36 @@ def _run_ref_vs_op(problem: Problem, op, A, expert_ids, B, Bs, Bs_global, shared
 # kernel (the dense gate fusion and its gate_pointer_only/WS pruners), and one nvfp4 cell
 # (E4M3 scales: the nvfp4_native_ok fence + software decode arms).
 _SWEEP_CELLS = [
-    (Problem(weights="mxfp8", gate=True, activation_format="mxfp8", quantize_output=True), "grouped", "mx_dynamic_matmul_grouped_kernel"),
+    (
+        Problem(weights="mxfp8", gate=True, activation_format="mxfp8", quantize_output=True),
+        "grouped",
+        "mx_dynamic_matmul_grouped_kernel",
+    ),
     # K off the BK=128 grid admits the BK=64 rows, the family a K=256 cell never reaches
     (Problem(weights="mxfp4", K=320), "grouped", "mx_dynamic_matmul_grouped_kernel"),
     (Problem(weights="mxfp8", K=320), "grouped", "mx_dynamic_matmul_grouped_kernel"),
     (Problem(weights="mxfp4", S=8), "batched", "mx_dynamic_matmul_batched_kernel"),
-    (Problem(weights="mxfp8", gate=True, activation_format="mxfp8", quantize_output=True, swizzled=True), "grouped", "mx_dynamic_matmul_grouped_kernel"),
-    (Problem(weights="mxfp8", gate=True, activation_format="mxfp8", quantize_output=True, swizzled=True), "matmul", "mx_dynamic_matmul_kernel"),
+    (
+        Problem(weights="mxfp8", gate=True, activation_format="mxfp8", quantize_output=True, swizzled=True),
+        "grouped",
+        "mx_dynamic_matmul_grouped_kernel",
+    ),
+    (
+        Problem(weights="mxfp8", gate=True, activation_format="mxfp8", quantize_output=True, swizzled=True),
+        "matmul",
+        "mx_dynamic_matmul_kernel",
+    ),
     # non-128 N on the 2D gate|up tile (gpt-oss-style N=320): the BN=128 tile overhangs N
-    (Problem(weights="mxfp4", gate=True, activation_format="mxfp4", quantize_output=True, N=320, K=320), "matmul", "mx_dynamic_matmul_kernel"),
-    (Problem(weights="nvfp4", gate=True, activation_format="nvfp4", quantize_output=True, swizzled=True, S=8), "batched", "mx_dynamic_matmul_batched_kernel"),
+    (
+        Problem(weights="mxfp4", gate=True, activation_format="mxfp4", quantize_output=True, N=320, K=320),
+        "matmul",
+        "mx_dynamic_matmul_kernel",
+    ),
+    (
+        Problem(weights="nvfp4", gate=True, activation_format="nvfp4", quantize_output=True, swizzled=True, S=8),
+        "batched",
+        "mx_dynamic_matmul_batched_kernel",
+    ),
     # the calibrated (static) arm on per-tensor weights: it hands the kernel a RAW A to quantize
     # per tile, the one activation form that cannot ride the TMA gather, so its admitted set is
     # the one a memory-mode fence gets wrong (silently — the tuner forgives what will not lower)
@@ -883,10 +890,11 @@ def test_ue8m0_scale_bytes():
     values = [0, 1, 2, 126, 127, 128, 254, 255]
     scales = torch.tensor(values, dtype=torch.uint8, device=TEST_DEVICE)
     actual = torch.empty(8, dtype=torch.float32, device=TEST_DEVICE)
-    _decode_ue8m0_scales[(1,)](scales, actual)
+    _decode_ue8m0_scales[(1,)](scales, actual, enable_fp_fusion=True)
     expected = torch.tensor(
         [2.0 ** (byte - 127) for byte in values[:-1]] + [float("nan")],
-        dtype=torch.float32, device=TEST_DEVICE,
+        dtype=torch.float32,
+        device=TEST_DEVICE,
     )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
 
@@ -904,9 +912,7 @@ def test_uint8_mx_scales_without_native_ue8m0(monkeypatch):
     monkeypatch.setattr(internals.formats, "UE8M0_DTYPE", None)
     monkeypatch.setattr(internals.formats, "UE8M0_SCALE_DTYPES", (torch.uint8,))
     assert ue8m0_as_uint8(scale) is scale
-    assert is_mxfp8(
-        torch.empty((16, 128), dtype=torch.float8_e4m3fn), scale
-    )
+    assert is_mxfp8(torch.empty((16, 128), dtype=torch.float8_e4m3fn), scale)
     assert is_mxfp4(torch.empty((16, 64), dtype=torch.int8), scale)
     assert mx_scale_family(scale, 128) == 32
     fp32 = torch.ones((16, 4), dtype=torch.float32)
@@ -936,19 +942,11 @@ def _embedding_table(weight_format, layout, dtype, sliced=False):
         shape = (rows // 2, width) if weight_format == "int4" else (rows, width // 2)
         weight = torch.randint(0, 256, shape, device=TEST_DEVICE, dtype=torch.uint8)
         # Every nibble, including signed INT4's -8/-1 and E2M1's signed zero.
-        weight[0] = (
-            torch.arange(16, device=TEST_DEVICE, dtype=torch.uint8)
-            .mul(17)
-            .repeat(shape[1] // 16)
-        )
+        weight[0] = torch.arange(16, device=TEST_DEVICE, dtype=torch.uint8).mul(17).repeat(shape[1] // 16)
     elif weight_format == "int8":
-        weight = torch.randint(
-            -128, 128, (rows, width), device=TEST_DEVICE, dtype=torch.int8
-        )
+        weight = torch.randint(-128, 128, (rows, width), device=TEST_DEVICE, dtype=torch.int8)
     else:
-        weight = (torch.randn(rows, width, device=TEST_DEVICE) * 3).to(
-            torch.float8_e4m3fn
-        )
+        weight = (torch.randn(rows, width, device=TEST_DEVICE) * 3).to(torch.float8_e4m3fn)
     group = 16 if weight_format == "nvfp4" else 32
     scale_shape = {
         "tensor": (1,),
@@ -957,17 +955,11 @@ def _embedding_table(weight_format, layout, dtype, sliced=False):
         "group": (rows, width // group),
     }[layout]
     if weight_format in ("mxfp8", "mxfp4"):
-        scale = torch.randint(
-            124, 131, scale_shape, device=TEST_DEVICE, dtype=torch.uint8
-        )
+        scale = torch.randint(124, 131, scale_shape, device=TEST_DEVICE, dtype=torch.uint8)
     else:
         scale_dtype = torch.float8_e4m3fn if weight_format == "nvfp4" else dtype
-        scale = (torch.rand(scale_shape, device=TEST_DEVICE) * 3 + 0.125).to(
-            scale_dtype
-        )
-    global_scale = (
-        torch.tensor([0.0371], device=TEST_DEVICE) if weight_format == "nvfp4" else None
-    )
+        scale = (torch.rand(scale_shape, device=TEST_DEVICE) * 3 + 0.125).to(scale_dtype)
+    global_scale = torch.tensor([0.0371], device=TEST_DEVICE) if weight_format == "nvfp4" else None
     if sliced:
         if layout == "row":
             scale = scale[:, None]
@@ -992,9 +984,7 @@ def _embedding_table(weight_format, layout, dtype, sliced=False):
     return weight, scale, global_scale
 
 
-def _embedding_reference(
-    weight, ids, scale, global_scale, dtype, weight_format, layout
-):
+def _embedding_reference(weight, ids, scale, global_scale, dtype, weight_format, layout):
     if weight_format == "int4":
         u = weight.to(torch.uint8).long()
         values = torch.stack((u & 15, u >> 4), dim=1).reshape(weight.shape[0] * 2, -1)
@@ -1029,9 +1019,7 @@ def test_embedding_lookup_matches_selected_rows(weight_format, layout, dtype, sl
         )
         torch.testing.assert_close(
             actual,
-            _embedding_reference(
-                weight, indices, scale, global_scale, dtype, weight_format, layout
-            ),
+            _embedding_reference(weight, indices, scale, global_scale, dtype, weight_format, layout),
             rtol=0,
             atol=0,
         )
@@ -1043,9 +1031,7 @@ def test_embedding_lookup_matches_selected_rows(weight_format, layout, dtype, sl
         assert default.dtype == default_dtype
         torch.testing.assert_close(
             default,
-            _embedding_reference(
-                weight, ids, scale, global_scale, default_dtype, weight_format, layout
-            ),
+            _embedding_reference(weight, ids, scale, global_scale, default_dtype, weight_format, layout),
             rtol=0,
             atol=0,
         )
@@ -1054,9 +1040,7 @@ def test_embedding_lookup_matches_selected_rows(weight_format, layout, dtype, sl
 @pytest.mark.kernels_ci
 @pytest.mark.parametrize("weight_format,layout,dtype", _EMBEDDING_CASES)
 def test_embedding_lookup_fullgraph_compile(weight_format, layout, dtype):
-    weight, scale, global_scale = _embedding_table(
-        weight_format, layout, dtype, sliced=True
-    )
+    weight, scale, global_scale = _embedding_table(weight_format, layout, dtype, sliced=True)
     ids = torch.tensor([[3, 0, 3], [37, 4, 1]], device=weight.device).t()
     lookup = maybe_compile(embedding_lookup, True)
     actual = lookup(
@@ -1070,27 +1054,19 @@ def test_embedding_lookup_fullgraph_compile(weight_format, layout, dtype):
     )
     torch.testing.assert_close(
         actual,
-        _embedding_reference(
-            weight, ids, scale, global_scale, dtype, weight_format, layout
-        ),
+        _embedding_reference(weight, ids, scale, global_scale, dtype, weight_format, layout),
         rtol=0,
         atol=0,
     )
 
 
 def _embedding_invalid_index(_rank, index, packed):
-    weight = torch.ones(37, 16 if packed else 32, device=TEST_DEVICE).to(
-        torch.uint8 if packed else torch.float8_e4m3fn
-    )
+    weight = torch.ones(37, 16 if packed else 32, device=TEST_DEVICE).to(torch.uint8 if packed else torch.float8_e4m3fn)
     scale = (
-        torch.ones(37, 2, device=TEST_DEVICE).to(torch.float8_e4m3fn)
-        if packed
-        else torch.ones(1, device=TEST_DEVICE)
+        torch.ones(37, 2, device=TEST_DEVICE).to(torch.float8_e4m3fn) if packed else torch.ones(1, device=TEST_DEVICE)
     )
     global_scale = torch.ones(1, device=TEST_DEVICE) if packed else None
-    embedding_lookup(
-        weight, torch.tensor([index], device=TEST_DEVICE), scale, global_scale
-    )
+    embedding_lookup(weight, torch.tensor([index], device=TEST_DEVICE), scale, global_scale)
     getattr(torch, torch.device(TEST_DEVICE).type).synchronize()
 
 
@@ -1102,6 +1078,4 @@ def test_embedding_invalid_index_fails_in_separate_process(index, packed):
         torch.multiprocessing.ProcessRaisedException,
         match="(?i)device-side assert|assertion failure",
     ):
-        torch.multiprocessing.spawn(
-            _embedding_invalid_index, args=(index, packed), nprocs=1
-        )
+        torch.multiprocessing.spawn(_embedding_invalid_index, args=(index, packed), nprocs=1)

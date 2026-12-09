@@ -21,9 +21,30 @@ from contextlib import contextmanager
 import os
 
 import torch
+from packaging.version import Version
 import triton
 import triton.language as tl
 from torch.library import triton_op, wrap_triton
+
+
+# installed versions as release tuples, parsed once (local and dev suffixes dropped). Launch paths and pruners ask
+# on every call: a tuple compare is cheap without a functools cache, which torch.compile warns about even when the
+# wrapped function is marked constant. Marked constant so torch.compile folds the answer instead of tracing it.
+_TRITON_VERSION = Version(triton.__version__).release
+_TORCH_VERSION = Version(torch.__version__).release
+
+
+@torch.compiler.assume_constant_result
+def is_triton_greater_or_equal(version: str) -> bool:
+    """Whether the installed Triton is at least ``version`` (e.g. ``"3.7"``)."""
+    return _TRITON_VERSION >= tuple(map(int, version.split(".")))
+
+
+@torch.compiler.assume_constant_result
+def is_torch_greater_or_equal(version: str) -> bool:
+    """Whether the installed PyTorch is at least ``version`` (e.g. ``"2.13"``)."""
+    return _TORCH_VERSION >= tuple(map(int, version.split(".")))
+
 
 # Programmatic dependent launch for the decode chain (batched GEMMs, GLU, act quant, reduce): each
 # kernel waits on its grid dependency at the top and releases its dependents just before the
@@ -57,6 +78,7 @@ def pdl_launch_kwargs() -> dict:
     """Only works on CUDA, and not under torch.compile (Dynamo cannot read the inline asm)."""
     return {"PDL": True, "launch_pdl": True} if decode_pdl() else {"PDL": False}
 
+
 # The scaled_grouped_mm scaling enums the torch MoE baseline hands its scale operands. Older
 # torch has neither them nor the op, and only that one baseline reads them, so a missing pair is
 # ``None`` here and the baseline refuses on it rather than the whole package failing to import.
@@ -66,19 +88,17 @@ except ImportError:
     ScalingType = SwizzleType = None
 
 
-
-
-
-
 # ── Format constants ──────────────────────────────────────────────────────────
 
 # FP8 (E4M3) is the main format for weights and activations;
 FP8_DTYPE = torch.float8_e4m3fn
+# torch < 2.12 casts out-of-range values to E4M3 NaN; clamping first saturates as the kernels and newer torch do
+FP8_MAX = torch.finfo(FP8_DTYPE).max
 
 # UE8M0 MX scales are a torch dtype (``float8_e8m0fnu``) only from torch 2.7. Older torch carries
 # them as raw ``uint8`` exponent bytes, which the kernels decode the same way, so this is ``None``
 # there and the format checks accept ``uint8`` alone.
-UE8M0_DTYPE = torch.float8_e8m0fnu if torch.__version__ >= "2.7" else None
+UE8M0_DTYPE = torch.float8_e8m0fnu if is_torch_greater_or_equal("2.7") else None
 
 # FP4 (E2M1) packs two 4-bit nibbles per byte. MX formats (MXFP4 weights, MXFP8
 # E4M3 weights/activations) share one UE8M0 scale per 32-element K-group — the OCP
@@ -88,7 +108,6 @@ NIBBLES_PER_BYTE = 2
 MX_SCALE_GROUP_K = 32
 
 NVFP4_SCALE_GROUP_K = 16
-
 
 
 # ── Host-side helpers ─────────────────────────────────────────────────────────
@@ -103,6 +122,11 @@ _SKIP_LAUNCHES = contextvars.ContextVar("finegrained_kernels_skip_launches", def
 # set/reset (nesting, async isolation) — this only mirrors it for the read.
 _SKIP_LAUNCHES_MIRROR = False
 
+
+# torch 2.10 / 2.11 report is_compiling() False inside a triton_op that torch.compile traces (2.13 reports True; 2.12
+# unchecked), so there an active fake mode marks the trace instead; newer torch skips the check (~1.5us per eager
+# launch)
+_FAKE_MODE_MEANS_TRACING = not is_torch_greater_or_equal("2.13")
 
 
 def compile_time_only_triton_wrap(kernel):
@@ -135,8 +159,26 @@ def compile_time_only_triton_wrap(kernel):
                 return lambda *args, **kwargs: None
 
         return _NoLaunch()
-    return wrap_triton(kernel) if torch.compiler.is_compiling() else kernel
+    tracing = torch.compiler.is_compiling() or (
+        _FAKE_MODE_MEANS_TRACING and torch._guards.detect_fake_mode() is not None
+    )
+    return _FusedLaunch(wrap_triton(kernel) if tracing else kernel)
 
+
+class _FusedLaunch:
+    """``kernel[grid](...)`` with FP fusion requested explicitly, in eager and through ``wrap_triton``
+    (Triton 3.9 warns when it is left unset). The multiply-adds whose rounding matters are explicit
+    ``tl.fma`` (the scaled K-step accumulates in ``mma``, the MoE reduce), fused whatever the flag. The
+    flag still lets ptxas contract the rest (``--fmad``): off, FP8 block prefill is ~3% slower. Triton
+    3.10 ignores it unless ``TRITON_ALLOW_FP_FUSION=1``. A launch passing its own value keeps it."""
+
+    __slots__ = ("kernel",)
+
+    def __init__(self, kernel):
+        self.kernel = kernel
+
+    def __getitem__(self, grid):
+        return functools.partial(self.kernel[grid], enable_fp_fusion=True)
 
 
 def compile_time_only_triton_op(name, mutates_args=(), opaque=False):
@@ -179,8 +221,7 @@ def compile_time_only_triton_op(name, mutates_args=(), opaque=False):
             # Training runs at prefill shapes where the ~160us dispatch is noise; inference
             # runs under no_grad and keeps the bare-function fast path.
             if torch.compiler.is_compiling() or (
-                torch.is_grad_enabled()
-                and any(getattr(a, "requires_grad", False) for a in args)
+                torch.is_grad_enabled() and any(getattr(a, "requires_grad", False) for a in args)
             ):
                 return op(*args, **kwargs)
             return fn(*args, **kwargs)
@@ -189,7 +230,6 @@ def compile_time_only_triton_op(name, mutates_args=(), opaque=False):
         return dispatch
 
     return decorator
-
 
 
 @contextmanager
@@ -203,16 +243,13 @@ def device_context(device: torch.device):
         yield
 
 
-
 @functools.lru_cache(maxsize=8)
 def sm_count(device_index: int) -> int:
     """Processor (CUDA SM / XPU Xe-core) count for a device (a constant) — cached so callers
     don't re-query it each launch. Read from Triton's active driver so it works on any backend,
     with a CUDA fallback."""
     try:
-        return triton.runtime.driver.active.utils.get_device_properties(device_index)[
-            "multiprocessor_count"
-        ]
+        return triton.runtime.driver.active.utils.get_device_properties(device_index)["multiprocessor_count"]
     except Exception:
         active_device = get_active_device_type()
         if device_index is None:
@@ -224,9 +261,7 @@ def sm_count(device_index: int) -> int:
         elif active_device == "xpu":
             return torch.xpu.get_device_properties(device_index).gpu_subslice_count
         else:
-            raise RuntimeError(
-                f"Unsupported device type {active_device} for sm_count; only cuda/xpu are supported."
-            )
+            raise RuntimeError(f"Unsupported device type {active_device} for sm_count; only cuda/xpu are supported.")
 
 
 @functools.lru_cache(maxsize=8)
@@ -242,13 +277,11 @@ def persistent_program_count(device_index: int) -> int:
     return n * 2 if get_active_device_type() == "xpu" else n
 
 
-
 def tl_dtype(dtype: torch.dtype) -> tl.dtype:
     """The ``tl`` dtype matching a torch dtype (``torch.bfloat16`` → ``tl.bfloat16``) — the
     attribute names line up, so no table. For passing a tensor's dtype as a kernel constexpr
     when the kernel can't read it off a pointer argument."""
     return getattr(tl, str(dtype).removeprefix("torch."))
-
 
 
 def get_active_device_type() -> str:
@@ -266,27 +299,19 @@ def get_active_device_type() -> str:
         return "cuda"
 
 
-
 def resolve_memory_modes(memory_modes):
     """Resolve the generic ``"descriptor"`` B_MEMORY_MODE to the device's flavor: host-built
     (NVIDIA TMA) on CUDA, device-built in-kernel tensormap on XPU. Installs the XPU
     scratch allocator device-built tensormaps need."""
-    descriptor = (
-        "device_descriptor" if get_active_device_type() == "xpu" else "host_descriptor"
-    )
+    descriptor = "device_descriptor" if get_active_device_type() == "xpu" else "host_descriptor"
     memory_modes = tuple(descriptor if m == "descriptor" else m for m in memory_modes)
     if "device_descriptor" in memory_modes:
         # device-side descriptors build in-kernel tensormaps that need a scratch
         # allocator — on whichever accelerator is active (XPU always; CUDA when a kernel
         # requests "device_descriptor" explicitly to skip the host-descriptor plumbing).
         device_type = get_active_device_type()
-        triton.set_allocator(
-            lambda size, alignment, stream: torch.empty(
-                size, dtype=torch.int8, device=device_type
-            )
-        )
+        triton.set_allocator(lambda size, alignment, stream: torch.empty(size, dtype=torch.int8, device=device_type))
     return memory_modes
-
 
 
 def get_accelerator_autotuning_configs(
@@ -355,12 +380,8 @@ def get_accelerator_autotuning_configs(
     warps 16; plain-dot picked warps 16 (19 wins, e.g. the bd gate_up decode) and warps 2
     (24 wins, the tensor batched decode 9/11) and concentrated in stages 3/4.
     """
-    assert not (mx and compute_modes is None), (
-        "the MX grid couples BLOCK_SIZE_K to COMPUTE_MODE — pass compute_modes"
-    )
-    assert not (mx and not tune_block_nk), (
-        "MX kernels have no caller block_size — their (BN, BK) tile is always tuned"
-    )
+    assert not (mx and compute_modes is None), "the MX grid couples BLOCK_SIZE_K to COMPUTE_MODE — pass compute_modes"
+    assert not (mx and not tune_block_nk), "MX kernels have no caller block_size — their (BN, BK) tile is always tuned"
     is_xpu = get_active_device_type() == "xpu"
 
     # ONE union span for both families — the per-family sets were stock-tuner-era cost
@@ -393,11 +414,7 @@ def get_accelerator_autotuning_configs(
     bk_span = (64, 128, 256, 512)
 
     # no tuned tile -> one empty meta-dict (the tile comes from the launch kwargs)
-    blocks = (
-        [{"BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk} for bn in bn_span for bk in bk_span]
-        if tune_block_nk
-        else [{}]
-    )
+    blocks = [{"BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk} for bn in bn_span for bk in bk_span] if tune_block_nk else [{}]
 
     if compute_modes is not None:
         # generic COMPUTE_MODE axis; MX "dot"'s BK is STRUCTURALLY the UE8M0 scale group
@@ -439,17 +456,9 @@ def get_accelerator_autotuning_configs(
     # (descriptor-mode can't-win/can't-serve regions are fenced per kernel: descriptor_box_pruner,
     # matched_memory_modes_pruner, descriptor_needs_prequant_pruner)
     if a_memory_modes is not None:
-        blocks = [
-            {**b, "A_MEMORY_MODE": mm}
-            for b in blocks
-            for mm in resolve_memory_modes(a_memory_modes)
-        ]
+        blocks = [{**b, "A_MEMORY_MODE": mm} for b in blocks for mm in resolve_memory_modes(a_memory_modes)]
     if b_memory_modes is not None:
-        blocks = [
-            {**b, "B_MEMORY_MODE": mm}
-            for b in blocks
-            for mm in resolve_memory_modes(b_memory_modes)
-        ]
+        blocks = [{**b, "B_MEMORY_MODE": mm} for b in blocks for mm in resolve_memory_modes(b_memory_modes)]
 
     # The coupled decode (BLOCK_SIZE_M, SWAP_AB) pairs — the single source of the swap/BM
     # coupling. At M=1 the MMA 16-atom is filled either by replicating the token (non-swap
@@ -461,24 +470,17 @@ def get_accelerator_autotuning_configs(
     if swap_ab and tune_block_m:
         # tuned-BM kernels (the 2D mx GEMM): the prefill BM sweep keeps no-swap; the swap
         # decode rows are APPENDED at their structural BM=1 (dedup collapses the copies)
-        blocks = [{**b, "SWAP_AB": False} for b in blocks] + [
-            {**b, "BLOCK_SIZE_M": 1, "SWAP_AB": True} for b in blocks
-        ]
+        blocks = [{**b, "SWAP_AB": False} for b in blocks] + [{**b, "BLOCK_SIZE_M": 1, "SWAP_AB": True} for b in blocks]
     elif swap_ab:
         blocks = [
-            {**b, "BLOCK_SIZE_M": bm, "SWAP_AB": sw}
-            for b in blocks
-            for bm, sw in ((1, False), (16, False), (1, True))
+            {**b, "BLOCK_SIZE_M": bm, "SWAP_AB": sw} for b in blocks for bm, sw in ((1, False), (16, False), (1, True))
         ]
 
     # scalar's BM is STRUCTURALLY 1 (a single-row GEVM reduce — a bigger-BM scalar
     # config at BN == BM even COMPILES and silently computes garbage the tuner would
     # time and pick); the dedup below collapses the pinned copies of the BM sweep.
     blocks = [
-        {**b, "BLOCK_SIZE_M": 1}
-        if b.get("COMPUTE_MODE") == "scalar" and "BLOCK_SIZE_M" in b
-        else b
-        for b in blocks
+        {**b, "BLOCK_SIZE_M": 1} if b.get("COMPUTE_MODE") == "scalar" and "BLOCK_SIZE_M" in b else b for b in blocks
     ]
 
     configs = [
@@ -490,7 +492,6 @@ def get_accelerator_autotuning_configs(
     # dedup: the scalar BM=1 pin and the MX "dot" BK override collapse swept axes onto
     # one value, leaving identical copies that would each be benched.
     return list({str(c): c for c in configs}.values())
-
 
 
 @functools.cache
@@ -525,7 +526,6 @@ def is_sm90() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
 
 
-
 @functools.lru_cache(maxsize=None)
 def sm_shared_memory_limit() -> int:
     """Max dynamic shared memory per block (bytes) for the CURRENT device — the cap
@@ -534,22 +534,12 @@ def sm_shared_memory_limit() -> int:
     Queried from the driver so the prune adapts to the hardware instead of hardcoding
     one GPU; cached (a process is pinned to one device)."""
     dev = get_active_device_type()
-    device_index = (
-        torch.cuda.current_device()
-        if dev == "cuda"
-        else torch.xpu.current_device()
-        if dev == "xpu"
-        else 0
-    )
+    device_index = torch.cuda.current_device() if dev == "cuda" else torch.xpu.current_device() if dev == "xpu" else 0
     try:
-        return triton.runtime.driver.active.utils.get_device_properties(device_index)[
-            "max_shared_mem"
-        ]
+        return triton.runtime.driver.active.utils.get_device_properties(device_index)["max_shared_mem"]
     except Exception:
         if dev == "cuda":
-            return torch.cuda.get_device_properties(
-                device_index
-            ).shared_memory_per_block_optin
+            return torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
         elif dev == "xpu":
             # the SLM per work-group; what triton reports as max_shared_mem (verified equal)
             return torch.xpu.get_device_properties(device_index).local_mem_size

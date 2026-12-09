@@ -105,6 +105,7 @@ def causal_conv1d_fn(
     return_final_states=False,
     final_states_out=None,
     activation=None,
+    dilation=1,
 ):
     """
     x: (batch, dim, seqlen)
@@ -114,19 +115,36 @@ def causal_conv1d_fn(
     initial_states: (batch, dim, width - 1)
     final_states_out: (batch, dim, width - 1), to be written to
     activation: either None or "silu" or "swish"
+    dilation: spacing between the taps of the filter
 
     out: (batch, dim, seqlen)
     """
-    return CausalConv1dFn.apply(
-        x,
-        weight,
-        bias,
-        seq_idx,
-        initial_states,
-        return_final_states,
-        final_states_out,
-        activation,
-    )
+    if dilation == 1:
+        return CausalConv1dFn.apply(
+            x,
+            weight,
+            bias,
+            seq_idx,
+            initial_states,
+            return_final_states,
+            final_states_out,
+            activation,
+        )
+    if initial_states is not None or return_final_states:
+        raise NotImplementedError("initial_states and return_final_states are not supported with dilation > 1")
+    # A dilated conv is the undilated conv applied to each of the `dilation` phases (positions t mod dilation):
+    # (batch, dim, seqlen) -> (batch * dilation, dim, seqlen / dilation), in the channel-last layout seq_idx needs
+    batch, dim, seqlen = x.shape
+    phase_len = -(-seqlen // dilation)
+    pad = phase_len * dilation - seqlen
+    x = F.pad(x.transpose(1, 2), (0, 0, 0, pad)).reshape(batch, phase_len, dilation, dim)
+    x = x.transpose(1, 2).reshape(batch * dilation, phase_len, dim).contiguous().transpose(1, 2)
+    if seq_idx is not None:
+        seq_idx = F.pad(seq_idx, (0, pad)).reshape(batch, phase_len, dilation).transpose(1, 2)
+        seq_idx = seq_idx.reshape(batch * dilation, phase_len).contiguous()
+    out = CausalConv1dFn.apply(x, weight, bias, seq_idx, None, False, None, activation)
+    out = out.transpose(1, 2).reshape(batch, dilation, phase_len, dim).transpose(1, 2)
+    return out.reshape(batch, phase_len * dilation, dim)[:, :seqlen].transpose(1, 2)
 
 
 def causal_conv1d_ref(
@@ -137,6 +155,7 @@ def causal_conv1d_ref(
     return_final_states=False,
     final_states_out=None,
     activation=None,
+    dilation=1,
 ):
     """
     x: (batch, dim, seqlen)
@@ -153,8 +172,10 @@ def causal_conv1d_ref(
     x = x.to(weight.dtype)
     seqlen = x.shape[-1]
     dim, width = weight.shape
+    if initial_states is not None and dilation != 1:
+        raise NotImplementedError("initial_states is not supported with dilation > 1")
     if initial_states is None:
-        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=width - 1, groups=dim)
+        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=(width - 1) * dilation, groups=dim, dilation=dilation)
     else:
         x = torch.cat([initial_states, x], dim=-1)
         out = F.conv1d(x, weight.unsqueeze(1), bias, padding=0, groups=dim)

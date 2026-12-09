@@ -81,6 +81,7 @@ from .pruners import (
     block_within_dim_pruner,
     config_filter,
     descriptor_box_pruner,
+    dgrad_grouped_warps_pruner,
     compose_pruners,
     smem_pruner,
     warp_spec_compile_guard_pruner,
@@ -100,9 +101,15 @@ from .scheduling import build_tile_layout, resolve_grouped_tile
 
 @triton.jit
 def _dgrad_load_weight(
-    b_ptrs, b_descriptor, row0, n_off, kb_off,
-    BLOCK_ROWS: tl.constexpr, BLOCK_COLS: tl.constexpr,
-    B_MEMORY_MODE: tl.constexpr, GROUPED: tl.constexpr = False,
+    b_ptrs,
+    b_descriptor,
+    row0,
+    n_off,
+    kb_off,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+    B_MEMORY_MODE: tl.constexpr,
+    GROUPED: tl.constexpr = False,
 ):
     """One ``[BN, BK_bytes]`` weight tile: the explicit pointer tile, or the host-TMA box at the
     same absolute offset. The box is a natural contiguous window — unlike the forward's gated
@@ -223,8 +230,7 @@ def dgrad_matmul_2d_kernel(
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_k = pid_k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
     offs_kb = tl.minimum(
-        pid_k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE)
-        + tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
+        pid_k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE) + tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
         K // WEIGHT_VALUES_PER_BYTE - 1,
     )
     offs_kg = tl.minimum(
@@ -241,28 +247,27 @@ def dgrad_matmul_2d_kernel(
     # SWAP_AB is the WEIGHT's viewpoint, inverted for activations: True = rows-major [BM, BN]
     dy_ptrs = operand_tile_ptrs(A, offs_m, offs_n0, stride_a_m, stride_a_n, A_MEMORY_MODE, True)
     b_ptrs = operand_tile_ptrs(B, offs_n0, offs_kb, stride_b_n, stride_b_k, B_MEMORY_MODE, True)
-    bs_ptrs = (
-        Bs + (offs_n0[:, None] // SCALE_ROW_DIV) * stride_bs_n + offs_kg[None, :] * stride_bs_k
-    )
+    bs_ptrs = Bs + (offs_n0[:, None] // SCALE_ROW_DIV) * stride_bs_n + offs_kg[None, :] * stride_bs_k
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_K), dtype=tl.float32)
     for n in tl.range(0, tl.cdiv(N, BLOCK_SIZE_N), warp_specialize=WARP_SPEC):
         n_off = n * BLOCK_SIZE_N
-        dy = load_grouped_act_tile(
-            dy_ptrs, ADescriptor, pid_m * BLOCK_SIZE_M, n_off, m_mask, 0, A_MEMORY_MODE
-        )
+        dy = load_grouped_act_tile(dy_ptrs, ADescriptor, pid_m * BLOCK_SIZE_M, n_off, m_mask, 0, A_MEMORY_MODE)
         # the tile the reduction wants is the weight's NATURAL layout: n leads, k contiguous
         w = _dgrad_load_weight(
-            b_ptrs, BDescriptor, 0, n_off,
+            b_ptrs,
+            BDescriptor,
+            0,
+            n_off,
             pid_k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
-            BLOCK_SIZE_N, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE, B_MEMORY_MODE,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE,
+            B_MEMORY_MODE,
         )
         w_scale = tl.load(bs_ptrs)
         accumulator += tl.dot(
             dy.to(tl.bfloat16),
-            _dgrad_weight_tile(
-                w, w_scale, BLOCK_SIZE_N, BLOCK_SIZE_K, SCALE_GROUP_K, tl.bfloat16
-            ),
+            _dgrad_weight_tile(w, w_scale, BLOCK_SIZE_N, BLOCK_SIZE_K, SCALE_GROUP_K, tl.bfloat16),
         )
         dy_ptrs += BLOCK_SIZE_N * stride_a_n
         b_ptrs += BLOCK_SIZE_N * stride_b_n
@@ -300,9 +305,7 @@ def dgrad_matmul_2d(
     values_per_byte = 2 if W.dtype == torch.uint8 else 1
     K = W.shape[1] * values_per_byte
     assert W.shape[0] == N, f"weight rows {W.shape[0]} != dY's N {N}"
-    assert K % scale_group_k == 0, (
-        f"K={K} must be a whole number of scale groups ({scale_group_k})"
-    )
+    assert K % scale_group_k == 0, f"K={K} must be a whole number of scale groups ({scale_group_k})"
 
     dX = torch.empty(M, K, device=dY.device, dtype=output_dtype or dY.dtype)
     grid = lambda META: (  # noqa: E731
@@ -365,6 +368,7 @@ def dgrad_matmul_2d(
     reset_to_zero=("C",),
     prune_configs_by={
         "early_config_prune": compose_pruners(
+            dgrad_grouped_warps_pruner(),
             block_within_dim_pruner("N"),  # exact N-loop: no tail mask, constant-stride advance
             config_filter(  # the scale row advances by BN // SCALE_ROW_DIV — must be whole
                 lambda c, a: c.kwargs["BLOCK_SIZE_N"] % max(a.get("SCALE_ROW_DIV", 1), 1) == 0
@@ -437,24 +441,21 @@ def dgrad_matmul_grouped_kernel(
     num_k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
 
     for tile_id in tl.range(start_pid, total_m_tiles * num_k_tiles, NUM_SMS):
-        pid_k, _, expert_id64, in_row, out_row, row_mask, offs_k, row0, _, m_start = (
-            resolve_grouped_tile(
-                tile_id,
-                num_k_tiles,
-                exp_start,
-                freqs,
-                tile_start_excl,
-                e_offs,
-                GatherIdx,
-                ScatterIdx,
-                BLOCK_SIZE_K,
-                BLOCK_SIZE_M,
-                False,
-            )
+        pid_k, _, expert_id64, in_row, out_row, row_mask, offs_k, row0, _, m_start = resolve_grouped_tile(
+            tile_id,
+            num_k_tiles,
+            exp_start,
+            freqs,
+            tile_start_excl,
+            e_offs,
+            GatherIdx,
+            ScatterIdx,
+            BLOCK_SIZE_K,
+            BLOCK_SIZE_M,
+            False,
         )
         offs_kb = tl.minimum(
-            pid_k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE)
-            + tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
+            pid_k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE) + tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
             K // WEIGHT_VALUES_PER_BYTE - 1,
         )
         offs_kg = tl.minimum(
@@ -470,17 +471,9 @@ def dgrad_matmul_grouped_kernel(
         # [K, rows], so both of these want True to get the rows-major tiles the dot expects
         # ([BM, BN] and [BN, BK]). Only the pointer arm is affected — the descriptor arm returns
         # the scalar base and reads its box from the descriptor.
-        dy_ptrs = operand_tile_ptrs(
-            A, out_row, offs_n0, stride_a_m, stride_a_n, A_MEMORY_MODE, True
-        )
-        b_ptrs = operand_tile_ptrs(
-            b_base, offs_n0, offs_kb, stride_b_n, stride_b_k, B_MEMORY_MODE, True
-        )
-        bs_ptrs = (
-            bs_base
-            + (offs_n0[:, None] // SCALE_ROW_DIV) * stride_bs_n
-            + offs_kg[None, :] * stride_bs_k
-        )
+        dy_ptrs = operand_tile_ptrs(A, out_row, offs_n0, stride_a_m, stride_a_n, A_MEMORY_MODE, True)
+        b_ptrs = operand_tile_ptrs(b_base, offs_n0, offs_kb, stride_b_n, stride_b_k, B_MEMORY_MODE, True)
+        bs_ptrs = bs_base + (offs_n0[:, None] // SCALE_ROW_DIV) * stride_bs_n + offs_kg[None, :] * stride_bs_k
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_K), dtype=tl.float32)
         for n in tl.range(0, tl.cdiv(N, BLOCK_SIZE_N), warp_specialize=WARP_SPEC):
@@ -491,20 +484,30 @@ def dgrad_matmul_grouped_kernel(
             # and with a gather-only launch (ScatterIdx None, in_row = the accumulation targets)
             # it anchors the box at a TOKEN id, reading the wrong dY rows.
             dy = load_grouped_act_tile(
-                dy_ptrs, ADescriptor, tl.min(out_row).to(tl.int32), n_off, row_mask, out_row,
-                A_MEMORY_MODE, ScatterIdx is not None,
+                dy_ptrs,
+                ADescriptor,
+                tl.min(out_row).to(tl.int32),
+                n_off,
+                row_mask,
+                out_row,
+                A_MEMORY_MODE,
+                ScatterIdx is not None,
             )
             w = _dgrad_load_weight(
-                b_ptrs, BDescriptor, row0, n_off,
+                b_ptrs,
+                BDescriptor,
+                row0,
+                n_off,
                 pid_k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
-                BLOCK_SIZE_N, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE, B_MEMORY_MODE, True,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE,
+                B_MEMORY_MODE,
+                True,
             )
             w_scale = tl.load(bs_ptrs)
             accumulator += tl.dot(
                 dy.to(tl.bfloat16),
-                _dgrad_weight_tile(
-                    w, w_scale, BLOCK_SIZE_N, BLOCK_SIZE_K, SCALE_GROUP_K, tl.bfloat16
-                ),
+                _dgrad_weight_tile(w, w_scale, BLOCK_SIZE_N, BLOCK_SIZE_K, SCALE_GROUP_K, tl.bfloat16),
             )
             dy_ptrs += BLOCK_SIZE_N * stride_a_n
             b_ptrs += BLOCK_SIZE_N * stride_b_n
@@ -572,9 +575,7 @@ def dgrad_matmul_grouped(
     values_per_byte = 2 if W.dtype == torch.uint8 else 1
     K = W.shape[2] * values_per_byte
     assert W.shape[1] == N, f"weight N {W.shape[1]} != dY's N {N}"
-    assert K % scale_group_k == 0, (
-        f"K={K} must be a whole number of scale groups ({scale_group_k})"
-    )
+    assert K % scale_group_k == 0, f"K={K} must be a whole number of scale groups ({scale_group_k})"
 
     num_experts = W.shape[0]
     num_sms = sm_count(dY.device.index)
@@ -630,8 +631,7 @@ def dgrad_matmul_grouped(
 
 
 @triton.jit
-def _glu_grad(g, u, dh, ACT_FN: tl.constexpr, SWIGLU_ALPHA: tl.constexpr,
-              SWIGLU_LIMIT: tl.constexpr):
+def _glu_grad(g, u, dh, ACT_FN: tl.constexpr, SWIGLU_ALPHA: tl.constexpr, SWIGLU_LIMIT: tl.constexpr):
     """(dgate, dup) for one tile, mirroring ``epilogue.glu`` arm for arm.
 
     The alpha arm is ``(u + 1) * g * sigmoid(ALPHA * g)`` — the ``+1`` is load-bearing and easy to
@@ -639,11 +639,7 @@ def _glu_grad(g, u, dh, ACT_FN: tl.constexpr, SWIGLU_ALPHA: tl.constexpr,
     else. ``SWIGLU_LIMIT`` clamps gate ABOVE and up to ``[-LIMIT, LIMIT]``, so the gradient is zero
     wherever the forward saturated. Single return; only the taken arms compile."""
     gc = tl.minimum(g, SWIGLU_LIMIT) if SWIGLU_LIMIT is not None else g
-    uc = (
-        tl.minimum(tl.maximum(u, -SWIGLU_LIMIT), SWIGLU_LIMIT)
-        if SWIGLU_LIMIT is not None
-        else u
-    )
+    uc = tl.minimum(tl.maximum(u, -SWIGLU_LIMIT), SWIGLU_LIMIT) if SWIGLU_LIMIT is not None else u
     if SWIGLU_ALPHA is not None:
         sig = tl.sigmoid(gc * SWIGLU_ALPHA)
         act = gc * sig
@@ -672,10 +668,19 @@ def _glu_backward_kernel(
     Z,  # (M, 2*INTER) pre-activation, gate at even columns / up at odd
     DH,  # (M, INTER) gradient w.r.t. the GLU output
     DZ,  # (M, 2*INTER) output, interleaved to match Z
-    M, INTER,
-    stride_z_m, stride_z_n, stride_dh_m, stride_dh_n, stride_dz_m, stride_dz_n,
-    ACT_FN: tl.constexpr, SWIGLU_ALPHA: tl.constexpr, SWIGLU_LIMIT: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_I: tl.constexpr,
+    M,
+    INTER,
+    stride_z_m,
+    stride_z_n,
+    stride_dh_m,
+    stride_dh_n,
+    stride_dz_m,
+    stride_dz_n,
+    ACT_FN: tl.constexpr,
+    SWIGLU_ALPHA: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_I: tl.constexpr,
 ):
     """Elementwise GLU backward over the interleaved layout. Gate ``j`` sits at column ``2j`` and
     up at ``2j+1``, so one tile reads both halves with a stride-2 pair of loads and writes them
@@ -689,7 +694,8 @@ def _glu_backward_kernel(
     u = tl.load(z_gate + stride_z_n, mask=mask, other=0.0).to(tl.float32)
     dh = tl.load(
         DH + offs_m[:, None] * stride_dh_m + offs_i[None, :] * stride_dh_n,
-        mask=mask, other=0.0,
+        mask=mask,
+        other=0.0,
     ).to(tl.float32)
 
     dg, du = _glu_grad(g, u, dh, ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT)
@@ -722,10 +728,23 @@ def glu_backward(
     )
     with device_context(Z.device):
         compile_time_only_triton_wrap(_glu_backward_kernel)[grid](
-            Z, dH, dZ, M, INTER,
-            Z.stride(0), Z.stride(1), dH.stride(0), dH.stride(1), dZ.stride(0), dZ.stride(1),
-            ACT_FN=act_fn, SWIGLU_ALPHA=swiglu_alpha, SWIGLU_LIMIT=swiglu_limit,
-            BLOCK_SIZE_M=32, BLOCK_SIZE_I=64, num_warps=4,
+            Z,
+            dH,
+            dZ,
+            M,
+            INTER,
+            Z.stride(0),
+            Z.stride(1),
+            dH.stride(0),
+            dH.stride(1),
+            dZ.stride(0),
+            dZ.stride(1),
+            ACT_FN=act_fn,
+            SWIGLU_ALPHA=swiglu_alpha,
+            SWIGLU_LIMIT=swiglu_limit,
+            BLOCK_SIZE_M=32,
+            BLOCK_SIZE_I=64,
+            num_warps=4,
         )
     return dZ
 
@@ -789,8 +808,7 @@ def dgrad_matmul_batched_kernel(
 
     offs_k = pid_k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
     offs_kb = tl.minimum(
-        pid_k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE)
-        + tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
+        pid_k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE) + tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
         K // WEIGHT_VALUES_PER_BYTE - 1,
     )
     offs_kg = tl.minimum(
@@ -814,14 +832,8 @@ def dgrad_matmul_batched_kernel(
         ).to(tl.float32)
         offs_nc = tl.minimum(offs_n, N - 1)  # clamp: dy is already zeroed past N
         w = tl.load(b_base + offs_nc[:, None] * stride_b_n + offs_kb[None, :] * stride_b_k)
-        w_scale = tl.load(
-            bs_base
-            + (offs_nc[:, None] // SCALE_ROW_DIV) * stride_bs_n
-            + offs_kg[None, :] * stride_bs_k
-        )
-        wdeq = _dgrad_weight_tile(
-            w, w_scale, BLOCK_SIZE_N, BLOCK_SIZE_K, SCALE_GROUP_K, tl.float32
-        )
+        w_scale = tl.load(bs_base + (offs_nc[:, None] // SCALE_ROW_DIV) * stride_bs_n + offs_kg[None, :] * stride_bs_k)
+        wdeq = _dgrad_weight_tile(w, w_scale, BLOCK_SIZE_N, BLOCK_SIZE_K, SCALE_GROUP_K, tl.float32)
         accumulator += tl.sum(dy[:, None] * wdeq, axis=0)
 
     if BsGlobal is not None:  # NVFP4's second level, this row's expert
@@ -859,11 +871,26 @@ def dgrad_matmul_batched(
     grid = lambda META: (S, triton.cdiv(K, META["BLOCK_SIZE_K"]))  # noqa: E731
     with device_context(dY.device):
         compile_time_only_triton_wrap(dgrad_matmul_batched_kernel)[grid](
-            dY, W, Ws, w_global_scale, global_scale_stride(w_global_scale), dX, expert_ids, S, N, K,
-            dY.stride(0), dY.stride(1),
-            W.stride(0), W.stride(1), W.stride(2),
-            Ws.stride(0), Ws.stride(1), Ws.stride(2),
-            dX.stride(0), dX.stride(1),
+            dY,
+            W,
+            Ws,
+            w_global_scale,
+            global_scale_stride(w_global_scale),
+            dX,
+            expert_ids,
+            S,
+            N,
+            K,
+            dY.stride(0),
+            dY.stride(1),
+            W.stride(0),
+            W.stride(1),
+            W.stride(2),
+            Ws.stride(0),
+            Ws.stride(1),
+            Ws.stride(2),
+            dX.stride(0),
+            dX.stride(1),
             SCALE_GROUP_K=scale_group_k,
             SCALE_ROW_DIV=scale_row_div,
             WEIGHT_VALUES_PER_BYTE=values_per_byte,
@@ -871,10 +898,10 @@ def dgrad_matmul_batched(
     return dX
 
 
-
 # ── gradient products, per format family ─────────────────────────────────────────
 # What each format's dgrad actually computes. ``backward.py`` holds only the table saying which
 # op gets which of these — compute lives here, attachment lives there.
+
 
 def _dgrad_mx(dY, B, Bs, b_global, out_dtype):
     """dA for an MX/NVFP4 weight: contract N on the forward-oriented weight (see backward.py).
@@ -900,10 +927,16 @@ def _dgrad_mx(dY, B, Bs, b_global, out_dtype):
     group = K // Bs.shape[-1]
     row_div = max(B.shape[-2] // Bs.shape[-2], 1)
     dX = dgrad_matmul_2d(
-        dY.contiguous(), B, Bs, group, row_div, output_dtype=torch.float32,
+        dY.contiguous(),
+        B,
+        Bs,
+        group,
+        row_div,
+        output_dtype=torch.float32,
         w_global_scale=normalize_global_scale(b_global, 1),
     )
     return dX.to(out_dtype)
+
 
 def _dgrad_transposed_weight(dY, B, Bs, out_dtype):
     """dA on the QUANTIZED weight, reoriented by transposition. Valid when the scale does not
@@ -917,6 +950,7 @@ def _dgrad_transposed_weight(dY, B, Bs, out_dtype):
     Bs_t = Bs if Bs.numel() == 1 else Bs.t().contiguous()
     return matmul_2d(dY.contiguous(), B.t(), None, Bs_t, output_dtype=out_dtype)
 
+
 def _dgrad_grouped(ctx, dY, B, Bs, expert_start, gather_idx, scatter_idx, b_global):
     """Routed dgrad. GATE is not a case to handle: the gradient of a gate|up GEMM is an UNGATED
     product at the doubled N extent, which is what a 2N-row weight already is. The forward's two
@@ -928,9 +962,15 @@ def _dgrad_grouped(ctx, dY, B, Bs, expert_start, gather_idx, scatter_idx, b_glob
     values_per_byte = 2 if B.dtype == torch.uint8 else 1
     K = B.shape[-1] * values_per_byte
     dX = dgrad_matmul_grouped(
-        dY.contiguous(), B, Bs, expert_start,
-        K // Bs.shape[-1], max(B.shape[-2] // Bs.shape[-2], 1),
-        gather_idx=gather_idx, scatter_idx=scatter_idx, output_dtype=torch.float32,
+        dY.contiguous(),
+        B,
+        Bs,
+        expert_start,
+        K // Bs.shape[-1],
+        max(B.shape[-2] // Bs.shape[-2], 1),
+        gather_idx=gather_idx,
+        scatter_idx=scatter_idx,
+        output_dtype=torch.float32,
         num_input_rows=getattr(ctx, "a_rows", None),
         w_global_scale=normalize_global_scale(b_global, B.shape[0]),
     )
@@ -938,6 +978,7 @@ def _dgrad_grouped(ctx, dY, B, Bs, expert_start, gather_idx, scatter_idx, b_glob
 
 
 __all__: list[str] = []
+
 
 def _register(name: str, saved: tuple[int, ...], dgrad):
     """Attach a backward to one op. ``saved`` names the positional inputs backward needs — they
@@ -953,7 +994,6 @@ def _register(name: str, saved: tuple[int, ...], dgrad):
         # routed dgrad accumulates into SOURCE tokens, which is a different row count from the
         # routed rows the op consumed whenever a gather map is in play
         ctx.a_rows = inputs[0].shape[0]
-
 
     def backward(ctx, *grads):
         # torch matches backward's return against `tree_flatten(args, is_leaf=not_list_of_tensor)`
@@ -971,21 +1011,21 @@ def _register(name: str, saved: tuple[int, ...], dgrad):
             dY = dY[0]
         return (dgrad(ctx, dY, *ctx.saved_tensors),) + (None,) * (n_grads - 1)
 
-    torch.library.register_autograd(
-        add_op_namespace_prefix(name), backward, setup_context=setup_context
-    )
+    torch.library.register_autograd(add_op_namespace_prefix(name), backward, setup_context=setup_context)
 
 
 # block-FP8 (128x128 / 1x128, fp32 or UE8M0 scales): the grid subdivides both axes, so dgrad
 # reuses the quantized weight through a transposed view.
 _register(
-    "w8a8_block_dynamic_fp8_matmul", saved=(1, 2),
+    "w8a8_block_dynamic_fp8_matmul",
+    saved=(1, 2),
     dgrad=lambda ctx, dY, B, Bs: _dgrad_transposed_weight(dY, B, Bs, ctx.a_dtype),
 )
 
 # per-tensor FP8: a scalar scale is orientation-free, so the same route needs no reorientation.
 _register(
-    "w8a8_tensor_dynamic_fp8_matmul", saved=(1, 2),
+    "w8a8_tensor_dynamic_fp8_matmul",
+    saved=(1, 2),
     dgrad=lambda ctx, dY, B, Bs: _dgrad_transposed_weight(dY, B, Bs, ctx.a_dtype),
 )
 
@@ -994,14 +1034,16 @@ _register(
 # weight's natural (N, K) tile, dequantized per-tile in-register, so the FORWARD-oriented weight
 # serves dgrad as-is: no transposed copy, no second quantized orientation, no fp32 materialization.
 _register(
-    "mx_dynamic_matmul", saved=(1, 3, 13),
+    "mx_dynamic_matmul",
+    saved=(1, 3, 13),
     dgrad=lambda ctx, dY, B, Bs, b_global: _dgrad_mx(dY, B, Bs, b_global, ctx.a_dtype),
 )
 
 # Weight-only (W4A16 / W8A16) — the QLoRA format: a frozen 4-bit base weight with raw bf16
 # activations. Same route; the weight takes no gradient, so nothing here needs a master copy.
 _register(
-    "mx_weight_only_matmul_2d", saved=(1, 2, 9),
+    "mx_weight_only_matmul_2d",
+    saved=(1, 2, 9),
     dgrad=lambda ctx, dY, B, Bs, b_global: _dgrad_mx(dY, B, Bs, b_global, ctx.a_dtype),
 )
 
@@ -1015,8 +1057,12 @@ def _dgrad_batched(ctx, dY, B, Bs, expert_ids, b_global):
     values_per_byte = 2 if B.dtype == torch.uint8 else 1
     K = B.shape[-1] * values_per_byte
     dX = dgrad_matmul_batched(
-        dY.contiguous(), B, Bs, expert_ids,
-        K // Bs.shape[-1], max(B.shape[-2] // Bs.shape[-2], 1),
+        dY.contiguous(),
+        B,
+        Bs,
+        expert_ids,
+        K // Bs.shape[-1],
+        max(B.shape[-2] // Bs.shape[-2], 1),
         output_dtype=torch.float32,
         w_global_scale=normalize_global_scale(b_global, B.shape[0]),
     )
@@ -1026,7 +1072,8 @@ def _dgrad_batched(ctx, dY, B, Bs, expert_ids, b_global):
 # Routed MoE, weight-only — QLoRA on an MoE model. Positional slots: B=1, Bs=2, expert_start=3,
 # gather_idx=10, scatter_idx=11, b_global_scale=12.
 _register(
-    "mx_weight_only_matmul_grouped", saved=(1, 2, 3, 10, 11, 12),
+    "mx_weight_only_matmul_grouped",
+    saved=(1, 2, 3, 10, 11, 12),
     dgrad=_dgrad_grouped,
 )
 
@@ -1036,7 +1083,8 @@ _register(
 # path with no grad_fn at all. That is the path a PEFT LoRA on fp8 experts actually runs.
 # Positional slots: B=1, Bs=3, expert_start=4, gather_idx=14, scatter_idx=15; no global scale.
 _register(
-    "w8a8_block_dynamic_fp8_matmul_grouped", saved=(1, 3, 4, 14, 15),
+    "w8a8_block_dynamic_fp8_matmul_grouped",
+    saved=(1, 3, 4, 14, 15),
     dgrad=lambda ctx, dY, B, Bs, es, gi, si: _dgrad_grouped(ctx, dY, B, Bs, es, gi, si, None),
 )
 
@@ -1044,6 +1092,7 @@ _register(
 # it needs a formula too — without one, finetuning against `batched_mm` silently trains nothing.
 # Rows are not expert-sorted here: slot 3 is per-row `expert_ids`, not `expert_start`.
 _register(
-    "mx_weight_only_matmul_batched", saved=(1, 2, 3, 12),
+    "mx_weight_only_matmul_batched",
+    saved=(1, 2, 3, 12),
     dgrad=_dgrad_batched,
 )

@@ -247,6 +247,15 @@ def test_requested_by_threads_to_build_inputs_only_when_set():
     assert all(a.body["inputs"]["requested_by"] == "someone" for a in with_user)
 
 
+def test_torch_dispatches_linux_and_mac_but_not_windows():
+    with mock.patch.object(dispatch, "WINDOWS_KERNELS", {"somekernel"}):
+        actions = _build_actions(_plan(backends=["cuda", "metal"], torch_version="2.16"))
+    assert [(a.workflow, a.body["inputs"]["torch"]) for a in actions] == [
+        ("build-mac.yaml", "2.16"),
+        ("build.yaml", "2.16"),
+    ]
+
+
 # select_workflows: backend-union and Windows-gate cases (single-backend rows omitted).
 ROUTING_TRUTH_TABLE = [
     (["cuda"], False, {"build.yaml"}),

@@ -116,14 +116,10 @@ def test_dgrad_format_is_only_divisors():
             tile = W[i * 128 : (i + 1) * 128, j * 128 : (j + 1) * 128].float()
             s = tile.abs().max().clamp(min=1e-12) / 448.0
             blk[i, j] = s
-            Wq[i * 128 : (i + 1) * 128, j * 128 : (j + 1) * 128] = (tile / s).to(
-                torch.float8_e4m3fn
-            )
+            Wq[i * 128 : (i + 1) * 128, j * 128 : (j + 1) * 128] = (tile / s).to(torch.float8_e4m3fn)
 
     dX = dgrad_matmul_2d(dY, Wq, blk, 128, 128, output_dtype=torch.float32)
-    floor = dY.float() @ (
-        Wq.float() * blk.repeat_interleave(128, 0).repeat_interleave(128, 1)[:N, :K]
-    )
+    floor = dY.float() @ (Wq.float() * blk.repeat_interleave(128, 0).repeat_interleave(128, 1)[:N, :K])
     assert _rel(dX, floor) < 5e-3, f"dgrad diverges from its own floor: {_rel(dX, floor):.2e}"
 
 
@@ -160,15 +156,19 @@ def test_dgrad_grouped_routed():
     scatter_idx = torch.arange(S, device=TEST_DEVICE, dtype=torch.int32)
 
     dX = dgrad_matmul_grouped(
-        dY, Wq, Ws, expert_start, 32, 1,
-        gather_idx=gather_idx, scatter_idx=scatter_idx, output_dtype=torch.float32,
+        dY,
+        Wq,
+        Ws,
+        expert_start,
+        32,
+        1,
+        gather_idx=gather_idx,
+        scatter_idx=scatter_idx,
+        output_dtype=torch.float32,
     )
     assert dX.shape == (S, Ke), f"expected {(S, Ke)}, got {tuple(dX.shape)}"
 
-    Wdeq = (
-        Wq.float()
-        * torch.pow(2.0, Ws.view(torch.uint8).float() - 127).repeat_interleave(32, -1)[..., :Ke]
-    )
+    Wdeq = Wq.float() * torch.pow(2.0, Ws.view(torch.uint8).float() - 127).repeat_interleave(32, -1)[..., :Ke]
     rows = torch.arange(S, device=TEST_DEVICE)
     expert_of_row = torch.bucketize(rows, expert_start[1:].long(), right=True).clamp(max=E - 1)
     floor = torch.einsum("sn,snk->sk", dY.float(), Wdeq[expert_of_row])
@@ -177,8 +177,14 @@ def test_dgrad_grouped_routed():
 
 @pytest.mark.parametrize(
     "act_fn,alpha,limit",
-    [("silu", None, None), ("gelu", None, None), ("relu", None, None),
-     ("silu", 1.702, None), ("silu", 1.702, 7.0), ("silu", None, 7.0)],
+    [
+        ("silu", None, None),
+        ("gelu", None, None),
+        ("relu", None, None),
+        ("silu", 1.702, None),
+        ("silu", 1.702, 7.0),
+        ("silu", None, 7.0),
+    ],
 )
 def test_glu_backward_arms_match_autograd(act_fn, alpha, limit):
     """Every GLU arm against torch autograd on the interleaved forward.
@@ -229,6 +235,7 @@ def test_dgrad_block_fp8_transposed_views():
 
 
 # ── end to end: the public op, .backward(), and the gradient that comes out ──────
+
 
 def test_quantized_linear_autograd():
     """Gradients arrive through `.backward()` and match a bf16 reference to fp8 tolerance.
@@ -305,10 +312,7 @@ def test_dgrad_batched_per_row_expert():
     dX = dgrad_matmul_batched(dY, Wq, Ws, expert_ids, 32, 1, output_dtype=torch.float32)
     assert dX.shape == (S, Ke), f"expected {(S, Ke)}, got {tuple(dX.shape)}"
 
-    Wdeq = (
-        Wq.float()
-        * torch.pow(2.0, Ws.view(torch.uint8).float() - 127).repeat_interleave(32, -1)[..., :Ke]
-    )
+    Wdeq = Wq.float() * torch.pow(2.0, Ws.view(torch.uint8).float() - 127).repeat_interleave(32, -1)[..., :Ke]
     floor = torch.einsum("sn,snk->sk", dY.float(), Wdeq[expert_ids.long()])
     assert _rel(dX, floor) < 5e-3, f"batched dgrad diverges from its floor: {_rel(dX, floor):.2e}"
 
@@ -329,13 +333,12 @@ def test_dgrad_grouped_accumulates_over_top_k():
 
     # each token -> tk DISTINCT experts, then sort the (token, expert) pairs by expert so the
     # rows are expert-contiguous, which is the layout the grouped schedule guarantees
-    experts = torch.stack([torch.randperm(E)[:tk] for _ in range(T)])       # (T, tk)
+    experts = torch.stack([torch.randperm(E)[:tk] for _ in range(T)])  # (T, tk)
     pairs = [(int(e), t) for t in range(T) for e in experts[t]]
     pairs.sort()
     gather_idx = torch.tensor([t for _, t in pairs], device=TEST_DEVICE, dtype=torch.int32)
     counts = torch.bincount(torch.tensor([e for e, _ in pairs]), minlength=E)
-    expert_start = torch.cat([torch.zeros(1, dtype=torch.long), counts.cumsum(0)]).to(
-        TEST_DEVICE, torch.int32)
+    expert_start = torch.cat([torch.zeros(1, dtype=torch.long), counts.cumsum(0)]).to(TEST_DEVICE, torch.int32)
     assert int(expert_start[-1]) == S
 
     dY = torch.randn(S, Ne, device=TEST_DEVICE, dtype=torch.bfloat16)
@@ -344,16 +347,22 @@ def test_dgrad_grouped_accumulates_over_top_k():
     Wq, Ws = Wq.reshape(E, Ne, Ke), Ws.reshape(E, Ne, -1)
 
     dX = dgrad_matmul_grouped(
-        dY, Wq, Ws, expert_start, 32, 1,
-        gather_idx=gather_idx, scatter_idx=None, output_dtype=torch.float32,
+        dY,
+        Wq,
+        Ws,
+        expert_start,
+        32,
+        1,
+        gather_idx=gather_idx,
+        scatter_idx=None,
+        output_dtype=torch.float32,
         num_input_rows=T,
     )
     assert dX.shape == (T, Ke), f"gradient must be in SOURCE space {(T, Ke)}, got {tuple(dX.shape)}"
 
-    Wdeq = (Wq.float()
-            * torch.pow(2.0, Ws.view(torch.uint8).float() - 127).repeat_interleave(32, -1)[..., :Ke])
+    Wdeq = Wq.float() * torch.pow(2.0, Ws.view(torch.uint8).float() - 127).repeat_interleave(32, -1)[..., :Ke]
     floor = torch.zeros(T, Ke, device=TEST_DEVICE, dtype=torch.float32)
-    for s, (e, t) in enumerate(pairs):          # the sum a store would collapse to one term
+    for s, (e, t) in enumerate(pairs):  # the sum a store would collapse to one term
         floor[t] += dY[s].float() @ Wdeq[e]
     assert _rel(dX, floor) < 5e-3, f"top-k accumulation diverges: {_rel(dX, floor):.2e}"
 
@@ -375,22 +384,27 @@ def test_dgrad_grouped_every_admitted_config_accumulates():
     pairs = sorted((int(e), t) for t in range(T) for e in experts[t])
     gather_idx = torch.tensor([t for _, t in pairs], device=TEST_DEVICE, dtype=torch.int32)
     counts = torch.bincount(torch.tensor([e for e, _ in pairs]), minlength=E)
-    expert_start = torch.cat([torch.zeros(1, dtype=torch.long), counts.cumsum(0)]).to(
-        TEST_DEVICE, torch.int32)
+    expert_start = torch.cat([torch.zeros(1, dtype=torch.long), counts.cumsum(0)]).to(TEST_DEVICE, torch.int32)
     dY = torch.randn(S, Ne, device=TEST_DEVICE, dtype=torch.bfloat16)
     W = torch.randn(E, Ne, Ke, device=TEST_DEVICE, dtype=torch.bfloat16) * 0.1
     Wq, Ws = fg.mxfp8_act_quant(W.reshape(E * Ne, Ke))
     Wq, Ws = Wq.reshape(E, Ne, Ke), Ws.reshape(E, Ne, -1)
-    Wdeq = (Wq.float()
-            * torch.pow(2.0, Ws.view(torch.uint8).float() - 127).repeat_interleave(32, -1)[..., :Ke])
+    Wdeq = Wq.float() * torch.pow(2.0, Ws.view(torch.uint8).float() - 127).repeat_interleave(32, -1)[..., :Ke]
     floor = torch.zeros(T, Ke, device=TEST_DEVICE, dtype=torch.float32)
     for s, (e, t) in enumerate(pairs):
         floor[t] += dY[s].float() @ Wdeq[e]
 
     def launch():
         return dgrad_matmul_grouped(
-            dY, Wq, Ws, expert_start, 32, 1,
-            gather_idx=gather_idx, scatter_idx=None, output_dtype=torch.float32,
+            dY,
+            Wq,
+            Ws,
+            expert_start,
+            32,
+            1,
+            gather_idx=gather_idx,
+            scatter_idx=None,
+            output_dtype=torch.float32,
             num_input_rows=T,
         )
 

@@ -20,7 +20,17 @@ from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 from .bayesian_autotuner import bayesian_autotune
 from .formats import global_scale_stride, is_per_expert_global
 from ._ops import add_op_namespace_prefix
-from .compat import FP8_DTYPE, MX_SCALE_GROUP_K, NVFP4_SCALE_GROUP_K, compile_time_only_triton_op, compile_time_only_triton_wrap, device_context, is_blackwell, pdl_launch_kwargs
+from .compat import (
+    FP8_DTYPE,
+    MX_SCALE_GROUP_K,
+    NVFP4_SCALE_GROUP_K,
+    compile_time_only_triton_op,
+    compile_time_only_triton_wrap,
+    device_context,
+    is_blackwell,
+    pdl_launch_kwargs,
+    FP8_MAX,
+)
 from .swizzle import swizzle_store_block
 from .scheduling import build_tile_layout, resolve_tile_inline
 
@@ -28,9 +38,7 @@ from .scheduling import build_tile_layout, resolve_tile_inline
 
 
 @triton.jit
-def fp8_act_quant_inline(
-    a_raw, TRANSPOSED: tl.constexpr = False, UE8M0: tl.constexpr = False
-):
+def fp8_act_quant_inline(a_raw, TRANSPOSED: tl.constexpr = False, UE8M0: tl.constexpr = False):
     """Inline FP8 (E4M3) activation quant for the W8A8 block-scale path.
 
     Per-token amax → fp32 scale ``amax/448`` (floored at 1e-12 against zero rows)
@@ -107,7 +115,7 @@ def mx_act_quant_inline(
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     SCALE_GROUP_K: tl.constexpr,
-    FORMAT: tl.constexpr = "mxfp8",
+    FORMAT: tl.constexpr = tl.constexpr("mxfp8"),
 ):
     """Inline MX activation quant, one helper for both value grids. Per-row, per-K-group
     amax → UE8M0 scale (ceil to the next power of two via the exponent-bump trick, the
@@ -121,9 +129,7 @@ def mx_act_quant_inline(
       scale before the E2M1 grid — returns ``((M, K//2) uint8, (M, K // SCALE_GROUP_K) E4M3)``.
 
     Only the taken format arm compiles."""
-    a_groups = tl.reshape(
-        a_raw, (BLOCK_SIZE_M, BLOCK_SIZE_K // SCALE_GROUP_K, SCALE_GROUP_K)
-    )
+    a_groups = tl.reshape(a_raw, (BLOCK_SIZE_M, BLOCK_SIZE_K // SCALE_GROUP_K, SCALE_GROUP_K))
     amax = tl.max(tl.abs(a_groups), axis=2)
     if FORMAT == "nvfp4":
         # E4M3 scale (amax/6 rounded to E4M3, NOT a power of two); values divide by the
@@ -217,14 +223,12 @@ def e2m1_to_bf16(b_packed):
         lo = (pair & 0xFFFF).to(tl.uint16)
         hi = (pair >> 16).to(tl.uint16)
         paired = tl.trans(tl.join(lo, hi), 0, 2, 1)
-        f16 = tl.reshape(
-            paired, (2 * b_packed.shape[0], b_packed.shape[1])
-        ).to(tl.float16, bitcast=True)
+        f16 = tl.reshape(paired, (2 * b_packed.shape[0], b_packed.shape[1])).to(tl.float16, bitcast=True)
         return f16.to(tl.bfloat16)
     lo = _e2m1_code_to_bf16_bits(b_packed & 0xF)  # [R, C] int32 (bf16 bits)
-    hi = _e2m1_code_to_bf16_bits(b_packed >> 4)   # [R, C]
-    paired = tl.join(lo, hi)                       # [R, C, 2]  (pair in last dim)
-    paired = tl.trans(paired, 0, 2, 1)             # [R, 2, C]  (pair adjacent in row dim)
+    hi = _e2m1_code_to_bf16_bits(b_packed >> 4)  # [R, C]
+    paired = tl.join(lo, hi)  # [R, C, 2]  (pair in last dim)
+    paired = tl.trans(paired, 0, 2, 1)  # [R, 2, C]  (pair adjacent in row dim)
     out = tl.reshape(paired, (2 * b_packed.shape[0], b_packed.shape[1]))  # [2R, C]
     return out.to(tl.uint16).to(tl.bfloat16, bitcast=True)
 
@@ -236,8 +240,7 @@ def _e2m1_pair_to_e4m3(packed):
     integer ops per value. Both hops are exact: every E2M1 magnitude is representable in fp16
     and in E4M3, so the pair is value-identical to ``_e2m1_code_to_e4m3_bits``."""
     return tl.inline_asm_elementwise(
-        "{ .reg .b8 t; .reg .b32 f; cvt.u8.u16 t, $1; cvt.rn.f16x2.e2m1x2 f, t; "
-        "cvt.rn.satfinite.e4m3x2.f16x2 $0, f; }",
+        "{ .reg .b8 t; .reg .b32 f; cvt.u8.u16 t, $1; cvt.rn.f16x2.e2m1x2 f, t; cvt.rn.satfinite.e4m3x2.f16x2 $0, f; }",
         "=h,h",
         [packed.to(tl.uint16)],
         dtype=tl.uint16,
@@ -258,9 +261,7 @@ def e2m1_cols_to_bf16(packed):
         hi = (pair >> 16).to(tl.uint16)
         f16 = tl.interleave(lo, hi).to(tl.float16, bitcast=True)
         return f16.to(tl.bfloat16)
-    bits = tl.interleave(
-        _e2m1_code_to_bf16_bits(packed & 0xF), _e2m1_code_to_bf16_bits(packed >> 4)
-    )
+    bits = tl.interleave(_e2m1_code_to_bf16_bits(packed & 0xF), _e2m1_code_to_bf16_bits(packed >> 4))
     return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
 
 
@@ -277,9 +278,7 @@ def e2m1_cols_to_f32(packed):
         hi = (pair >> 16).to(tl.uint16)
         f16 = tl.interleave(lo, hi).to(tl.float16, bitcast=True)
         return f16.to(tl.float32)
-    bits = tl.interleave(
-        _e2m1_code_to_bf16_bits(packed & 0xF), _e2m1_code_to_bf16_bits(packed >> 4)
-    )
+    bits = tl.interleave(_e2m1_code_to_bf16_bits(packed & 0xF), _e2m1_code_to_bf16_bits(packed >> 4))
     return bits.to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
 
 
@@ -294,9 +293,7 @@ def e2m1_cols_to_e4m3(packed):
         pair = _e2m1_pair_to_e4m3(packed)
         bits = tl.interleave(pair & 0xFF, pair >> 8)
     else:
-        bits = tl.interleave(
-            _e2m1_code_to_e4m3_bits(packed & 0xF), _e2m1_code_to_e4m3_bits(packed >> 4)
-        )
+        bits = tl.interleave(_e2m1_code_to_e4m3_bits(packed & 0xF), _e2m1_code_to_e4m3_bits(packed >> 4))
     return bits.to(tl.uint8).to(tl.float8e4nv, bitcast=True)
 
 
@@ -434,10 +431,14 @@ def _mx_act_quant_kernel(
     GatherIdx,  # (S,) int32 row -> source row of X (grouped: sorted position); None = the row itself
     ExpertStart,  # (NUM_EXPERTS_POW2 + 1,) int32 cumulative sorted-row starts; read iff GROUPED
     GlobalScale,  # fp32 NVFP4 second-level global, per tensor or per expert; None ⇒ single-level (arm folds out)
-    GlobalIdx,  # (T,) row -> expert map, for a per-expert global on the DENSE grid (the batched op's own expert_ids); None on the grouped grid, whose tiles carry an expert
+    # (T,) row -> expert map, for a per-expert global on the DENSE grid (the batched op's own expert_ids); None on
+    # the grouped grid, whose tiles carry an expert
+    GlobalIdx,
     ScaleRows,  # (T, SCALE_ROWS) dense row -> its rows of the swizzled scale tiles (-1 skips); None = the row itself
     stride_global,  # expert stride of GlobalScale (0 broadcasts a scalar)
-    last_global,  # index of GlobalScale's last entry — GlobalIdx is clamped to [0, last_global]: an EP sentinel row names an off-rank expert (masked out of the GEMM, so any in-range global serves it)
+    # index of GlobalScale's last entry — GlobalIdx is clamped to [0, last_global]: an EP sentinel row names an
+    # off-rank expert (masked out of the GEMM, so any in-range global serves it)
+    last_global,
     stride_x_t,
     stride_x_k,
     T,
@@ -450,7 +451,8 @@ def _mx_act_quant_kernel(
     SWIZZLED: tl.constexpr = False,
     GROUPED: tl.constexpr = True,  # grid: expert-sorted tiles (True) vs plain dense rows (False)
     NUM_EXPERTS_POW2: tl.constexpr = 1,  # always passed explicitly; see the dense launch
-    SCALE_ROWS: tl.constexpr = 1,  # ScaleRows entries per row: top_k when a token's scales serve each of its routed rows
+    # ScaleRows entries per row: top_k when a token's scales serve each of its routed rows
+    SCALE_ROWS: tl.constexpr = 1,
     BLOCK_K: tl.constexpr = 32,
     BLOCK_T: tl.constexpr = 32,
     PDL: tl.constexpr = False,
@@ -536,13 +538,21 @@ def _mx_act_quant_kernel(
             )
     elif SWIZZLED:
         store_mx_act_scales(
-            S, SOut, so, s, row_mask, kb, T, K, SCALE_GROUP_K, BLOCK_K, True,
+            S,
+            SOut,
+            so,
+            s,
+            row_mask,
+            kb,
+            T,
+            K,
+            SCALE_GROUP_K,
+            BLOCK_K,
+            True,
             "none" if GROUPED else "blocks",
         )
     else:
-        store_mx_act_scales(
-            S, SOut, out_row, s, row_mask, kb, T, K, SCALE_GROUP_K, BLOCK_K, False, "rows"
-        )
+        store_mx_act_scales(S, SOut, out_row, s, row_mask, kb, T, K, SCALE_GROUP_K, BLOCK_K, False, "rows")
 
 
 def mx_act_quant_grouped(
@@ -572,18 +582,14 @@ def mx_act_quant_grouped(
     S = gather_idx.numel() if gather_idx is not None else T
     n_m_tiles = S // 128 + E
     packed = activation_format != "mxfp8"
-    y = torch.empty(
-        T, K // 2 if packed else K, device=x.device, dtype=torch.uint8 if packed else FP8_DTYPE
-    )
+    y = torch.empty(T, K // 2 if packed else K, device=x.device, dtype=torch.uint8 if packed else FP8_DTYPE)
     if swizzled:
         cb = triton.cdiv(K // scale_group, 4)
         scales = torch.empty(1, n_m_tiles, cb, 2, 256, device=x.device, dtype=scale_dtype)
     else:
         scales = torch.empty(T, K // scale_group, device=x.device, dtype=scale_dtype)
     with device_context(x.device):
-        compile_time_only_triton_wrap(_mx_act_quant_kernel)[
-            lambda META: (n_m_tiles, K // META["BLOCK_K"])
-        ](
+        compile_time_only_triton_wrap(_mx_act_quant_kernel)[lambda META: (n_m_tiles, K // META["BLOCK_K"])](
             x,
             y,
             None if swizzled else scales,  # S: row-major scales, affine arm only
@@ -615,7 +621,13 @@ ROUTED_ROW_MAP_BLOCK = 32
 
 @triton.jit
 def _routed_row_map_kernel(
-    ExpertStart, RowExpert, ScaleRows, ScatterIdx, S, NUM_EXPERTS_POW2: tl.constexpr, BLOCK: tl.constexpr,
+    ExpertStart,
+    RowExpert,
+    ScaleRows,
+    ScatterIdx,
+    S,
+    NUM_EXPERTS_POW2: tl.constexpr,
+    BLOCK: tl.constexpr,
     PDL: tl.constexpr = False,
 ):
     """For each routed row (expert-sorted): its expert and its row in the grouped GEMM's padded
@@ -675,8 +687,14 @@ def mx_act_quant_routed_rows(
     scale_rows = torch.empty(S, device=x.device, dtype=torch.int32) if store_swizzled else None
     with device_context(x.device):
         compile_time_only_triton_wrap(_routed_row_map_kernel)[(triton.cdiv(S, ROUTED_ROW_MAP_BLOCK),)](
-            expert_start, row_expert, scale_rows, None, S,
-            NUM_EXPERTS_POW2=E, BLOCK=ROUTED_ROW_MAP_BLOCK, **pdl_launch_kwargs(),
+            expert_start,
+            row_expert,
+            scale_rows,
+            None,
+            S,
+            NUM_EXPERTS_POW2=E,
+            BLOCK=ROUTED_ROW_MAP_BLOCK,
+            **pdl_launch_kwargs(),
         )
         compile_time_only_triton_wrap(_mx_act_quant_kernel)[
             lambda META: (triton.cdiv(S, META["BLOCK_T"]), K // META["BLOCK_K"])
@@ -736,8 +754,14 @@ def mx_act_quant_routed_scales(
     scale_rows = torch.empty(S, device=x.device, dtype=torch.int32)  # (T, top_k)
     with device_context(x.device):
         compile_time_only_triton_wrap(_routed_row_map_kernel)[(triton.cdiv(S, ROUTED_ROW_MAP_BLOCK),)](
-            expert_start, None, scale_rows, scatter_idx, S,
-            NUM_EXPERTS_POW2=E, BLOCK=ROUTED_ROW_MAP_BLOCK, **pdl_launch_kwargs(),
+            expert_start,
+            None,
+            scale_rows,
+            scatter_idx,
+            S,
+            NUM_EXPERTS_POW2=E,
+            BLOCK=ROUTED_ROW_MAP_BLOCK,
+            **pdl_launch_kwargs(),
         )
         compile_time_only_triton_wrap(_mx_act_quant_kernel)[
             lambda META: (triton.cdiv(T, META["BLOCK_T"]), K // META["BLOCK_K"])
@@ -785,14 +809,10 @@ def _swizzle_grouped_scales_kernel(
     ``ExpertStart`` (``build_tile_layout``), so no torch index build. One 128x4 block per
     (M-tile, col-block): inverse of ``load_swizzled_scale``. Padding rows write quantized-zero
     scales (the GEMM masks those rows)."""
-    exp_start, freqs, tile_start_excl, total_m_tiles, e_offs = build_tile_layout(
-        ExpertStart, NUM_EXPERTS_POW2, 128
-    )
+    exp_start, freqs, tile_start_excl, total_m_tiles, e_offs = build_tile_layout(ExpertStart, NUM_EXPERTS_POW2, 128)
     pid_m = tl.program_id(0)
     cb = tl.program_id(1)
-    _, sorted_idx, row_mask = resolve_tile_inline(
-        pid_m, exp_start, freqs, tile_start_excl, e_offs, 128
-    )
+    _, sorted_idx, row_mask = resolve_tile_inline(pid_m, exp_start, freqs, tile_start_excl, e_offs, 128)
     if GatherIdx is not None:
         src = tl.load(GatherIdx + sorted_idx, mask=row_mask, other=0)
     else:
@@ -936,8 +956,14 @@ MX_ACT_QUANT = {
 
 
 def _launch_act_quant(
-    x, activation_format, scale_group, scale_dtype, swizzled=False, global_scale=None,
-    expert_index=None, gather_idx=None,
+    x,
+    activation_format,
+    scale_group,
+    scale_dtype,
+    swizzled=False,
+    global_scale=None,
+    expert_index=None,
+    gather_idx=None,
 ):
     """One-pass activation quant for every format (``mxfp8`` = E4M3 values, else packed E2M1) and
     both scale layouts. ``swizzled=True`` writes the scale straight into the SWIZZLE_32_4_4 buffer
@@ -952,18 +978,16 @@ def _launch_act_quant(
     packed = activation_format != "mxfp8"
     per_expert = is_per_expert_global(global_scale)
     if packed:
-        assert K % (2 * scale_group) == 0, (
-            f"K (={K}) must be a multiple of {2 * scale_group} to pack E2M1 pairs"
-        )
+        assert K % (2 * scale_group) == 0, f"K (={K}) must be a multiple of {2 * scale_group} to pack E2M1 pairs"
     values = torch.empty(
-        T, K // 2 if packed else K, device=x.device,
+        T,
+        K // 2 if packed else K,
+        device=x.device,
         dtype=torch.uint8 if packed else FP8_DTYPE,
     )
     if swizzled:
         cb = triton.cdiv(K // scale_group, 4)
-        scales = torch.empty(
-            1, triton.cdiv(T, 128), cb, 2, 256, device=x.device, dtype=scale_dtype
-        )
+        scales = torch.empty(1, triton.cdiv(T, 128), cb, 2, 256, device=x.device, dtype=scale_dtype)
     else:
         scales = torch.empty(T, K // scale_group, device=x.device, dtype=scale_dtype)
     with device_context(x.device):
@@ -1000,11 +1024,7 @@ def _launch_act_quant(
 
 
 @bayesian_autotune(
-    [
-        triton.Config({"BLOCK_T": bt}, num_warps=w)
-        for bt in (16, 32, 64, 128)
-        for w in (1, 2, 4, 8)
-    ],
+    [triton.Config({"BLOCK_T": bt}, num_warps=w) for bt in (16, 32, 64, 128) for w in (1, 2, 4, 8)],
     ["K", "BLOCK_K", "t_bucket"],
     n_trials=100,
 )
@@ -1068,8 +1088,16 @@ def fp8_act_quant_block_dynamic(
 
     with device_context(x.device):
         compile_time_only_triton_wrap(_fp8_act_quant_block_dynamic_kernel)[grid](
-            x, y, s, x.stride(0), x.stride(1), T, T.bit_length(),
-            K=K, BLOCK_K=block_k, UE8M0=use_ue8m0,
+            x,
+            y,
+            s,
+            x.stride(0),
+            x.stride(1),
+            T,
+            T.bit_length(),
+            K=K,
+            BLOCK_K=block_k,
+            UE8M0=use_ue8m0,
             **pdl_launch_kwargs(),
         )
     return y, s
@@ -1080,7 +1108,13 @@ def fp8_act_quant_block_dynamic(
 
 @triton.jit
 def _fp8_act_quant_kernel(
-    x_ptr, y_ptr, s_ptr, stride_xm, blocks_per_row, BLOCK_SIZE: tl.constexpr, PADDED_BLOCK: tl.constexpr,
+    x_ptr,
+    y_ptr,
+    s_ptr,
+    stride_xm,
+    blocks_per_row,
+    BLOCK_SIZE: tl.constexpr,
+    PADDED_BLOCK: tl.constexpr,
     PDL: tl.constexpr = False,
 ):
     if PDL:
@@ -1114,7 +1148,7 @@ def static_expert_act_operands(A, As, num_experts):
     """
     As = As.reshape(-1).to(torch.float32)
     as_stride = int(As.numel() == num_experts)
-    A_q = A if as_stride else (A.to(torch.float32) / As).to(FP8_DTYPE)
+    A_q = A if as_stride else (A.to(torch.float32) / As).clamp(-FP8_MAX, FP8_MAX).to(FP8_DTYPE)
     return A_q, As, as_stride
 
 
@@ -1143,8 +1177,7 @@ def tensor_wide_act_operands(
         return A, As, As.stride(0), 0
     As = As.reshape(-1).float()
     assert As.numel() in (1, num_experts), (
-        f"a calibrated activation scale is one value, or one per expert where the op routes; "
-        f"got {As.numel()}"
+        f"a calibrated activation scale is one value, or one per expert where the op routes; got {As.numel()}"
     )
     if As.numel() == 1:
         return quantize_rows_static(A, As), As, 0, 0
@@ -1168,9 +1201,19 @@ def _static_row_scale(S, ExpertStart, row, stride_s, NUM_EXPERTS: tl.constexpr, 
 
 @triton.jit
 def _fp8_quant_static_kernel(
-    X, Y, S, GatherIdx, ExpertStart, stride_x_m, stride_y_m, stride_s, K,
-    NUM_EXPERTS: tl.constexpr, BLOCK_SIZE_K: tl.constexpr,
-    GATHER: tl.constexpr, PER_EXPERT: tl.constexpr,
+    X,
+    Y,
+    S,
+    GatherIdx,
+    ExpertStart,
+    stride_x_m,
+    stride_y_m,
+    stride_s,
+    K,
+    NUM_EXPERTS: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GATHER: tl.constexpr,
+    PER_EXPERT: tl.constexpr,
 ):
     """One row tile against a PROVIDED scale: gather, divide in fp32, store E4M3. The fp32
     divide is the in-register static arm's arithmetic, so both forms of ``A`` round alike.
@@ -1196,10 +1239,19 @@ def quantize_rows_static(A, scales, gather_idx=None, expert_start=None, num_expe
     block_k = min(triton.next_power_of_2(K), 1024)
     with device_context(A.device):
         compile_time_only_triton_wrap(_fp8_quant_static_kernel)[(rows, triton.cdiv(K, block_k))](
-            A, y, scales, gather_idx, expert_start,
-            A.stride(0), y.stride(0), 0 if scales.numel() == 1 else scales.stride(0), K,
-            NUM_EXPERTS=num_experts or 1, BLOCK_SIZE_K=block_k,
-            GATHER=gather_idx is not None, PER_EXPERT=expert_start is not None,
+            A,
+            y,
+            scales,
+            gather_idx,
+            expert_start,
+            A.stride(0),
+            y.stride(0),
+            0 if scales.numel() == 1 else scales.stride(0),
+            K,
+            NUM_EXPERTS=num_experts or 1,
+            BLOCK_SIZE_K=block_k,
+            GATHER=gather_idx is not None,
+            PER_EXPERT=expert_start is not None,
         )
     return y
 
@@ -1219,9 +1271,7 @@ def quantize_routed_rows_per_expert(A, As, gather_idx, expert_start, num_experts
     return quantize_rows_static(A, As, gather_idx, expert_start, num_experts)
 
 
-def fp8_act_quant_tensor_wide(
-    x: torch.Tensor, block_size: int = 128
-) -> tuple[torch.Tensor, torch.Tensor]:
+def fp8_act_quant_tensor_wide(x: torch.Tensor, block_size: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
     assert x.stride(-1) == 1, f"x's rows must be contiguous, got strides {tuple(x.stride())}"
     assert x.shape[-1] % block_size == 0
     rows = x.view(-1, x.shape[-1])
@@ -1242,5 +1292,3 @@ def fp8_act_quant_tensor_wide(
         )
 
     return y, s
-
-

@@ -2,7 +2,7 @@
   description = "Flake for Hopper Flash Attention kernel";
 
   inputs = {
-    kernel-builder.url = "github:huggingface/kernels/flatten-before-kernel-flake";
+    kernel-builder.url = "github:huggingface/kernels";
   };
 
   outputs =
@@ -12,7 +12,7 @@
     }:
     kernel-builder.lib.genKernelFlakeOutputs {
       inherit self;
-      path = ./.;
+      path = ./src;
 
       pythonCheckInputs =
         ps: with ps; [

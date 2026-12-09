@@ -1,0 +1,22 @@
+[general]
+name = "sonic-moe"
+version = 4
+edition = 6
+license = "Apache-2.0"
+upstream = "https://github.com/Dao-AILab/sonic-moe"
+backends = ["cuda"]
+python-depends = ["tvm-ffi"]
+kernel-depends = [
+    { repo-id = "kernels-community/einops", version = 1 },
+]
+
+[general.cuda]
+minver = "12.9"
+python-depends = ["nvidia-cutlass-dsl"]
+
+[general.hub]
+repo-id = "kernels-community/sonic-moe"
+
+[torch-noarch]
+
+[kernel]

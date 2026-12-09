@@ -87,6 +87,13 @@ def test_community_upload_does_not_need_branch_preflight(tmp_path, monkeypatch):
     )
 
 
+def test_kernels_sdk_upload_is_not_external(tmp_path, monkeypatch):
+    write_build_toml(tmp_path, "example", repo_id="kernels-sdk/example", version=3)
+    monkeypatch.chdir(tmp_path)
+
+    assert bot.external_upload_target("example") is None
+
+
 def test_external_upload_preflight_accepts_existing_branch(tmp_path, monkeypatch):
     write_build_toml(tmp_path, "example", repo_id="vendor/example", version=3)
     monkeypatch.chdir(tmp_path)
@@ -218,6 +225,27 @@ def test_branch_at_end_is_parsed():
 def test_branch_not_at_end_is_error():
     parsed = bot.parse_command("/kernel-bot build --branch dev foo")
     assert parsed.error is not None
+
+
+@pytest.mark.parametrize("flags", ["--branch dev --torch 2.16", "--torch 2.16 --branch dev"])
+def test_branch_and_torch_in_any_order(flags):
+    parsed = bot.parse_command(f"/kernel-bot build foo {flags}")
+    assert parsed.error is None
+    assert parsed.kernels == ["foo"]
+    assert parsed.branch == "dev"
+    assert parsed.torch == "2.16"
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "/kernel-bot release --torch 2.16 foo",
+        "/kernel-bot release foo --torch 2.16.0",
+        "/kernel-bot release foo --torch 2.16 --torch 2.15",
+    ],
+)
+def test_invalid_torch_is_error(comment):
+    assert bot.parse_command(comment).error is not None
 
 
 def test_security_with_branch_only():

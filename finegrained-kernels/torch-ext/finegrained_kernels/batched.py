@@ -13,7 +13,6 @@
 # limitations under the License.
 
 
-
 from typing import List
 
 import torch
@@ -24,11 +23,39 @@ import triton.language as tl
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
 from .bayesian_autotuner import bayesian_autotune
+from .bench import gemm_cold_banks
 
 from ._ops import add_op_namespace_prefix
-from .compat import FP8_DTYPE, MX_SCALE_GROUP_K, NIBBLES_PER_BYTE, compile_time_only_triton_op, compile_time_only_triton_wrap, device_context, get_accelerator_autotuning_configs, tl_dtype, pdl_launch_kwargs
+from .compat import (
+    FP8_DTYPE,
+    MX_SCALE_GROUP_K,
+    NIBBLES_PER_BYTE,
+    compile_time_only_triton_op,
+    compile_time_only_triton_wrap,
+    device_context,
+    get_accelerator_autotuning_configs,
+    tl_dtype,
+    pdl_launch_kwargs,
+)
 from .descriptors import rebind_batched_mx_bs_descriptor
-from .formats import check_activation_format, global_scale_stride, gate_out_cols, normalize_global_scale, e2m1_as_uint8, expert_weight_shape, is_mx, is_per_expert_global, mx_scale_family, normalize_per_expert_scale, resolve_activation_format, resolve_output_dtype, ue8m0_as_uint8, validate_dense_operands, weight_block_size, weight_format
+from .formats import (
+    check_activation_format,
+    global_scale_stride,
+    gate_out_cols,
+    normalize_global_scale,
+    e2m1_as_uint8,
+    expert_weight_shape,
+    is_mx,
+    is_per_expert_global,
+    mx_scale_family,
+    normalize_per_expert_scale,
+    resolve_activation_format,
+    resolve_output_dtype,
+    ue8m0_as_uint8,
+    validate_dense_operands,
+    weight_block_size,
+    weight_format,
+)
 from .epilogue import fused_glu
 from .quant import fp8_act_quant_block_dynamic, MX_ACT_QUANT, static_expert_act_operands, tensor_wide_act_operands
 from .swizzle import swizzled_scale_descriptor
@@ -50,7 +77,21 @@ from .loading.tiles import (
     weight_tile_ptrs,
 )
 from .epilogue import acc_init, bias_strides, gemm_epilogue
-from .pruners import PATH_ANCHOR_AXES, fp8_dot_warp_pruner, dot_scaled_staging_pruner, block_fits_dim_pruner, block_within_dim_pruner, compose_pruners, gate_tile_cap_pruner, mx_config_pruner, require_moe_dims_aligned, scale_subblock_pruner, smem_pruner, swizzled_scale_config_pruner, weight_only_swap_scope_pruner
+from .pruners import (
+    PATH_ANCHOR_AXES,
+    fp8_dot_warp_pruner,
+    dot_scaled_staging_pruner,
+    block_fits_dim_pruner,
+    block_within_dim_pruner,
+    compose_pruners,
+    gate_tile_cap_pruner,
+    mx_config_pruner,
+    require_moe_dims_aligned,
+    scale_subblock_pruner,
+    smem_pruner,
+    swizzled_scale_config_pruner,
+    weight_only_swap_scope_pruner,
+)
 
 
 @triton.jit
@@ -60,7 +101,7 @@ def expert_setup(
     C,
     Bs,
     ExpertIds,
-    GatherIdx,
+    top_k,
     ScatterIdx,
     stride_a_m,
     stride_b_e,
@@ -77,8 +118,8 @@ def expert_setup(
     ``ADVANCE_BS=False`` leaves ``Bs`` at the buffer base (the mx scale leaf applies the expert
     offset itself — its swizzled path indexes by 128-row block, not the row-major expert stride).
 
-    ``A``'s source row is ``GatherIdx[batch_id]`` when ``GatherIdx`` is not None (the gate_up reading
-    unexpanded activations, many-to-one for top_k > 1) else ``batch_id``; ``C``'s destination
+    ``A``'s source row is ``batch_id // top_k`` (the gate_up reading unexpanded activations, one
+    row per token for its ``top_k`` routed rows; ``top_k=1`` is row ``batch_id``); ``C``'s destination
     row is ``ScatterIdx[batch_id]`` when ``ScatterIdx`` is not None else ``batch_id`` — the same virtual
     gather/scatter ``matmul_grouped`` does, so the routed rows need no materialized copy.
 
@@ -89,7 +130,7 @@ def expert_setup(
     pid_n = tl.program_id(axis=1)
     # Cast to int64 to prevent overflow on expert_id * stride_b_e.
     expert_id = tl.load(ExpertIds + batch_id * stride_eid).to(tl.int64)
-    in_row = tl.load(GatherIdx + batch_id).to(tl.int64) if GatherIdx is not None else batch_id
+    in_row = batch_id // top_k
     out_row = tl.load(ScatterIdx + batch_id).to(tl.int64) if ScatterIdx is not None else batch_id
     A = A + in_row * stride_a_m
     B = B + expert_id * stride_b_e
@@ -108,6 +149,7 @@ def expert_setup(
     # two checkpoints at one shape with different blocks must not share a winner.
     ["N", "K", "S", "OUTPUT_FORMAT", "GATE", "BLOCK_N", "BLOCK_K"],
     n_trials=100,
+    cold_banks=gemm_cold_banks,
     path_anchor_axes=PATH_ANCHOR_AXES,
     prune_configs_by={
         "early_config_prune": compose_pruners(
@@ -126,7 +168,6 @@ def w8a8_block_dynamic_fp8_matmul_batched_kernel(
     Cs,  # (S, N // BLOCK_SIZE_N) per-(row, block) output scale; written iff OUTPUT_FORMAT
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
     ExpertIds,  # (S,) — which expert each batch element routes to
-    GatherIdx,  # (S,) int — batch_id -> source row of A; read only when not None
     ScatterIdx,  # (S,) int — batch_id -> destination row of C; read only when not None
     # Shape
     S,
@@ -149,6 +190,7 @@ def w8a8_block_dynamic_fp8_matmul_batched_kernel(
     stride_bias_e,
     stride_bias_n,
     stride_eid,
+    top_k,  # routed rows per source row of A: program batch_id reads row batch_id // top_k
     num_experts,
     # Meta-parameters. BLOCK_N/BLOCK_K are the QUANT block (one scale per (BLOCK_N, BLOCK_K) tile of
     # the weight); BLOCK_SIZE_* are the tuned COMPUTE tile. The N tile may subdivide the quant block
@@ -193,7 +235,7 @@ def w8a8_block_dynamic_fp8_matmul_batched_kernel(
         C,
         Bs,
         ExpertIds,
-        GatherIdx,
+        top_k,
         ScatterIdx,
         stride_a_m,
         stride_b_e,
@@ -221,28 +263,74 @@ def w8a8_block_dynamic_fp8_matmul_batched_kernel(
     acc = acc_init("dot", BLOCK_SIZE_M, n_width, SWAP_AB)
 
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
-        a, a_s = load_act_block_dynamic(
-            a_ptrs, as_ptrs, None, None, 0, 0, 0, 0, 0, "pointer", False, False, False
-        )
+        a, a_s = load_act_block_dynamic(a_ptrs, as_ptrs, None, None, 0, 0, 0, 0, 0, "pointer", False, False, False)
         w, b_s = load_weight_block_dynamic(
-            b_ptrs, b_ptrs, bs_ptr + bs_off, None, 0, 0, 0, 0, 0, 0,
-            GATE, False, "pointer", SWAP_AB, BLOCK_SIZE_N, BLOCK_SIZE_K,
+            b_ptrs,
+            b_ptrs,
+            bs_ptr + bs_off,
+            None,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            GATE,
+            False,
+            "pointer",
+            SWAP_AB,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
         )
         acc = block_dynamic_dot(acc, a, a_s, w, b_s, BLOCK_SIZE_K, SWAP_AB, False, True)
         a_ptrs, as_ptrs, b_ptrs, bs_ptr, _, _ = advance_ptrs(
-            a_ptrs, as_ptrs, b_ptrs, bs_ptr, b_ptrs, bs_ptr,
-            BLOCK_SIZE_K * stride_a_k, 1, BLOCK_SIZE_K * stride_b_k, stride_bs_k,
-            "pointer", "pointer", True, True, False,
+            a_ptrs,
+            as_ptrs,
+            b_ptrs,
+            bs_ptr,
+            b_ptrs,
+            bs_ptr,
+            BLOCK_SIZE_K * stride_a_k,
+            1,
+            BLOCK_SIZE_K * stride_b_k,
+            stride_bs_k,
+            "pointer",
+            "pointer",
+            True,
+            True,
+            False,
         )
 
     if PDL:
         gdc_launch_dependents()
     gemm_epilogue(
-        C, Cs, acc, out_row, pid_n, 0, out_row, 1, stride_c_n, stride_cs_m, stride_cs_n,
-        BLOCK_SIZE_M, BLOCK_SIZE_N, GATE, OUTPUT_FORMAT, BLOCK_K,
-        ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
-        COMPUTE_MODE="dot", SWAP_AB=SWAP_AB, FAKE_BATCH=True,
-        Bias=Bias, stride_bias_e=stride_bias_e, stride_bias_n=stride_bias_n,
+        C,
+        Cs,
+        acc,
+        out_row,
+        pid_n,
+        0,
+        out_row,
+        1,
+        stride_c_n,
+        stride_cs_m,
+        stride_cs_n,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        GATE,
+        OUTPUT_FORMAT,
+        BLOCK_K,
+        ACT_FN,
+        SWIGLU_ALPHA,
+        SWIGLU_LIMIT,
+        SIMULATE_UNFUSED,
+        INTERMEDIATE_DTYPE,
+        COMPUTE_MODE="dot",
+        SWAP_AB=SWAP_AB,
+        FAKE_BATCH=True,
+        Bias=Bias,
+        stride_bias_e=stride_bias_e,
+        stride_bias_n=stride_bias_n,
         global_row=expert_id,
     )
 
@@ -252,6 +340,7 @@ def w8a8_block_dynamic_fp8_matmul_batched_kernel(
     # keyed like the block-dynamic sibling: requant narrows the legal tiles to the quant block
     ["N", "K", "S", "OUTPUT_FORMAT", "GATE", "BLOCK_N", "BLOCK_K"],
     n_trials=100,
+    cold_banks=gemm_cold_banks,
     path_anchor_axes=PATH_ANCHOR_AXES,
     prune_configs_by={
         "early_config_prune": compose_pruners(
@@ -270,7 +359,6 @@ def w8a8_block_static_fp8_matmul_batched_kernel(
     Cs,  # (S, N // BLOCK_SIZE_N) per-(row, block) output scale; written iff OUTPUT_FORMAT
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
     ExpertIds,  # (S,) — which expert each batch element routes to
-    GatherIdx,  # (S,) int — batch_id -> source row of A; read only when not None
     ScatterIdx,  # (S,) int — batch_id -> destination row of C; read only when not None
     # Shape
     S,
@@ -293,6 +381,7 @@ def w8a8_block_static_fp8_matmul_batched_kernel(
     stride_bias_e,
     stride_bias_n,
     stride_eid,
+    top_k,  # routed rows per source row of A: program batch_id reads row batch_id // top_k
     num_experts,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
@@ -325,7 +414,7 @@ def w8a8_block_static_fp8_matmul_batched_kernel(
         C,
         Bs,
         ExpertIds,
-        GatherIdx,
+        top_k,
         ScatterIdx,
         stride_a_m,
         stride_b_e,
@@ -358,25 +447,73 @@ def w8a8_block_static_fp8_matmul_batched_kernel(
         # (fake-batch replicated) takes the other arm and ignores it
         a, _ = load_act_static(a_ptrs, 0, 0, 0, None, 0, a_s_static, "pointer", False)
         w, b_s = load_weight_static(
-            b_ptrs, b_ptrs, bs_ptr + bs_off, None, 0, 0, 0, 0, 0, 0,
-            GATE, False, "pointer", SWAP_AB, BLOCK_SIZE_N, BLOCK_SIZE_K,
+            b_ptrs,
+            b_ptrs,
+            bs_ptr + bs_off,
+            None,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            GATE,
+            False,
+            "pointer",
+            SWAP_AB,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
         )
         acc = static_dot(acc, a, w, b_s, SWAP_AB, BLOCK_SIZE_K, True)
         a_ptrs, _, b_ptrs, bs_ptr, _, _ = advance_ptrs(
-            a_ptrs, a_ptrs, b_ptrs, bs_ptr, b_ptrs, bs_ptr,
-            BLOCK_SIZE_K * stride_a_k, 0, BLOCK_SIZE_K * stride_b_k, stride_bs_k,
-            "pointer", "pointer", False, True, False,
+            a_ptrs,
+            a_ptrs,
+            b_ptrs,
+            bs_ptr,
+            b_ptrs,
+            bs_ptr,
+            BLOCK_SIZE_K * stride_a_k,
+            0,
+            BLOCK_SIZE_K * stride_b_k,
+            stride_bs_k,
+            "pointer",
+            "pointer",
+            False,
+            True,
+            False,
         )
 
     acc = acc * a_s_static
     if PDL:
         gdc_launch_dependents()
     gemm_epilogue(
-        C, Cs, acc, out_row, pid_n, 0, out_row, 1, stride_c_n, stride_cs_m, stride_cs_n,
-        BLOCK_SIZE_M, BLOCK_SIZE_N, GATE, OUTPUT_FORMAT, BLOCK_K,
-        ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
-        COMPUTE_MODE="dot", SWAP_AB=SWAP_AB, FAKE_BATCH=True,
-        Bias=Bias, stride_bias_e=stride_bias_e, stride_bias_n=stride_bias_n,
+        C,
+        Cs,
+        acc,
+        out_row,
+        pid_n,
+        0,
+        out_row,
+        1,
+        stride_c_n,
+        stride_cs_m,
+        stride_cs_n,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        GATE,
+        OUTPUT_FORMAT,
+        BLOCK_K,
+        ACT_FN,
+        SWIGLU_ALPHA,
+        SWIGLU_LIMIT,
+        SIMULATE_UNFUSED,
+        INTERMEDIATE_DTYPE,
+        COMPUTE_MODE="dot",
+        SWAP_AB=SWAP_AB,
+        FAKE_BATCH=True,
+        Bias=Bias,
+        stride_bias_e=stride_bias_e,
+        stride_bias_n=stride_bias_n,
         global_row=expert_id,
     )
 
@@ -386,6 +523,7 @@ def w8a8_block_static_fp8_matmul_batched_kernel(
     get_accelerator_autotuning_configs(tune_block_nk=True, swap_ab=True),
     ["N", "K", "S"],
     n_trials=100,
+    cold_banks=gemm_cold_banks,
     path_anchor_axes=PATH_ANCHOR_AXES,
     # BLOCK_SIZE_K/N are tuned axes; the K-loop is maskless and the N-tile store is
     # row-masked only — veto non-dividing tiles on both.
@@ -406,7 +544,6 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
     C,  # (S, N) output; under GATE the bf16 GLU intermediate
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
     ExpertIds,  # (S,) — which expert each batch element routes to
-    GatherIdx,  # (S,) int — batch_id -> source row of A; read only when not None
     ScatterIdx,  # (S,) int — batch_id -> destination row of C; read only when not None
     # Shape
     S,
@@ -426,6 +563,7 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
     stride_bias_e,
     stride_bias_n,
     stride_eid,
+    top_k,  # routed rows per source row of A: program batch_id reads row batch_id // top_k
     num_experts,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
@@ -460,7 +598,7 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
         C,
         Bs,
         ExpertIds,
-        GatherIdx,
+        top_k,
         ScatterIdx,
         stride_a_m,
         stride_b_e,
@@ -484,14 +622,24 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
     accumulator = acc_init("dot", BLOCK_SIZE_M, n_width, SWAP_AB)
     for _ in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
         a, _ = load_act_static(a_ptrs, 0, 0, 0, None, 0, a_s, "pointer", False)
-        b, _ = load_weight_plain(
-            b_ptrs, b_ptrs, 0, 0, 0, GATE, False, "pointer", SWAP_AB, BLOCK_SIZE_N, BLOCK_SIZE_K
-        )
+        b, _ = load_weight_plain(b_ptrs, b_ptrs, 0, 0, 0, GATE, False, "pointer", SWAP_AB, BLOCK_SIZE_N, BLOCK_SIZE_K)
         accumulator = accumulator + fp8_dot(a, b, SWAP_AB, BLOCK_SIZE_K)
         a_ptrs, _, b_ptrs, _, _, _ = advance_ptrs(
-            a_ptrs, a_ptrs, b_ptrs, b_ptrs, b_ptrs, b_ptrs,
-            BLOCK_SIZE_K * stride_a_k, 0, BLOCK_SIZE_K * stride_b_k, 0,
-            "pointer", "pointer", False, False, False,
+            a_ptrs,
+            a_ptrs,
+            b_ptrs,
+            b_ptrs,
+            b_ptrs,
+            b_ptrs,
+            BLOCK_SIZE_K * stride_a_k,
+            0,
+            BLOCK_SIZE_K * stride_b_k,
+            0,
+            "pointer",
+            "pointer",
+            False,
+            False,
+            False,
         )
 
     # per-tensor scales fold on the raw accumulator; `gemm_epilogue` owns the finalize.
@@ -502,11 +650,33 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
     if PDL:
         gdc_launch_dependents()
     gemm_epilogue(
-        C, None, accumulator, out_row, pid_n, 0, out_row, 1, stride_c_n, 1, 1,
-        BLOCK_SIZE_M, BLOCK_SIZE_N, GATE, None, 1,
-        ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
-        COMPUTE_MODE="dot", SWAP_AB=SWAP_AB, FAKE_BATCH=True,
-        Bias=Bias, stride_bias_e=stride_bias_e, stride_bias_n=stride_bias_n,
+        C,
+        None,
+        accumulator,
+        out_row,
+        pid_n,
+        0,
+        out_row,
+        1,
+        stride_c_n,
+        1,
+        1,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        GATE,
+        None,
+        1,
+        ACT_FN,
+        SWIGLU_ALPHA,
+        SWIGLU_LIMIT,
+        SIMULATE_UNFUSED,
+        INTERMEDIATE_DTYPE,
+        COMPUTE_MODE="dot",
+        SWAP_AB=SWAP_AB,
+        FAKE_BATCH=True,
+        Bias=Bias,
+        stride_bias_e=stride_bias_e,
+        stride_bias_n=stride_bias_n,
         global_row=expert_id,
     )
 
@@ -536,12 +706,15 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
     # incidentally today; this kernel's requant Cs is always row-major — no SWIZZLED_OUT axis).
     ["N", "K", "S", "ACTIVATION_FORMAT", "SWIZZLED_SCALES", "GATE", "OUTPUT_FORMAT"],
     n_trials=100,
+    cold_banks=gemm_cold_banks,
     path_anchor_axes=PATH_ANCHOR_AXES,
     # BK-within-K + the sm_10x MMA-shape guards (swapped dot_scaled needs BN >= 128 for the
     # native scaled-MMA; smaller-BN swap configs never win and mislead the TPE).
     prune_configs_by={
         "early_config_prune": compose_pruners(
-            mx_config_pruner("K", "N"), swizzled_scale_config_pruner(allow_gate_subblock=True), smem_pruner(),
+            mx_config_pruner("K", "N"),
+            swizzled_scale_config_pruner(allow_gate_subblock=True),
+            smem_pruner(),
             gate_tile_cap_pruner(),
             dot_scaled_staging_pruner(),
         )
@@ -557,11 +730,14 @@ def mx_dynamic_matmul_batched_kernel(
     C,  # (S, N[/2]) output; under an OUTPUT_FORMAT the MX-requantized intermediate
     Cs,  # (S, N // SCALE_GROUP_K) UE8M0 output scale; written iff OUTPUT_FORMAT
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
-    AsGlobal,  # (1,) fp32 NVFP4 activation global g_a — SOLELY normalizes the inline raw-A quant (A/g_a); read iff not None
-    AsBsGlobal,  # (num_experts,) fp32 NVFP4 WEIGHT global g_b — recovers on the accumulator together with AsGlobal (in-register product); read iff not None
-    CsGlobal,  # (1,) fp32 NVFP4 output global (next proj's provided input_scale); normalizes the requant; read iff not None
+    # (1,) fp32 NVFP4 activation global g_a — SOLELY normalizes the inline raw-A quant (A/g_a); read iff not None
+    AsGlobal,
+    # (num_experts,) fp32 NVFP4 WEIGHT global g_b — recovers on the accumulator together with AsGlobal
+    # (in-register product); read iff not None
+    AsBsGlobal,
+    # (1,) fp32 NVFP4 output global (next proj's provided input_scale); normalizes the requant; read iff not None
+    CsGlobal,
     ExpertIds,  # (S,) — which expert each routed row uses
-    GatherIdx,  # (S,) int — batch_id -> source row of A; read only when not None
     ScatterIdx,  # (S,) int — batch_id -> destination row of C; read only when not None
     # Shape
     S,
@@ -587,6 +763,7 @@ def mx_dynamic_matmul_batched_kernel(
     stride_bs_global,  # expert stride of AsBsGlobal (``global_scale_stride``)
     stride_cs_global,  # expert stride of CsGlobal (0 broadcasts a shared scalar)
     stride_eid,
+    top_k,  # routed rows per source row of A: program batch_id reads row batch_id // top_k
     num_experts,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
@@ -632,7 +809,7 @@ def mx_dynamic_matmul_batched_kernel(
         C,
         Bs,
         ExpertIds,
-        GatherIdx,
+        top_k,
         ScatterIdx,
         stride_a_m,
         stride_b_e,
@@ -663,53 +840,130 @@ def mx_dynamic_matmul_batched_kernel(
     # intermediate). Else A is raw, quantized inline onto ACTIVATION_FORMAT's grid (gate_up / plain —
     # packed E2M1 under fp4, one act row per program so the quant is decode-free); As stays None.
     if As is not None:  # build the scale pointers only when the scale is read
-        as_ptrs = (
-            As
-            + in_row * stride_as_m
-            + tl.arange(0, BLOCK_SIZE_M)[:, None] * 0
-            + offs_sf[None, :]
-        )
+        as_ptrs = As + in_row * stride_as_m + tl.arange(0, BLOCK_SIZE_M)[:, None] * 0 + offs_sf[None, :]
     else:
         as_ptrs = a_ptrs  # dead placeholder so advance_ptrs can take it unconditionally
     # GATE reads one weight tile spanning the interleaved gate|up rows, oriented by
     # SWAP_AB; load_weight reads value + scale (swizzled/un-swizzled hidden) off these pointers.
-    b_ptrs = weight_tile_ptrs(
-        B, offs_bn, offs_kb, stride_b_n, stride_b_k, SWAP_AB
-    )
+    b_ptrs = weight_tile_ptrs(B, offs_bn, offs_kb, stride_b_n, stride_b_k, SWAP_AB)
     accumulator = acc_init(COMPUTE_MODE, BLOCK_SIZE_M, n_width, SWAP_AB)
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
         a, a_scale = load_act_mx(
-            a_ptrs, as_ptrs, AsGlobal, expert_id * stride_as_global, None, None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            "pointer", False, False, False,
-            BLOCK_SIZE_M, BLOCK_SIZE_K, SCALE_GROUP_K, ACTIVATION_FORMAT,
+            a_ptrs,
+            as_ptrs,
+            AsGlobal,
+            expert_id * stride_as_global,
+            None,
+            None,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            "pointer",
+            False,
+            False,
+            False,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_K,
+            SCALE_GROUP_K,
+            ACTIVATION_FORMAT,
         )
         b, b_s = load_weight_mx(
-            b_ptrs, b_ptrs, Bs, None, BSDescriptor, Bs, 0, 0, 0, 0, expert_id, pid_n, k, N, K,
-            stride_bs_e, stride_bs_n, stride_bs_k,
-            GATE, False, True, "pointer", SWAP_AB, SWIZZLED_SCALES,
-            BLOCK_SIZE_N, BLOCK_SIZE_K, SCALE_GROUP_K, WEIGHT_VALUES_PER_BYTE,
+            b_ptrs,
+            b_ptrs,
+            Bs,
+            None,
+            BSDescriptor,
+            Bs,
+            0,
+            0,
+            0,
+            0,
+            expert_id,
+            pid_n,
+            k,
+            N,
+            K,
+            stride_bs_e,
+            stride_bs_n,
+            stride_bs_k,
+            GATE,
+            False,
+            True,
+            "pointer",
+            SWAP_AB,
+            SWIZZLED_SCALES,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+            SCALE_GROUP_K,
+            WEIGHT_VALUES_PER_BYTE,
         )
         accumulator = mx_compute(
-            accumulator, a, a_scale, b, b_s, COMPUTE_MODE,
-            n_width, BLOCK_SIZE_K, SCALE_GROUP_K, SWAP_AB,
+            accumulator,
+            a,
+            a_scale,
+            b,
+            b_s,
+            COMPUTE_MODE,
+            n_width,
+            BLOCK_SIZE_K,
+            SCALE_GROUP_K,
+            SWAP_AB,
         )
         a_ptrs, as_ptrs, b_ptrs, _, _, _ = advance_ptrs(
-            a_ptrs, as_ptrs, b_ptrs, b_ptrs, b_ptrs, b_ptrs,
+            a_ptrs,
+            as_ptrs,
+            b_ptrs,
+            b_ptrs,
+            b_ptrs,
+            b_ptrs,
             (BLOCK_SIZE_K // ACT_VALUES_PER_BYTE) * stride_a_k,
             BLOCK_SIZE_K // SCALE_GROUP_K,
             (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE) * stride_b_k,
             0,
-            "pointer", "pointer", As is not None, False, False,
+            "pointer",
+            "pointer",
+            As is not None,
+            False,
+            False,
         )
 
     # NVFP4 two-level: block e4m3 scales rode through the reduce; recover the combined per-tensor
     if PDL:
         gdc_launch_dependents()
     gemm_epilogue(
-        C, Cs, accumulator, out_row, pid_n, 0, out_row, 1, stride_c_n, stride_cs_m, stride_cs_n,
-        BLOCK_SIZE_M, BLOCK_SIZE_N, GATE, OUTPUT_FORMAT, SCALE_GROUP_K,
-        ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
-        COMPUTE_MODE=COMPUTE_MODE, SWAP_AB=SWAP_AB, FAKE_BATCH=True, N_COLS=N,
+        C,
+        Cs,
+        accumulator,
+        out_row,
+        pid_n,
+        0,
+        out_row,
+        1,
+        stride_c_n,
+        stride_cs_m,
+        stride_cs_n,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        GATE,
+        OUTPUT_FORMAT,
+        SCALE_GROUP_K,
+        ACT_FN,
+        SWIGLU_ALPHA,
+        SWIGLU_LIMIT,
+        SIMULATE_UNFUSED,
+        INTERMEDIATE_DTYPE,
+        COMPUTE_MODE=COMPUTE_MODE,
+        SWAP_AB=SWAP_AB,
+        FAKE_BATCH=True,
+        N_COLS=N,
         CsGlobal=CsGlobal,
         stride_cs_global=stride_cs_global,
         GlobalScale=AsBsGlobal,
@@ -726,11 +980,10 @@ def mx_dynamic_matmul_batched_kernel(
 @bayesian_autotune(
     # weight-only plain bf16 dot (fp4/fp8 weight upcast per-group in-loop), plus the swapped
     # decode reduce (weight output rows lead the tile, no MMA — see the scope pruner).
-    get_accelerator_autotuning_configs(
-        tune_block_nk=True, compute_modes=("dot", "dot_scaled", "scalar"), swap_ab=True
-    ),
+    get_accelerator_autotuning_configs(tune_block_nk=True, compute_modes=("dot", "dot_scaled", "scalar"), swap_ab=True),
     ["N", "K", "S", "GATE"],
     n_trials=100,
+    cold_banks=gemm_cold_banks,
     path_anchor_axes=PATH_ANCHOR_AXES,
     prune_configs_by={
         # No BK-within-K veto: this kernel's tail tile slides back in bounds (see the K-loop),
@@ -753,7 +1006,6 @@ def mx_weight_only_matmul_batched_kernel(
     C,
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
     ExpertIds,
-    GatherIdx,
     ScatterIdx,
     S,
     N,
@@ -772,6 +1024,7 @@ def mx_weight_only_matmul_batched_kernel(
     stride_bias_n,
     stride_bs_global,  # expert stride of BsGlobal (``global_scale_stride``)
     stride_eid,
+    top_k,  # routed rows per source row of A: program batch_id reads row batch_id // top_k
     num_experts,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -795,8 +1048,19 @@ def mx_weight_only_matmul_batched_kernel(
     if PDL:
         gdc_wait()
     batch_id, pid_n, expert_id, A, B, C, Bs, in_row, out_row = expert_setup(
-        A, B, C, Bs, ExpertIds, GatherIdx, ScatterIdx,
-        stride_a_m, stride_b_e, stride_c_m, stride_bs_e, stride_eid, ADVANCE_BS=False,
+        A,
+        B,
+        C,
+        Bs,
+        ExpertIds,
+        top_k,
+        ScatterIdx,
+        stride_a_m,
+        stride_b_e,
+        stride_c_m,
+        stride_bs_e,
+        stride_eid,
+        ADVANCE_BS=False,
     )
     if is_off_rank(expert_id, num_experts):  # EP sentinel: non-local expert, output left uninit
         return
@@ -808,12 +1072,15 @@ def mx_weight_only_matmul_batched_kernel(
     offs_bn = (pid_n * n_width + tl.arange(0, n_width)) % (2 * N if GATE else N)
     offs_kb = tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE)
     a_ptrs = operand_tile_ptrs(
-        A, tl.arange(0, BLOCK_SIZE_M) * 0, tl.arange(0, BLOCK_SIZE_K),
-        stride_a_m, stride_a_k, "pointer", True,
+        A,
+        tl.arange(0, BLOCK_SIZE_M) * 0,
+        tl.arange(0, BLOCK_SIZE_K),
+        stride_a_m,
+        stride_a_k,
+        "pointer",
+        True,
     )
-    b_ptrs = weight_tile_ptrs(
-        B, offs_bn, offs_kb, stride_b_n, stride_b_k, SWAP_AB
-    )
+    b_ptrs = weight_tile_ptrs(B, offs_bn, offs_kb, stride_b_n, stride_b_k, SWAP_AB)
     accumulator = acc_init(COMPUTE_MODE, BLOCK_SIZE_M, n_width, SWAP_AB)
     # Each trip indexes off the BASE tile by the scalar ``k_start`` rather than advancing a
     # pointer tile in place: an advanced tile stays live across the loop, and at [2*BN, BK/2]
@@ -831,31 +1098,81 @@ def mx_weight_only_matmul_batched_kernel(
     for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
         k_start = tl.minimum(k * BLOCK_SIZE_K, K - BLOCK_SIZE_K)
         overlap = k * BLOCK_SIZE_K - k_start
-        a, _ = load_act_plain(
-            a_ptrs + k_start * stride_a_k, 0, 0, 0, None, 0, "pointer", False
-        )
+        a, _ = load_act_plain(a_ptrs + k_start * stride_a_k, 0, 0, 0, None, 0, "pointer", False)
         if overlap > 0:  # only the slid tail trip pays the select
             a = tl.where(tl.arange(0, BLOCK_SIZE_K)[None, :] >= overlap, a, 0.0)
         b_k = b_ptrs + (k_start // WEIGHT_VALUES_PER_BYTE) * stride_b_k
         w, w_s = load_weight_mx(
-            b_k, b_k, Bs, None, None, Bs, 0, 0, 0, 0, expert_id, pid_n, k, N, K,
-            stride_bs_e, stride_bs_n, stride_bs_k,
-            GATE, False, True, "pointer", SWAP_AB, False,
-            BLOCK_SIZE_N, BLOCK_SIZE_K, SCALE_GROUP_K, WEIGHT_VALUES_PER_BYTE,
+            b_k,
+            b_k,
+            Bs,
+            None,
+            None,
+            Bs,
+            0,
+            0,
+            0,
+            0,
+            expert_id,
+            pid_n,
+            k,
+            N,
+            K,
+            stride_bs_e,
+            stride_bs_n,
+            stride_bs_k,
+            GATE,
+            False,
+            True,
+            "pointer",
+            SWAP_AB,
+            False,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+            SCALE_GROUP_K,
+            WEIGHT_VALUES_PER_BYTE,
             k_col_off=-(overlap // SCALE_GROUP_K),
         )
         accumulator = mx_weight_only_compute(
-            accumulator, a, w, w_s, COMPUTE_MODE, BLOCK_SIZE_K, n_width, SCALE_GROUP_K,
+            accumulator,
+            a,
+            w,
+            w_s,
+            COMPUTE_MODE,
+            BLOCK_SIZE_K,
+            n_width,
+            SCALE_GROUP_K,
             SWAP_AB,
         )
 
     if PDL:
         gdc_launch_dependents()
     gemm_epilogue(
-        C, None, accumulator, out_row, pid_n, 0, out_row, 1, stride_c_n, 1, 1,
-        BLOCK_SIZE_M, BLOCK_SIZE_N, GATE, None, BLOCK_SIZE_K,
-        ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
-        COMPUTE_MODE=COMPUTE_MODE, SWAP_AB=SWAP_AB, FAKE_BATCH=True, N_COLS=N,
+        C,
+        None,
+        accumulator,
+        out_row,
+        pid_n,
+        0,
+        out_row,
+        1,
+        stride_c_n,
+        1,
+        1,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        GATE,
+        None,
+        BLOCK_SIZE_K,
+        ACT_FN,
+        SWIGLU_ALPHA,
+        SWIGLU_LIMIT,
+        SIMULATE_UNFUSED,
+        INTERMEDIATE_DTYPE,
+        COMPUTE_MODE=COMPUTE_MODE,
+        SWAP_AB=SWAP_AB,
+        FAKE_BATCH=True,
+        N_COLS=N,
         GlobalScale=BsGlobal,
         stride_global_e=stride_bs_global,
         global_row=expert_id,
@@ -871,6 +1188,7 @@ def mx_weight_only_matmul_batched_kernel(
     # GATE keys the gate|up arm separately (its stacked dot is 2*BN wide).
     ["N", "K", "S", "GATE"],
     n_trials=100,
+    cold_banks=gemm_cold_banks,
     path_anchor_axes=PATH_ANCHOR_AXES,
     # BLOCK_SIZE_K/N are tuned axes; the K-loop is maskless and the N-tile store is
     # row-masked only — veto non-dividing tiles on both.
@@ -888,7 +1206,6 @@ def full_precision_matmul_batched_kernel(
     C,  # (S, N) output; under GATE the GLU intermediate
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
     ExpertIds,  # (S,) — which expert each batch element routes to
-    GatherIdx,  # (S,) int — batch_id -> source row of A; read only when not None
     ScatterIdx,  # (S,) int — batch_id -> destination row of C; read only when not None
     # Shape
     S,
@@ -905,6 +1222,7 @@ def full_precision_matmul_batched_kernel(
     stride_bias_e,
     stride_bias_n,
     stride_eid,
+    top_k,  # routed rows per source row of A: program batch_id reads row batch_id // top_k
     num_experts,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
@@ -932,9 +1250,9 @@ def full_precision_matmul_batched_kernel(
         A,
         B,
         C,
-        None,  # no scales on the full-precision path
+        B,  # no scales on the full-precision path: a placeholder, returned untouched (Triton 3.6 cannot return None)
         ExpertIds,
-        GatherIdx,
+        top_k,
         ScatterIdx,
         stride_a_m,
         stride_b_e,
@@ -953,31 +1271,61 @@ def full_precision_matmul_batched_kernel(
     a_ptrs = operand_tile_ptrs(A, tl.arange(0, BLOCK_SIZE_M) * 0, offs_k, stride_a_m, stride_a_k, "pointer", True)
     # GATE reads one weight tile spanning the interleaved gate|up rows;
     # GATE=False -> the plain oriented tile.
-    b_ptrs = weight_tile_ptrs(
-        B, offs_bn, offs_k, stride_b_n, stride_b_k, SWAP_AB
-    )
+    b_ptrs = weight_tile_ptrs(B, offs_bn, offs_k, stride_b_n, stride_b_k, SWAP_AB)
 
     accumulator = acc_init("dot", BLOCK_SIZE_M, n_width, SWAP_AB)
     for _ in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
         a, _ = load_act_plain(a_ptrs, 0, 0, 0, None, 0, "pointer", False)
-        w, _ = load_weight_plain(
-            b_ptrs, b_ptrs, 0, 0, 0, GATE, False, "pointer", SWAP_AB, BLOCK_SIZE_N, BLOCK_SIZE_K
-        )
+        w, _ = load_weight_plain(b_ptrs, b_ptrs, 0, 0, 0, GATE, False, "pointer", SWAP_AB, BLOCK_SIZE_N, BLOCK_SIZE_K)
         accumulator = accumulator + fp8_dot(a, w, SWAP_AB, BLOCK_SIZE_K)
         a_ptrs, _, b_ptrs, _, _, _ = advance_ptrs(
-            a_ptrs, a_ptrs, b_ptrs, b_ptrs, b_ptrs, b_ptrs,
-            BLOCK_SIZE_K * stride_a_k, 0, BLOCK_SIZE_K * stride_b_k, 0,
-            "pointer", "pointer", False, False, False,
+            a_ptrs,
+            a_ptrs,
+            b_ptrs,
+            b_ptrs,
+            b_ptrs,
+            b_ptrs,
+            BLOCK_SIZE_K * stride_a_k,
+            0,
+            BLOCK_SIZE_K * stride_b_k,
+            0,
+            "pointer",
+            "pointer",
+            False,
+            False,
+            False,
         )
 
     if PDL:
         gdc_launch_dependents()
     gemm_epilogue(
-        C, None, accumulator, out_row, pid_n, 0, out_row, 1, stride_c_n, 1, 1,
-        BLOCK_SIZE_M, BLOCK_SIZE_N, GATE, None, BLOCK_SIZE_K,
-        ACT_FN, SWIGLU_ALPHA, SWIGLU_LIMIT, SIMULATE_UNFUSED, INTERMEDIATE_DTYPE,
-        COMPUTE_MODE="dot", SWAP_AB=SWAP_AB, FAKE_BATCH=True,
-        Bias=Bias, stride_bias_e=stride_bias_e, stride_bias_n=stride_bias_n,
+        C,
+        None,
+        accumulator,
+        out_row,
+        pid_n,
+        0,
+        out_row,
+        1,
+        stride_c_n,
+        1,
+        1,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        GATE,
+        None,
+        BLOCK_SIZE_K,
+        ACT_FN,
+        SWIGLU_ALPHA,
+        SWIGLU_LIMIT,
+        SIMULATE_UNFUSED,
+        INTERMEDIATE_DTYPE,
+        COMPUTE_MODE="dot",
+        SWAP_AB=SWAP_AB,
+        FAKE_BATCH=True,
+        Bias=Bias,
+        stride_bias_e=stride_bias_e,
+        stride_bias_n=stride_bias_n,
         global_row=expert_id,
     )
 
@@ -985,16 +1333,32 @@ def full_precision_matmul_batched_kernel(
 GATE_UNSTACK_MAX_S = 16  # the unstacked-gate decode band (see the dispatch in the wrapper)
 
 
-def unstacked_gate(gemm, output_dtype, simulate_unfused, act_fn, swiglu_alpha, swiglu_limit,
-                   quant_group=None, use_ue8m0=False):
+def unstacked_gate(
+    gemm, output_dtype, simulate_unfused, act_fn, swiglu_alpha, swiglu_limit, quant_group=None, use_ue8m0=False
+):
     """The ``gate`` contract as one ungated GEMM over the stacked weight, ``gemm(intermediate_dtype)``,
     then the one-kernel ``fused_glu``. The GLU reads the fp32 accumulators as the stacked epilogue
     does; ``simulate_unfused`` lands them in ``output_dtype`` first, the unfused-reference order.
     ``quant_group`` requantizes the GLU output and returns ``[q, scales]``."""
     [gate_up] = gemm(output_dtype if simulate_unfused else torch.float32)
-    out = fused_glu(gate_up, act_fn, swiglu_alpha, swiglu_limit,
-                    quant_group=quant_group, use_ue8m0=use_ue8m0, out_dtype=output_dtype)
+    out = fused_glu(
+        gate_up,
+        act_fn,
+        swiglu_alpha,
+        swiglu_limit,
+        quant_group=quant_group,
+        use_ue8m0=use_ue8m0,
+        out_dtype=output_dtype,
+    )
     return list(out) if quant_group is not None else [out]
+
+
+def routed_rows_per_row(A: torch.Tensor, expert_ids: torch.Tensor) -> int:
+    """Routed rows per row of ``A``: 1 when ``A`` holds every routed row, ``top_k`` when it holds one
+    row per token (the gate_up reading the unexpanded hidden). Program ``s`` reads row ``s // top_k``."""
+    S, rows = expert_ids.shape[0], A.shape[0]
+    assert rows == 0 or S % rows == 0, f"{S} routed rows do not split evenly over A's {rows} rows"
+    return S // rows if rows else 1
 
 
 @compile_time_only_triton_op(
@@ -1017,33 +1381,31 @@ def w8a8_block_dynamic_fp8_matmul_batched(
     activation_format: str | None = None,
     quantize_output: bool = False,
     output_dtype: torch.dtype | None = None,
-    gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
 ) -> List[torch.Tensor]:
     """Block-scale batched FP8 matmul: C[s] = A[s] @ B[expert_ids[s]].T; activations
     quantized offline in one pass. The ``gate``/``act_fn``/``swiglu_*``/``requant``/``output_dtype``
     flags are the dispatcher's gate|up fusion kwargs (torch custom ops take only primitives —
-    ``matmul_batched`` unpacks the bundle). ``gather_idx``/``scatter_idx`` map the source row of A
-    / destination row of C per program (None = row s). Returns ``[C]``, or ``[C, Cs]`` under
+    ``matmul_batched`` unpacks the bundle). Program ``s`` reads row ``s // top_k`` of A and writes
+    row ``scatter_idx[s]`` of C (None = row s). Returns ``[C]``, or ``[C, Cs]`` under
     ``requant``.
 
-    A:  (rows, K) raw bf16/fp16 activations — rows addressed via ``gather_idx``
+    A:  (rows, K) raw bf16/fp16 activations — row ``s // top_k`` per program
     B:  (num_experts, N, K) FP8 weights; under ``gate`` the (num_experts, 2N, K) gate|up stack
     Bs: (num_experts, N // block_n, K // block_k) per-block weight scales (2N under gate)
     """
     validate_dense_operands(A, B)
 
     output_dtype = resolve_output_dtype(output_dtype, A, As)
-    # S is the routed-row count (one program per expert_id); A may hold fewer rows when
-    # gather_idx maps many programs to one source row (gate_up reading unexpanded hidden).
+    # S is the routed-row count (one program per expert_id); A holds S // top_k rows when the
+    # gate_up reads the unexpanded hidden.
     K = A.shape[1]
     S = expert_ids.shape[0]
+    top_k = routed_rows_per_row(A, expert_ids)
     num_experts, n_rows, N = expert_weight_shape(B, gate)
 
-    assert len(block_size) == 2, (
-        f"block_size must be [block_n, block_k], got {block_size}"
-    )
+    assert len(block_size) == 2, f"block_size must be [block_n, block_k], got {block_size}"
     block_n, block_k = block_size[0], block_size[1]
     require_moe_dims_aligned(N, K, block_n, block_k)
     assert Bs.shape == (num_experts, n_rows // block_n, K // block_k), (
@@ -1055,9 +1417,7 @@ def w8a8_block_dynamic_fp8_matmul_batched(
     # of the (S x N-tiles) grid, and block-FP8 quant is an fp32 amax+div per element, so
     # the redundant work outweighs the extra launch down to T=1 (inline only edges ahead
     # near T=64). UE8M0 quant is ~free per pass, which is why the MX kernels do it inline.
-    assert activation_format in (None, "fp8"), (
-        f"block-dynamic activations are E4M3 ('fp8'), got {activation_format!r}"
-    )
+    assert activation_format in (None, "fp8"), f"block-dynamic activations are E4M3 ('fp8'), got {activation_format!r}"
     output_format = "fp8" if quantize_output else None
     requant = output_format is not None
     # the requantized intermediate's scale groups follow gate_up's block_n, and the
@@ -1066,7 +1426,8 @@ def w8a8_block_dynamic_fp8_matmul_batched(
         f"the fused 'fp8' requant needs square quant blocks, got {block_size}"
     )
     # The decode band runs the ``gate`` contract UNSTACKED (``unstacked_gate``): this same op
-    # with ``act_fn=None`` (the raw gate|up output), then the one-kernel ``fused_glu``. Holding the gate AND up tiles per CTA
+    # with ``act_fn=None`` (the raw gate|up output), then the one-kernel ``fused_glu``. Holding the gate AND up
+    # tiles per CTA
     # doubles the smem footprint and halves occupancy precisely where the launch is
     # weight-bandwidth-bound, and the fp8 ``tl.dot`` — unlike the MX/NVFP4 scaled MMA, whose
     # wide M operand earns the native instruction — gains nothing back: DSV3 shape, same 235MB
@@ -1075,19 +1436,31 @@ def w8a8_block_dynamic_fp8_matmul_batched(
     if gate and act_fn is not None and S <= GATE_UNSTACK_MAX_S:
         return unstacked_gate(
             lambda intermediate_dtype: w8a8_block_dynamic_fp8_matmul_batched(
-                A, B, As, Bs, expert_ids, block_size, gate=True, act_fn=None,
-                activation_format=activation_format, output_dtype=intermediate_dtype,
-                gather_idx=gather_idx, scatter_idx=scatter_idx, bias=bias,
+                A,
+                B,
+                As,
+                Bs,
+                expert_ids,
+                block_size,
+                gate=True,
+                act_fn=None,
+                activation_format=activation_format,
+                output_dtype=intermediate_dtype,
+                scatter_idx=scatter_idx,
+                bias=bias,
             ),
-            output_dtype, simulate_unfused, act_fn, swiglu_alpha, swiglu_limit,
-            quant_group=block_n if requant else None, use_ue8m0=bs_u8.dtype == torch.uint8,
+            output_dtype,
+            simulate_unfused,
+            act_fn,
+            swiglu_alpha,
+            swiglu_limit,
+            quant_group=block_n if requant else None,
+            use_ue8m0=bs_u8.dtype == torch.uint8,
         )
     # A raw (As is None) -> quantize here (offline); else pre-quantized (As given, e.g. the
     # requantized intermediate handed to the down projection).
     if As is None:
-        A_q, A_s = fp8_act_quant_block_dynamic(
-            A, block_k, use_ue8m0=bs_u8.dtype == torch.uint8
-        )
+        A_q, A_s = fp8_act_quant_block_dynamic(A, block_k, use_ue8m0=bs_u8.dtype == torch.uint8)
     else:
         A_q, A_s = A, As
     if requant:
@@ -1105,9 +1478,7 @@ def w8a8_block_dynamic_fp8_matmul_batched(
 
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
-        compile_time_only_triton_wrap(w8a8_block_dynamic_fp8_matmul_batched_kernel)[
-            grid
-        ](
+        compile_time_only_triton_wrap(w8a8_block_dynamic_fp8_matmul_batched_kernel)[grid](
             A_q,
             A_s,
             B,
@@ -1116,7 +1487,6 @@ def w8a8_block_dynamic_fp8_matmul_batched(
             Cs,
             bias,
             expert_ids,
-            gather_idx,  # None = A is expert-sorted; read only when not None (folds at trace time)
             scatter_idx,  # None = C is expert-sorted; read only when not None (folds at trace time)
             S,
             N,
@@ -1137,6 +1507,7 @@ def w8a8_block_dynamic_fp8_matmul_batched(
             bias_stride_e,
             bias_stride_n,
             expert_ids.stride(0),
+            top_k,
             BLOCK_SIZE_K=block_k,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
@@ -1174,7 +1545,6 @@ def w8a8_block_static_fp8_matmul_batched(
     activation_format: str | None = None,
     quantize_output: bool = False,
     output_dtype: torch.dtype | None = None,
-    gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
 ) -> List[torch.Tensor]:
@@ -1184,7 +1554,7 @@ def w8a8_block_static_fp8_matmul_batched(
     in the K-loop and the scalar once post-loop. Returns ``[C]``, or ``[C, Cs]`` under
     ``output_format="fp8"`` (the per-row output scale is independent of the per-tensor input scale).
 
-    A:  (rows, K) raw bf16/fp16 activations — rows addressed via ``gather_idx``
+    A:  (rows, K) raw bf16/fp16 activations — row ``s // top_k`` per program
     B:  (num_experts, N, K) FP8 weights; under ``gate`` the (num_experts, 2N, K) gate|up stack
     As: scalar / (1,) for one calibrated scale, or (num_experts,) for a MoE that
         calibrates each expert separately
@@ -1195,24 +1565,19 @@ def w8a8_block_static_fp8_matmul_batched(
     output_dtype = resolve_output_dtype(output_dtype, A, None)
     K = A.shape[1]
     S = expert_ids.shape[0]
+    top_k = routed_rows_per_row(A, expert_ids)
     num_experts, n_rows, N = expert_weight_shape(B, gate)
 
-    assert len(block_size) == 2, (
-        f"block_size must be [block_n, block_k], got {block_size}"
-    )
+    assert len(block_size) == 2, f"block_size must be [block_n, block_k], got {block_size}"
     block_n, block_k = block_size[0], block_size[1]
     require_moe_dims_aligned(N, K, block_n, block_k)
     assert Bs.shape == (num_experts, n_rows // block_n, K // block_k), (
         f"Bs shape {tuple(Bs.shape)} != expected ({num_experts}, {n_rows // block_n}, {K // block_k})"
     )
-    assert activation_format in (None, "fp8"), (
-        f"block-static activations are E4M3 ('fp8'), got {activation_format!r}"
-    )
+    assert activation_format in (None, "fp8"), f"block-static activations are E4M3 ('fp8'), got {activation_format!r}"
     output_format = "fp8" if quantize_output else None
     requant = output_format is not None
-    assert not requant or block_n == block_k, (
-        f"the fused 'fp8' requant needs square quant blocks, got {block_size}"
-    )
+    assert not requant or block_n == block_k, f"the fused 'fp8' requant needs square quant blocks, got {block_size}"
 
     A_q, As, as_stride = static_expert_act_operands(A, As, num_experts)
     bs_u8 = ue8m0_as_uint8(Bs)
@@ -1228,9 +1593,7 @@ def w8a8_block_static_fp8_matmul_batched(
 
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
-        compile_time_only_triton_wrap(w8a8_block_static_fp8_matmul_batched_kernel)[
-            grid
-        ](
+        compile_time_only_triton_wrap(w8a8_block_static_fp8_matmul_batched_kernel)[grid](
             A_q,
             As,
             B,
@@ -1239,7 +1602,6 @@ def w8a8_block_static_fp8_matmul_batched(
             Cs,
             bias,
             expert_ids,
-            gather_idx,  # None = A is expert-sorted; read only when not None (folds at trace time)
             scatter_idx,  # None = C is expert-sorted; read only when not None (folds at trace time)
             S,
             N,
@@ -1260,6 +1622,7 @@ def w8a8_block_static_fp8_matmul_batched(
             bias_stride_e,
             bias_stride_n,
             expert_ids.stride(0),
+            top_k,
             num_experts,
             BLOCK_SIZE_K=block_k,
             BLOCK_N=block_n,
@@ -1294,16 +1657,14 @@ def w8a8_tensor_dynamic_fp8_matmul_batched(
     swiglu_limit: float | None = None,
     simulate_unfused: bool = False,
     output_dtype: torch.dtype | None = None,
-    gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Tensor-scale batched FP8 matmul: C[s] = A[s] @ B[expert_ids[s]].T. ``A`` raw
     (``As`` None) -> quantized here (offline, per-token); else pre-quantized (``As`` given).
-    ``gather_idx``/``scatter_idx`` map the source row of A / destination row of C per program
-    (None = row s).
+    Program ``s`` reads row ``s // top_k`` of A and writes row ``scatter_idx[s]`` of C (None = row s).
 
-    A:  (rows, K) raw or pre-quantized FP8 activations — rows addressed via ``gather_idx``
+    A:  (rows, K) raw or pre-quantized FP8 activations — row ``s // top_k`` per program
     B:  (num_experts, N, K) FP8 expert weights; under ``gate`` the (num_experts, 2N, K) stack
     As: (rows,) per-token scales alongside a pre-quantized A, or — on a raw A — the calibrated
         (static) activation scale: one value, or one per expert
@@ -1314,6 +1675,7 @@ def w8a8_tensor_dynamic_fp8_matmul_batched(
     output_dtype = resolve_output_dtype(output_dtype, A, As)
     K = A.shape[1]
     S = expert_ids.shape[0]
+    top_k = routed_rows_per_row(A, expert_ids)
     num_experts, rows, _ = B.shape
     # under gate|up fusion B is the (E, 2N, K) stack; N is the per-projection output width
     N = rows // 2 if gate else rows
@@ -1330,9 +1692,7 @@ def w8a8_tensor_dynamic_fp8_matmul_batched(
 
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
-        compile_time_only_triton_wrap(w8a8_tensor_dynamic_fp8_matmul_batched_kernel)[
-            grid
-        ](
+        compile_time_only_triton_wrap(w8a8_tensor_dynamic_fp8_matmul_batched_kernel)[grid](
             qA,
             As,
             B,
@@ -1340,7 +1700,6 @@ def w8a8_tensor_dynamic_fp8_matmul_batched(
             C,
             bias,
             expert_ids,
-            gather_idx,  # None = A is expert-sorted; read only when not None (folds at trace time)
             scatter_idx,  # None = C is expert-sorted; read only when not None (folds at trace time)
             S,
             N,
@@ -1358,6 +1717,7 @@ def w8a8_tensor_dynamic_fp8_matmul_batched(
             bias_stride_e,
             bias_stride_n,
             expert_ids.stride(0),
+            top_k,
             num_experts=num_experts,
             GATE=gate,
             ACT_FN=act_fn,
@@ -1370,9 +1730,7 @@ def w8a8_tensor_dynamic_fp8_matmul_batched(
     return C
 
 
-@compile_time_only_triton_op(
-    add_op_namespace_prefix("mx_dynamic_matmul_batched"), mutates_args=(), opaque=True
-)
+@compile_time_only_triton_op(add_op_namespace_prefix("mx_dynamic_matmul_batched"), mutates_args=(), opaque=True)
 def mx_dynamic_matmul_batched(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -1387,7 +1745,6 @@ def mx_dynamic_matmul_batched(
     activation_format: str | None = None,
     quantize_output: bool = False,
     output_dtype: torch.dtype | None = None,
-    gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     a_global_scale: torch.Tensor | None = None,
     b_global_scale: torch.Tensor | None = None,
@@ -1397,8 +1754,8 @@ def mx_dynamic_matmul_batched(
     """Batched MX matmul ``C[s] = A[s] @ B[expert_ids[s]].T``; activations quantized
     inline in the kernel (decode: one act row per program, inline is free). The
     ``gate``/``act_fn``/``swiglu_*``/``requant``/``output_dtype`` flags are ``matmul_batched``'s
-    gate|up fusion kwargs. ``gather_idx``/``scatter_idx`` map the
-    source row of A / destination row of C per program (None = row s). Returns ``[C]``, or
+    gate|up fusion kwargs. Program ``s`` reads row ``s // top_k`` of A and writes row
+    ``scatter_idx[s]`` of C (None = row s). Returns ``[C]``, or
     ``[C, Cs]`` under ``requant``. Weight format is detected from ``B.dtype``: ``int8`` → packed
     E2M1 (MXFP4, ``B`` is ``(num_experts, N, K//2)``); ``float8_e4m3fn`` → unpacked E4M3 (MXFP8);
     both use UE8M0 group-32 scales; under ``gate`` the (num_experts, 2N, K[/2]) gate|up stack.
@@ -1438,14 +1795,19 @@ def mx_dynamic_matmul_batched(
         # a per-expert g_a quantizes each routed row against ITS expert's global, the row -> expert
         # map being this op's own `expert_ids`; a gathered A holds one row per token, routed to
         # top_k experts at once, so it quantizes per routed row, through the gather
-        quantize_per_routed_row = is_per_expert_global(a_global_scale) and gather_idx is not None
+        top_k = routed_rows_per_row(A, expert_ids)
+        quantize_per_routed_row = is_per_expert_global(a_global_scale) and top_k > 1
+        routed_rows = (
+            torch.arange(expert_ids.shape[0], device=A.device, dtype=torch.int32) // top_k
+            if quantize_per_routed_row
+            else None
+        )
         A, As = MX_ACT_QUANT["nvfp4"](
             A,
             global_scale=normalize_global_scale(a_global_scale, B.shape[0]),
             expert_index=expert_ids,
-            gather_idx=gather_idx if quantize_per_routed_row else None,
+            gather_idx=routed_rows,
         )
-        gather_idx = None if quantize_per_routed_row else gather_idx
         pre_quantized = True
     # int8 A = caller-provided packed-E2M1 activations (W4A4, native mxf4 MMA): K is two
     # values per stored byte and the scales are mandatory (nothing left to quantize).
@@ -1456,11 +1818,10 @@ def mx_dynamic_matmul_batched(
     output_dtype = resolve_output_dtype(output_dtype, A, As)
     K = A.shape[1] * ACT_VALUES_PER_BYTE
     S = expert_ids.shape[0]
+    top_k = routed_rows_per_row(A, expert_ids)
     num_experts, n_rows, N = expert_weight_shape(B, gate)
     K_b = B.shape[2]
-    assert K == WEIGHT_VALUES_PER_BYTE * K_b, (
-        f"K (={K}) must equal {WEIGHT_VALUES_PER_BYTE} * B.shape[2] (={K_b})"
-    )
+    assert K == WEIGHT_VALUES_PER_BYTE * K_b, f"K (={K}) must equal {WEIGHT_VALUES_PER_BYTE} * B.shape[2] (={K_b})"
     # Bs arrives either row-major (num_experts, n_rows, K // scale_group) — read affine — or
     # already SWIZZLE_32_4_4 (5D: 1, num_experts * n_rows // 128, cols // 4, 2, 256), the shared
     # checkpoint layout swizzled once at model load (the deployment contract, no per-call
@@ -1500,9 +1861,7 @@ def mx_dynamic_matmul_batched(
     if output_format in ("mxfp4", "nvfp4"):
         # packed E2M1 intermediate (nibble pairs along N) + group scales (UE8M0 for MX,
         # E4M3 for NVFP4) — feeds a W4A4 down as-is
-        assert N % (2 * scale_group) == 0, (
-            f"N (={N}) must be a multiple of {2 * scale_group} to pack E2M1 pairs"
-        )
+        assert N % (2 * scale_group) == 0, f"N (={N}) must be a multiple of {2 * scale_group} to pack E2M1 pairs"
         C = a_u8.new_empty((S, N // 2), dtype=torch.int8)
         Cs = torch.empty(
             S,
@@ -1539,9 +1898,9 @@ def mx_dynamic_matmul_batched(
             bias,
             act_global_scale,  # AsGlobal: g_a per tensor or per expert (acc, and the inline-quant arm's A/g_a)
             input_global_scale,  # AsBsGlobal = g_b per expert (acc; g_a folds in-kernel via AsGlobal)
-            out_global_scale,  # CsGlobal: requant output normalization (next proj's provided input_scale); None folds out
+            # CsGlobal: requant output normalization (next proj's provided input_scale); None folds out
+            out_global_scale,
             expert_ids,
-            gather_idx,  # None = A is expert-sorted; read only when not None (folds at trace time)
             scatter_idx,  # None = C is expert-sorted; read only when not None (folds at trace time)
             S,
             N,
@@ -1565,6 +1924,7 @@ def mx_dynamic_matmul_batched(
             global_scale_stride(input_global_scale),
             global_scale_stride(out_global_scale),
             expert_ids.stride(0),
+            top_k,
             SCALE_GROUP_K=scale_group,
             num_experts=num_experts,
             SWIZZLED_SCALES=swizzled_scales,
@@ -1598,17 +1958,16 @@ def full_precision_matmul_batched(
     activation_format: str | None = None,
     quantize_output: bool = False,
     output_dtype: torch.dtype | None = None,
-    gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
 ) -> List[torch.Tensor]:
     """Full-precision (BF16/FP16) batched matmul: C[s] = A[s] @ B[expert_ids[s]].T — no
     quantization anywhere, fp32 accumulation. ``gate``/``act_fn``/``swiglu_*``/
     ``simulate_unfused`` are the dispatcher's gate|up fusion kwargs (GLU only; ``requant`` is
-    meaningless without a quantized format). ``gather_idx``/``scatter_idx`` map the source
-    row of A / destination row of C per program (None = row s).
+    meaningless without a quantized format). Program ``s`` reads row ``s // top_k`` of A and
+    writes row ``scatter_idx[s]`` of C (None = row s).
 
-    A:  (rows, K) BF16/FP16 activations — rows addressed via ``gather_idx``
+    A:  (rows, K) BF16/FP16 activations — row ``s // top_k`` per program
     B:  (num_experts, N, K) expert weights in A's dtype; under ``gate`` the (num_experts, 2N, K) stack
     """
     validate_dense_operands(A, B)
@@ -1622,6 +1981,7 @@ def full_precision_matmul_batched(
     output_dtype = resolve_output_dtype(output_dtype, A, None)
     K = A.shape[1]
     S = expert_ids.shape[0]
+    top_k = routed_rows_per_row(A, expert_ids)
     num_experts, _, N = expert_weight_shape(B, gate)
     C = A.new_empty(S, gate_out_cols(N, gate, act_fn), dtype=output_dtype)
 
@@ -1636,7 +1996,6 @@ def full_precision_matmul_batched(
             C,
             bias,
             expert_ids,
-            gather_idx,  # None = A is expert-sorted; read only when not None (folds at trace time)
             scatter_idx,  # None = C is expert-sorted; read only when not None (folds at trace time)
             S,
             N,
@@ -1651,6 +2010,7 @@ def full_precision_matmul_batched(
             bias_stride_e,
             bias_stride_n,
             expert_ids.stride(0),
+            top_k,
             num_experts=num_experts,
             GATE=gate,
             ACT_FN=act_fn,
@@ -1680,7 +2040,6 @@ def mx_weight_only_matmul_batched(
     swiglu_limit: float | None = None,
     simulate_unfused: bool = False,
     output_dtype: torch.dtype | None = None,
-    gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     b_global_scale: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
@@ -1703,18 +2062,27 @@ def mx_weight_only_matmul_batched(
     if gate and act_fn is not None:
         return unstacked_gate(
             lambda intermediate_dtype: mx_weight_only_matmul_batched(
-                A, B, Bs, expert_ids, output_dtype=intermediate_dtype,
-                gather_idx=gather_idx, scatter_idx=scatter_idx, b_global_scale=b_global_scale, bias=bias,
+                A,
+                B,
+                Bs,
+                expert_ids,
+                output_dtype=intermediate_dtype,
+                scatter_idx=scatter_idx,
+                b_global_scale=b_global_scale,
+                bias=bias,
             ),
-            output_dtype, simulate_unfused, act_fn, swiglu_alpha, swiglu_limit,
+            output_dtype,
+            simulate_unfused,
+            act_fn,
+            swiglu_alpha,
+            swiglu_limit,
         )
     K = A.shape[1]
     S = expert_ids.shape[0]
+    top_k = routed_rows_per_row(A, expert_ids)
     WEIGHT_VALUES_PER_BYTE = 2 if B.dtype == torch.int8 else 1
     num_experts, rows, K_b = B.shape
-    assert K == WEIGHT_VALUES_PER_BYTE * K_b, (
-        f"K ({K}) must equal {WEIGHT_VALUES_PER_BYTE} * B.shape[2] ({K_b})"
-    )
+    assert K == WEIGHT_VALUES_PER_BYTE * K_b, f"K ({K}) must equal {WEIGHT_VALUES_PER_BYTE} * B.shape[2] ({K_b})"
     N = rows // 2 if gate else rows
     scale_group = mx_scale_family(Bs, K)
     b_global_scale = normalize_global_scale(b_global_scale, num_experts)
@@ -1735,7 +2103,6 @@ def mx_weight_only_matmul_batched(
             C,
             bias,
             expert_ids,
-            gather_idx,
             scatter_idx,
             S,
             N,
@@ -1754,6 +2121,7 @@ def mx_weight_only_matmul_batched(
             bias_stride_n,
             global_scale_stride(b_global_scale),
             expert_ids.stride(0),
+            top_k,
             num_experts=num_experts,
             SCALE_GROUP_K=scale_group,
             WEIGHT_VALUES_PER_BYTE=WEIGHT_VALUES_PER_BYTE,
@@ -1785,7 +2153,6 @@ def matmul_batched(
     quantize_output: bool = False,
     simulate_unfused: bool = False,
     output_dtype: torch.dtype | None = None,
-    gather_idx: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     a_global_scale: torch.Tensor | None = None,
     b_global_scale: torch.Tensor | None = None,
@@ -1814,10 +2181,10 @@ def matmul_batched(
     block, and rides a pre-quantized ``As`` the same way. Under an NVFP4 requant the
     fused requant normalizes the GLU intermediate by the PROVIDED ``output_global_scale`` (the next
     proj's calibrated ``input_scale``) before the block quant and returns ``[C, Cs]``; the down
-    consumes it as ``As=Cs, a_global_scale=output_global_scale``. ``gather_idx``/``scatter_idx`` (each None or a ``(S,)`` map)
-    address the source row of ``A`` / destination row of ``C`` per program — None means row
-    ``s``; the gather lets the gate_up read unexpanded activations (source row
-    ``s // num_top_k``) with no copy.
+    consumes it as ``As=Cs, a_global_scale=output_global_scale``. ``A`` holds either one row per routed row
+    or one row per token (the gate_up reading the unexpanded activations with no copy): program ``s``
+    reads row ``s // top_k``, ``top_k = len(expert_ids) // len(A)``, and writes row ``scatter_idx[s]``
+    of ``C`` (None = row ``s``).
 
     Routes by what the weight tensors themselves say (there is no ``block_size``
     parameter — the quantization block is derived from the scale shape,
@@ -1834,7 +2201,9 @@ def matmul_batched(
     """
     if b_scale_exceptions is not None:
         Bs = csf_weight_scales(
-            Bs, b_scale_exceptions, b_scale_exception_offsets,
+            Bs,
+            b_scale_exceptions,
+            b_scale_exception_offsets,
             routed_expert_start(expert_ids, B.shape[0]),
         )
     check_activation_format(activation_format, quantize_output)
@@ -1872,16 +2241,13 @@ def matmul_batched(
             activation_format,
             quantize_output,
             output_dtype,
-            gather_idx,
             scatter_idx,
             bias=bias,
         )
         return out[0] if len(out) == 1 else tuple(out)
 
     if Bs is None:
-        assert As is None, (
-            "the full-precision path (Bs=None) takes no activation scales"
-        )
+        assert As is None, "the full-precision path (Bs=None) takes no activation scales"
         out = full_precision_matmul_batched(
             A,
             B,
@@ -1894,7 +2260,6 @@ def matmul_batched(
             activation_format,
             quantize_output,
             output_dtype,
-            gather_idx,
             scatter_idx,
             bias=bias,
         )
@@ -1902,9 +2267,7 @@ def matmul_batched(
         assert As is None and a_global_scale is None and not quantize_output, (
             "weight-only (activation_format='bf16') takes a raw activation, no As/global/requant"
         )
-        assert output_global_scale is None, (
-            "weight-only has no requant epilogue for output_global_scale to normalize"
-        )
+        assert output_global_scale is None, "weight-only has no requant epilogue for output_global_scale to normalize"
         out = mx_weight_only_matmul_batched(
             A,
             B,
@@ -1916,7 +2279,6 @@ def matmul_batched(
             swiglu_limit,
             simulate_unfused,
             output_dtype,
-            gather_idx,
             scatter_idx,
             b_global_scale=b_global_scale,
             bias=bias,
@@ -1936,7 +2298,6 @@ def matmul_batched(
             activation_format,
             quantize_output,
             output_dtype,
-            gather_idx,
             scatter_idx,
             a_global_scale,
             b_global_scale,
@@ -1948,8 +2309,19 @@ def matmul_batched(
             "tensor-wide supports neither packed activations nor a fused requant"
         )
         out = w8a8_tensor_dynamic_fp8_matmul_batched(
-            A, B, As, Bs, expert_ids, gate, act_fn, swiglu_alpha, swiglu_limit, simulate_unfused,
-            output_dtype, gather_idx, scatter_idx, bias=bias,
+            A,
+            B,
+            As,
+            Bs,
+            expert_ids,
+            gate,
+            act_fn,
+            swiglu_alpha,
+            swiglu_limit,
+            simulate_unfused,
+            output_dtype,
+            scatter_idx,
+            bias=bias,
         )
     else:
         out = w8a8_block_dynamic_fp8_matmul_batched(
@@ -1967,7 +2339,6 @@ def matmul_batched(
             activation_format,
             quantize_output,
             output_dtype,
-            gather_idx,
             scatter_idx,
             bias=bias,
         )

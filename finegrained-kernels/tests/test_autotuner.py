@@ -21,6 +21,7 @@ import logging
 import os
 import subprocess
 import sys
+import weakref
 
 import pytest
 import torch
@@ -33,6 +34,9 @@ bayesian_autotune = internals.bayesian_autotuner.bayesian_autotune
 is_sm10x = internals.compat.is_sm10x
 block_within_dim_pruner = internals.pruners.block_within_dim_pruner
 mx_config_pruner = internals.pruners.mx_config_pruner
+gemm_cold_banks = internals.bench.gemm_cold_banks
+routed_banks = internals.bench.routed_banks
+active_experts = internals.bench.active_experts
 
 
 @pytest.fixture
@@ -56,9 +60,7 @@ def test_block_within_dim_pruner_vetoes_and_raises():
         prune(cfgs, {"N": 48})
     # the mx N-stage gate: veto only the AFFINE (SWIZZLED_SCALES=False) arm — kernels
     # without the axis (weight-only) mask their N tail and keep every BN
-    gated = block_within_dim_pruner(
-        "N", "BLOCK_SIZE_N", when=lambda args: not args.get("SWIZZLED_SCALES", True)
-    )
+    gated = block_within_dim_pruner("N", "BLOCK_SIZE_N", when=lambda args: not args.get("SWIZZLED_SCALES", True))
     assert len(gated(cfgs, {"N": 128})) == 3  # axis absent -> tail-masked kernel, no veto
     assert len(gated(cfgs, {"N": 128, "SWIZZLED_SCALES": True})) == 3
     assert [c.kwargs["BLOCK_SIZE_N"] for c in gated(cfgs, {"N": 128, "SWIZZLED_SCALES": False})] == [64, 128]
@@ -246,10 +248,94 @@ def test_failed_configs_do_not_consume_trial_budget(full_search):
     y = torch.empty_like(x)
     _budget_kernel[(1,)](x, y, 32)
     torch.accelerator.synchronize()
-    measured = [
-        ms for ms in _budget_kernel.configs_timings.values() if ms != float("inf")
-    ]
+    measured = [ms for ms in _budget_kernel.configs_timings.values() if ms != float("inf")]
     assert len(measured) == 3, _budget_kernel.configs_timings
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.skipif(TEST_DEVICE != "cuda", reason="cold timing rotates banks in CUDA graphs")
+def test_routed_banks_read_disjoint_experts():
+    """Cold routed tuning shares one expert stack: each bank sends the same rows to its own experts."""
+    experts = 16
+    ids = torch.tensor([3, 7, 3, -1, 9], device=TEST_DEVICE, dtype=torch.int32)
+    banks = routed_banks({"ExpertIds": ids}, *active_experts(ids, None, experts), 4)
+    seen = set()
+    for bank in banks:
+        bank_ids = bank["ExpertIds"]
+        assert bank_ids[3] == -1  # an off-rank sentinel stays one
+        routed = set(bank_ids[bank_ids >= 0].tolist())
+        assert len(routed) == 3 and not routed & seen
+        assert bank_ids[0] == bank_ids[2]  # rows sharing an expert still share one
+        seen |= routed
+    assert (
+        len(routed_banks({"ExpertIds": ids}, *active_experts(ids, None, experts), 6)) == 5
+    )  # the stack holds 5 blocks of 3
+
+    start = torch.tensor([0, 0, 4, 4, 9, 9, 9, 9, 10] + [10] * 8, device=TEST_DEVICE, dtype=torch.int32)
+    counts = (start[1:] - start[:-1]).tolist()
+    seen = set()
+    for bank in routed_banks({"ExpertStart": start}, *active_experts(None, start, experts), 5):
+        bank_counts = (bank["ExpertStart"][1:] - bank["ExpertStart"][:-1]).tolist()
+        assert sorted(c for c in bank_counts if c) == sorted(c for c in counts if c)
+        assert bank["ExpertStart"][-1] == start[-1]
+        owners = {e for e, c in enumerate(bank_counts) if c}
+        assert not owners & seen
+        seen |= owners
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.skipif(TEST_DEVICE != "cuda", reason="CUDA graph timing required")
+def test_cold_banks_reroute_inside_copies(monkeypatch):
+    """A stack holding fewer disjoint expert sets than the rotation needs repeats its rerouted banks
+    over copies, so copies stay at about twice L2 plus one stack; banks only swap B and the routing.
+    Without memory for copies the rotation shrinks and reports itself incomplete."""
+    weight = torch.zeros(8, 16, 16, device=TEST_DEVICE)
+    nargs = {"B": weight, "ExpertIds": torch.tensor([0, 1, 1, -1], device=TEST_DEVICE, dtype=torch.int32), "N": 16}
+    monkeypatch.setattr(internals.bench, "rotation_count", lambda active_bytes, device: 10)
+    banks, complete = gemm_cold_banks(nargs)
+    assert complete and len(banks) == 10
+    assert len({bank["B"].data_ptr() for bank in banks}) == 3  # 4 rerouted banks per stack, 3 stacks
+    assert all(bank.keys() == nargs.keys() and bank["N"] is nargs["N"] for bank in banks)
+    assert len({tuple(bank["ExpertIds"].tolist()) + (bank["B"].data_ptr(),) for bank in banks}) == 10
+
+    monkeypatch.setattr(internals.bench, "free_device_bytes", lambda device: 0)
+    banks, complete = gemm_cold_banks(nargs)
+    assert not complete and len(banks) == 4 and all(bank["B"] is weight for bank in banks)
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.skipif(TEST_DEVICE != "cuda", reason="CUDA graph timing required")
+@pytest.mark.parametrize("n_trials", [2, 3])
+def test_rotating_weights_are_reused_and_released(monkeypatch, n_trials, full_search):
+    """Cold graph tuning reuses identical banks across configs and frees them after the search."""
+    weight = torch.randn(256, device=TEST_DEVICE)
+    output = torch.empty_like(weight)
+    monkeypatch.setattr(internals.bench, "rotation_count", lambda active_bytes, device: 3)
+    pointers, references = {}, {}
+
+    def observe(arguments):
+        value = arguments["B"]
+        pointers.setdefault(arguments["BLOCK"], set()).add(value.data_ptr())
+        references[value.data_ptr()] = weakref.ref(value)
+
+    @bayesian_autotune(
+        [triton.Config({"BLOCK": block}, pre_hook=observe) for block in (32, 64, 128)],
+        ["N"],
+        n_trials=n_trials,
+        cold_banks=gemm_cold_banks,
+        cache_results=False,
+    )
+    @triton.jit
+    def copy_weight(B, C, N, BLOCK: tl.constexpr):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        tl.store(C + offsets, tl.load(B + offsets, offsets < N, 0), offsets < N)
+
+    copy_weight[lambda meta: (triton.cdiv(256, meta["BLOCK"]),)](weight, output, 256)
+    torch.testing.assert_close(output, weight)
+    assert len(pointers) >= 2
+    assert len({frozenset(values) for values in pointers.values()}) == 1
+    assert all(len(values) == 3 for values in pointers.values())
+    assert all(reference() is None for pointer, reference in references.items() if pointer != weight.data_ptr())
 
 
 @pytest.mark.kernels_ci
@@ -298,9 +384,7 @@ def test_cross_process_determinism_block_dynamic_grouped():
         "print(out.double().sum().item())\n"
     )
     sums = {
-        subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, check=True
-        ).stdout.strip()
+        subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True).stdout.strip()
         for _ in range(3)
     }
     assert len(sums) == 1, f"cross-process outputs diverged: {sums}"
@@ -346,9 +430,7 @@ def test_compile_failures_are_memoized_across_keys(caplog, full_search):
             y = torch.empty_like(x)
             _memo_kernel[(1,)](x, y, n)
             torch.accelerator.synchronize()
-    msgs = [
-        r.getMessage() for r in caplog.records if "failed to compile" in r.getMessage()
-    ]
+    msgs = [r.getMessage() for r in caplog.records if "failed to compile" in r.getMessage()]
     assert len(msgs) == 2, msgs
     assert "[memoized]" not in msgs[0] or "[memoized]" in msgs[1]
     assert "[memoized]" in msgs[1], msgs[1]
@@ -359,21 +441,23 @@ def test_basin_anchors_cover_interior_and_wide_output_tiles():
     """Each swap basin gets an interior anchor and a wide output tile, both with
     middle K, warp, and stage settings rather than lexicographic extremes.
     """
-    grid = itertools.product(
-        (False, True), (16, 64, 128), (64, 128, 256), (64, 128, 256), (4, 8, 16), (2, 4, 6)
-    )
+    grid = itertools.product((False, True), (16, 64, 128), (64, 128, 256), (64, 128, 256), (4, 8, 16), (2, 4, 6))
     configs = [
         triton.Config(
             {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": bn, "BLOCK_SIZE_K": bk, "SWAP_AB": swap},
-            num_warps=warps, num_stages=stages,
+            num_warps=warps,
+            num_stages=stages,
         )
         for swap, bm, bn, bk, warps, stages in grid
     ]
+
     @bayesian_autotune(configs, [], path_anchor_axes=("SWAP_AB",))
     @triton.jit
     def kernel(
-        BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
-        BLOCK_SIZE_K: tl.constexpr, SWAP_AB: tl.constexpr,
+        BLOCK_SIZE_M: tl.constexpr,
+        BLOCK_SIZE_N: tl.constexpr,
+        BLOCK_SIZE_K: tl.constexpr,
+        SWAP_AB: tl.constexpr,
     ):
         pass
 
@@ -383,7 +467,10 @@ def test_basin_anchors_cover_interior_and_wide_output_tiles():
         assert c.kwargs["BLOCK_SIZE_K"] == 128
         assert c.num_warps == 8 and c.num_stages == 4
     assert [(c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"]) for c in anchors] == [
-        (64, 128), (128, 256), (64, 128), (128, 256),
+        (64, 128),
+        (128, 256),
+        (64, 128),
+        (128, 256),
     ]
 
 
@@ -400,8 +487,7 @@ def test_runoff_winner_uses_remeasured_candidates(monkeypatch):
     # Exercise runoff even when the surrounding correctness run limits tuning to one trial.
     monkeypatch.setattr(kernel, "n_trials", len(configs))
     monkeypatch.setattr(kernel, "runoff", True)
-    samples = {16: iter((1.0, 6.0)), 32: iter((2.0, 5.0)),
-               64: iter((3.0, 7.0)), 128: iter((4.0,))}
+    samples = {16: iter((1.0, 6.0)), 32: iter((2.0, 5.0)), 64: iter((3.0, 7.0)), 128: iter((4.0,))}
     monkeypatch.setattr(kernel, "_bench", lambda *args, config, **kwargs: next(samples[config.kwargs["BLOCK"]]))
     winner = kernel._bayesian_search(configs, (), {}, ())
     assert winner.kwargs["BLOCK"] == 32
@@ -410,13 +496,11 @@ def test_runoff_winner_uses_remeasured_candidates(monkeypatch):
 @pytest.mark.kernels_ci
 def test_coupled_axes_cross_refinement_valley(monkeypatch):
     """K and pipeline stages must change together when either change alone is slower."""
-    configs = [
-        triton.Config({"BLOCK_SIZE_K": bk}, num_stages=stages)
-        for bk in (128, 256) for stages in (2, 3)
-    ]
+    configs = [triton.Config({"BLOCK_SIZE_K": bk}, num_stages=stages) for bk in (128, 256) for stages in (2, 3)]
     scores = {(128, 2): 10.0, (128, 3): 12.0, (256, 2): 12.0, (256, 3): 1.0}
     winners = []
     for coupled_axes in ((), (("BLOCK_SIZE_K", "num_stages"),)):
+
         @bayesian_autotune(configs, [], coupled_axes=coupled_axes, cache_results=False)
         @triton.jit
         def kernel(BLOCK_SIZE_K: tl.constexpr):

@@ -22,8 +22,10 @@ from dispatch import (
 
 KERNEL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+TORCH_RE = re.compile(r"^[0-9]+\.[0-9]+$")
 COMMENT_CHARS_RE = re.compile(r"^/kernel-bot[ A-Za-z0-9_./,\[\]-]*$")
 KNOWN_BACKENDS = set(BACKEND_TO_WORKFLOWS)
+COMMAND_FLAGS = ("--branch", "--torch")
 COMMAND_PERMISSIONS = {
     "build": {"admin", "write"},
     "security": {"admin", "write"},
@@ -50,7 +52,7 @@ HUB_API_ROOT = "https://huggingface.co/api"
 HUB_API_TIMEOUT_SECONDS = 30
 COMMAND_USAGE = (
     "Invalid command. Use `/kernel-bot <build|security|security-and-build|build-and-stage|merge-and-upload|release> "
-    "<kernel1> [kernel2 ...] [--branch <target_branch>]`.\n"
+    "<kernel1> [kernel2 ...] [--branch <target_branch>] [--torch <major.minor>]`.\n"
     "A kernel may be scoped to a subset of backends, e.g. `flash-attn2[xpu,cpu]`.\n"
     "The `security` command does not require kernel names."
 )
@@ -62,6 +64,7 @@ class ParsedCommand:
     kernels: list[str] = field(default_factory=list)
     backends: dict[str, list[str]] = field(default_factory=dict)
     branch: str | None = None
+    torch: str | None = None
     error: str | None = None
 
 
@@ -70,6 +73,10 @@ class DispatchResult:
     kernel_name: str
     dispatch_key: str
     action_url: str | None = None
+
+
+# Hub namespaces that are not considered external.
+INTERNAL_REPO_PREFIXES = ("kernels-community/", "kernels-sdk/")
 
 
 @dataclass(frozen=True)
@@ -108,7 +115,7 @@ def external_upload_target(
     repo_id = hub.get("repo-id")
     if not isinstance(repo_id, str) or not repo_id:
         raise ValueError(f"`{kernel}` has no [general.hub].repo-id")
-    if repo_id.startswith("kernels-community/"):
+    if repo_id.startswith(INTERNAL_REPO_PREFIXES):
         return None
 
     branch = requested_branch or hub.get("branch")
@@ -608,17 +615,18 @@ def parse_command(comment: str) -> ParsedCommand:
     if tokens[0] != "/kernel-bot" or command not in COMMAND_PERMISSIONS:
         return ParsedCommand(error=COMMAND_USAGE)
 
-    branch = None
     args = tokens[2:]
 
-    if "--branch" in args:
-        branch_idx = args.index("--branch")
-        if branch_idx != len(args) - 2:
-            return ParsedCommand(
-                error="Invalid `--branch` usage. Put it at the end: `--branch <target_branch>`.",
-            )
-        branch = args[branch_idx + 1]
-        args = args[:branch_idx]
+    flags = {}
+    while len(args) >= 2 and args[-2] in COMMAND_FLAGS and args[-2] not in flags:
+        flags[args[-2]] = args[-1]
+        args = args[:-2]
+    if any(flag in args for flag in COMMAND_FLAGS):
+        return ParsedCommand(
+            error="Invalid flag usage. Put flags at the end, once each: `--branch <target_branch>`, `--torch <major.minor>`.",
+        )
+    branch = flags.get("--branch")
+    torch = flags.get("--torch")
 
     if not args and command not in KERNELLESS_COMMANDS:
         return ParsedCommand(
@@ -653,9 +661,11 @@ def parse_command(comment: str) -> ParsedCommand:
 
     if branch is not None and not BRANCH_RE.match(branch):
         return ParsedCommand(error=f"Invalid target branch `{branch}`.")
+    if torch is not None and not TORCH_RE.match(torch):
+        return ParsedCommand(error=f"Invalid Torch version `{torch}`, expected e.g. `2.16`.")
 
     return ParsedCommand(
-        command=command, kernels=kernels, backends=backends, branch=branch
+        command=command, kernels=kernels, backends=backends, branch=branch, torch=torch
     )
 
 
@@ -861,6 +871,7 @@ def main(*, dry_run: bool = False):
     kernels = parsed_command.kernels
     kernel_backends = parsed_command.backends
     requested_branch = parsed_command.branch
+    requested_torch = parsed_command.torch
     if command is None:
         print("Internal error: command parsing returned no command.", file=sys.stderr)
         return 1
@@ -1020,6 +1031,8 @@ def main(*, dry_run: bool = False):
     command_summary = f"/kernel-bot {command} {' '.join(kernel_tokens)}"
     if requested_branch is not None:
         command_summary += f" --branch {requested_branch}"
+    if requested_torch is not None:
+        command_summary += f" --torch {requested_torch}"
     # `/kernel-bot security-and-build` runs the security audit concurrently with the build.
     run_security = command == "security-and-build"
 
@@ -1148,6 +1161,7 @@ def main(*, dry_run: bool = False):
             )
     dispatches = []
     failed = []
+    autotune_builds = []
     security_dispatches = []
     security_failed = []
 
@@ -1166,6 +1180,7 @@ def main(*, dry_run: bool = False):
             upload=dispatch_upload,
             bot_comment_id=str(status_comment_id or "") if dispatch_upload else "",
             requested_backends=kernel_backends.get(kernel_name),
+            torch_version=requested_torch or "",
             requested_by=ctx.get("commenter") or "",
             # The audit is per-PR, so request it only once (on the first kernel).
             run_security=run_security and index == 0,
@@ -1175,6 +1190,9 @@ def main(*, dry_run: bool = False):
         )
         emit_dispatch_diagnostics(release_result, dry_run=dry_run)
         for wf, dk in release_result.dispatched:
+            autotune_builds.append(
+                {"kernel": kernel_name, "workflow": wf, "dispatch_key": dk}
+            )
             dispatches.append(
                 DispatchResult(kernel_name=f"{kernel_name} ({wf})", dispatch_key=dk)
             )
@@ -1222,6 +1240,12 @@ def main(*, dry_run: bool = False):
                 "Bot response could not be posted. Ensure workflow token has issues/pull-requests write permission.",
                 file=sys.stderr,
             )
+        # Hand the complete dispatch set to the build barrier. A partial dispatch
+        # must never start autotuning, even if its remaining builds succeed.
+        if command == "merge-and-upload" and not failed and autotune_builds:
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                request = {"pr_number": issue_number, "builds": autotune_builds}
+                print(f"autotune_request={json.dumps(request)}", file=output)
     return 1 if failed else 0
 
 

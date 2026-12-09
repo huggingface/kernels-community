@@ -1,14 +1,14 @@
 [general]
 name = "activation"
-version = 1
+version = 2
 edition = 6
 license = "Apache-2.0"
 backends = [
     "cuda",
     "metal",
-    "cpu",
     "rocm",
     "xpu",
+    "cpu",
 ]
 
 [general.hub]
@@ -22,7 +22,9 @@ src = [
 
 [torch.stable-abi]
 cuda = "2.10"
+metal = "2.10"
 rocm = "2.10"
+xpu = "2.10"
 
 [kernel.activation_cpu]
 language = "cpp-cpu"
@@ -33,23 +35,6 @@ src = [
     "activation_cpu/silu_and_mul_cpu.cpp",
     "activation_cpu/silu_and_mul_cpu.hpp",
     "activation_cpu/cpu_features.hpp",
-]
-
-[kernel.activation]
-language = "cpp-cuda"
-depends = ["torch"]
-src = [
-    "activation/activation_kernels.cu",
-    "activation/cuda_compat.h",
-    "activation/dispatch_utils.h",
-]
-
-[kernel.activation_metal]
-language = "cpp-metal"
-depends = ["torch"]
-src = [
-    "activation_metal/activation.mm",
-    "activation_metal/activation.metal",
 ]
 
 [kernel.activation_cpu_avx512]
@@ -71,6 +56,24 @@ include = ["activation_cpu"]
 src = [
     "activation_cpu/silu_and_mul_avx512.cpp",
     "activation_cpu/silu_and_mul_avx512.hpp",
+]
+
+[kernel.activation]
+language = "cpp-cuda"
+depends = ["torch"]
+src = [
+    "activation/activation_kernels.cu",
+    "activation/cuda_compat.h",
+    "activation/dispatch_utils.h",
+]
+
+[kernel.activation_metal]
+language = "cpp-metal"
+depends = ["torch"]
+src = [
+    "activation_metal/activation.mm",
+    "activation_metal/activation.metal",
+    "activation_metal/activation_shader_source.h",
 ]
 
 [kernel.activation_rocm]
