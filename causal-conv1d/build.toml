@@ -1,6 +1,6 @@
 [general]
 name = "causal-conv1d"
-version = 3
+version = 4
 edition = 6
 license = "BSD-3-Clause"
 backends = [

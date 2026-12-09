@@ -1,272 +1,208 @@
-#include <torch/torch.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/util/Exception.h>
+#include <torch/csrc/inductor/aoti_torch/c/shim_mps.h>
 
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <string>
 
-// Include the auto-generated header with embedded metallib
-#ifdef EMBEDDED_METALLIB_HEADER
-#include EMBEDDED_METALLIB_HEADER
-#else
-#error "EMBEDDED_METALLIB_HEADER not defined"
-#endif
+#include "activation_shader_source.h"
 
-static inline id<MTLBuffer> getMTLBufferStorage(const torch::Tensor &tensor) {
-  return __builtin_bit_cast(id<MTLBuffer>, tensor.storage().data());
+using torch::stable::Tensor;
+using torch::headeronly::DeviceType;
+using torch::headeronly::ScalarType;
+
+namespace {
+
+class ShaderLibrary {
+ public:
+  ShaderLibrary() {
+    TORCH_ERROR_CODE_CHECK(aoti_torch_mps_create_shader_library(
+        kActivationShaderSource, &handle));
+  }
+  ~ShaderLibrary() {
+    if (handle) (void)aoti_torch_mps_delete_shader_library(handle);
+  }
+  ShaderLibrary(const ShaderLibrary&) = delete;
+  ShaderLibrary& operator=(const ShaderLibrary&) = delete;
+  AOTIMetalShaderLibraryHandle handle = nullptr;
+  std::mutex mutex;
+};
+
+// The shim uses a signed 64-bit scalar; the shader reads its low 32 bits.
+int64_t threshold_bits(double threshold) {
+  const float value = static_cast<float>(threshold);
+  uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return static_cast<int64_t>(bits);
 }
 
-static void dispatchGatedKernel(const std::string &kernelName,
-                                torch::Tensor &out,
-                                torch::Tensor const &input) {
-  @autoreleasepool {
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+struct DispatchArgs {
+  AtenTensorHandle tensors[3] = {};
+  unsigned num_tensors = 0;
+  int64_t scalars[4] = {};
+  unsigned num_scalars = 0;
+  uint64_t grid[2] = {};
+  size_t grid_rank = 0;
+  AOTITorchError status = AOTI_TORCH_SUCCESS;
+};
 
-    const uint32_t d = static_cast<uint32_t>(input.size(-1) / 2);
-    const uint32_t numTokens =
-        static_cast<uint32_t>(input.numel() / input.size(-1));
-
-    if (numTokens == 0 || d == 0) return;
-
-    NSError *error = nil;
-    id<MTLLibrary> library =
-        EMBEDDED_METALLIB_NAMESPACE::createLibrary(device, &error);
-    TORCH_CHECK(library, "Failed to create Metal library: ",
-                error.localizedDescription.UTF8String);
-
-    std::string kernel_name =
-        kernelName + (input.scalar_type() == torch::kFloat ? "_f32" : "_f16");
-    id<MTLFunction> function = [library
-        newFunctionWithName:[NSString stringWithUTF8String:kernel_name.c_str()]];
-    TORCH_CHECK(function, "Failed to create function: ", kernel_name.c_str());
-
-    id<MTLComputePipelineState> pso =
-        [device newComputePipelineStateWithFunction:function error:&error];
-    TORCH_CHECK(pso, "Failed to create pipeline state: ",
-                error.localizedDescription.UTF8String);
-
-    id<MTLCommandBuffer> commandBuffer = torch::mps::get_command_buffer();
-    TORCH_CHECK(commandBuffer, "Failed to get command buffer");
-
-    dispatch_queue_t serialQueue = torch::mps::get_dispatch_queue();
-
-    dispatch_sync(serialQueue, ^() {
-      id<MTLComputeCommandEncoder> encoder =
-          [commandBuffer computeCommandEncoder];
-      TORCH_CHECK(encoder, "Failed to create compute encoder");
-
-      [encoder setComputePipelineState:pso];
-      [encoder setBuffer:getMTLBufferStorage(out)
-                  offset:out.storage_offset() * out.element_size()
-                 atIndex:0];
-      [encoder setBuffer:getMTLBufferStorage(input)
-                  offset:input.storage_offset() * input.element_size()
-                 atIndex:1];
-      [encoder setBytes:&d length:sizeof(uint32_t) atIndex:2];
-
-      uint32_t numChunks = (d + 7) / 8;
-      MTLSize gridSize = MTLSizeMake(numChunks, numTokens, 1);
-      NSUInteger threadGroupWidth =
-          std::min<NSUInteger>(numChunks, pso.maxTotalThreadsPerThreadgroup);
-      MTLSize threadGroupSize = MTLSizeMake(threadGroupWidth, 1, 1);
-
-      [encoder dispatchThreads:gridSize threadsPerThreadgroup:threadGroupSize];
-      [encoder endEncoding];
-
-      torch::mps::commit();
-    });
+// Never throw a C++ exception through the C callback boundary.
+void encode(AOTIMetalKernelFunctionHandle function, void* context) {
+  auto& args = *static_cast<DispatchArgs*>(context);
+  args.status = aoti_torch_mps_start_encoding(function);
+  if (args.status != AOTI_TORCH_SUCCESS) return;
+  for (unsigned i = 0; i < args.num_tensors; ++i) {
+    args.status = aoti_torch_mps_set_arg_tensor(function, i, args.tensors[i]);
+    if (args.status != AOTI_TORCH_SUCCESS) return;
+  }
+  for (unsigned i = 0; i < args.num_scalars; ++i) {
+    args.status = aoti_torch_mps_set_arg_int(
+        function, args.num_tensors + i, args.scalars[i]);
+    if (args.status != AOTI_TORCH_SUCCESS) return;
+  }
+  if (args.grid_rank == 1) {
+    args.status = aoti_torch_mps_dispatch_single(function, args.grid[0]);
+  } else {
+    // Use a conservative cap rather than assuming every pipeline supports 1024.
+    const uint64_t group[2] = {std::min<uint64_t>(args.grid[0], 256), 1};
+    args.status = aoti_torch_mps_dispatch_array_with_group_size(
+        function, args.grid, args.grid_rank, group, 2);
   }
 }
 
-static void dispatchGatedKernelWithThreshold(const std::string &kernelName,
-                                             torch::Tensor &out,
-                                             torch::Tensor const &input,
-                                             float threshold) {
-  @autoreleasepool {
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-
-    const uint32_t d = static_cast<uint32_t>(input.size(-1) / 2);
-    const uint32_t numTokens =
-        static_cast<uint32_t>(input.numel() / input.size(-1));
-
-    if (numTokens == 0 || d == 0) return;
-
-    NSError *error = nil;
-    id<MTLLibrary> library =
-        EMBEDDED_METALLIB_NAMESPACE::createLibrary(device, &error);
-    TORCH_CHECK(library, "Failed to create Metal library: ",
-                error.localizedDescription.UTF8String);
-
-    std::string kernel_name =
-        kernelName + (input.scalar_type() == torch::kFloat ? "_f32" : "_f16");
-    id<MTLFunction> function = [library
-        newFunctionWithName:[NSString stringWithUTF8String:kernel_name.c_str()]];
-    TORCH_CHECK(function, "Failed to create function: ", kernel_name.c_str());
-
-    id<MTLComputePipelineState> pso =
-        [device newComputePipelineStateWithFunction:function error:&error];
-    TORCH_CHECK(pso, "Failed to create pipeline state: ",
-                error.localizedDescription.UTF8String);
-
-    id<MTLCommandBuffer> commandBuffer = torch::mps::get_command_buffer();
-    TORCH_CHECK(commandBuffer, "Failed to get command buffer");
-
-    dispatch_queue_t serialQueue = torch::mps::get_dispatch_queue();
-
-    dispatch_sync(serialQueue, ^() {
-      id<MTLComputeCommandEncoder> encoder =
-          [commandBuffer computeCommandEncoder];
-      TORCH_CHECK(encoder, "Failed to create compute encoder");
-
-      [encoder setComputePipelineState:pso];
-      [encoder setBuffer:getMTLBufferStorage(out)
-                  offset:out.storage_offset() * out.element_size()
-                 atIndex:0];
-      [encoder setBuffer:getMTLBufferStorage(input)
-                  offset:input.storage_offset() * input.element_size()
-                 atIndex:1];
-      [encoder setBytes:&d length:sizeof(uint32_t) atIndex:2];
-      [encoder setBytes:&threshold length:sizeof(float) atIndex:3];
-
-      uint32_t numChunks = (d + 7) / 8;
-      MTLSize gridSize = MTLSizeMake(numChunks, numTokens, 1);
-      NSUInteger threadGroupWidth =
-          std::min<NSUInteger>(numChunks, pso.maxTotalThreadsPerThreadgroup);
-      MTLSize threadGroupSize = MTLSizeMake(threadGroupWidth, 1, 1);
-
-      [encoder dispatchThreads:gridSize threadsPerThreadgroup:threadGroupSize];
-      [encoder endEncoding];
-
-      torch::mps::commit();
-    });
+const char* dtype_suffix(ScalarType dtype) {
+  switch (dtype) {
+    case ScalarType::Float:
+      return "_f32";
+    case ScalarType::Half:
+      return "_f16";
+    case ScalarType::BFloat16:
+      return "_bf16";
+    default:
+      STD_TORCH_CHECK(false, "Unsupported Metal dtype");
+      return "";
   }
 }
 
-static void dispatchElementwiseKernel(const std::string &kernelName,
-                                      torch::Tensor &out,
-                                      torch::Tensor const &input) {
-  @autoreleasepool {
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+void dispatch(const std::string& name, ScalarType dtype, DispatchArgs& args) {
+  // The shim owns the cached functions and submits on PyTorch's MPS stream.
+  static ShaderLibrary library;
+  std::lock_guard<std::mutex> lock(library.mutex);
+  const std::string kernel = name + dtype_suffix(dtype);
+  AOTIMetalKernelFunctionHandle function = nullptr;
+  TORCH_ERROR_CODE_CHECK(aoti_torch_mps_get_kernel_function(
+      library.handle, kernel.c_str(), &function));
+  TORCH_ERROR_CODE_CHECK(aoti_torch_mps_run_command_block(function, encode, &args));
+  TORCH_ERROR_CODE_CHECK(args.status);
+}
 
-    const uint32_t d = static_cast<uint32_t>(input.size(-1));
-    const uint32_t numTokens =
-        static_cast<uint32_t>(input.numel() / input.size(-1));
-
-    if (numTokens == 0 || d == 0) return;
-
-    NSError *error = nil;
-    id<MTLLibrary> library =
-        EMBEDDED_METALLIB_NAMESPACE::createLibrary(device, &error);
-    TORCH_CHECK(library, "Failed to create Metal library: ",
-                error.localizedDescription.UTF8String);
-
-    std::string kernel_name =
-        kernelName + (input.scalar_type() == torch::kFloat ? "_f32" : "_f16");
-    id<MTLFunction> function = [library
-        newFunctionWithName:[NSString stringWithUTF8String:kernel_name.c_str()]];
-    TORCH_CHECK(function, "Failed to create function: ", kernel_name.c_str());
-
-    id<MTLComputePipelineState> pso =
-        [device newComputePipelineStateWithFunction:function error:&error];
-    TORCH_CHECK(pso, "Failed to create pipeline state: ",
-                error.localizedDescription.UTF8String);
-
-    id<MTLCommandBuffer> commandBuffer = torch::mps::get_command_buffer();
-    TORCH_CHECK(commandBuffer, "Failed to get command buffer");
-
-    dispatch_queue_t serialQueue = torch::mps::get_dispatch_queue();
-
-    dispatch_sync(serialQueue, ^() {
-      id<MTLComputeCommandEncoder> encoder =
-          [commandBuffer computeCommandEncoder];
-      TORCH_CHECK(encoder, "Failed to create compute encoder");
-
-      [encoder setComputePipelineState:pso];
-      [encoder setBuffer:getMTLBufferStorage(out)
-                  offset:out.storage_offset() * out.element_size()
-                 atIndex:0];
-      [encoder setBuffer:getMTLBufferStorage(input)
-                  offset:input.storage_offset() * input.element_size()
-                 atIndex:1];
-      [encoder setBytes:&d length:sizeof(uint32_t) atIndex:2];
-
-      uint32_t numChunks = (d + 7) / 8;
-      MTLSize gridSize = MTLSizeMake(numChunks, numTokens, 1);
-      NSUInteger threadGroupWidth =
-          std::min<NSUInteger>(numChunks, pso.maxTotalThreadsPerThreadgroup);
-      MTLSize threadGroupSize = MTLSizeMake(threadGroupWidth, 1, 1);
-
-      [encoder dispatchThreads:gridSize threadsPerThreadgroup:threadGroupSize];
-      [encoder endEncoding];
-
-      torch::mps::commit();
-    });
+void check_pair(const Tensor& out, const Tensor& input, bool gated) {
+  STD_TORCH_CHECK(input.device().type() == DeviceType::MPS && out.device() == input.device(),
+                  "All tensors must be on the same MPS device");
+  STD_TORCH_CHECK(
+      input.scalar_type() == ScalarType::Float ||
+      input.scalar_type() == ScalarType::Half ||
+      input.scalar_type() == ScalarType::BFloat16,
+      "Metal supports float32, float16 and bfloat16");
+  STD_TORCH_CHECK(out.scalar_type() == input.scalar_type(), "dtype mismatch");
+  STD_TORCH_CHECK(input.is_contiguous() && out.is_contiguous(), "Expected contiguous tensors");
+  STD_TORCH_CHECK(input.dim() > 0 && out.dim() == input.dim(), "Invalid tensor rank");
+  STD_TORCH_CHECK(!gated || input.size(-1) % 2 == 0, "Gated input width must be even");
+  for (int64_t i = 0; i < input.dim(); ++i) {
+    const int64_t size = gated && i == input.dim() - 1 ? input.size(i) / 2 : input.size(i);
+    STD_TORCH_CHECK(out.size(i) == size, "Output shape mismatch");
   }
+  STD_TORCH_CHECK(input.numel() <= std::numeric_limits<uint32_t>::max(),
+                  "Metal input exceeds 32-bit indexing limit");
 }
 
-static void checkInputs(torch::Tensor &out, torch::Tensor const &input) {
-  TORCH_CHECK(input.device().is_mps(), "input must be a MPS tensor");
-  TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
-  TORCH_CHECK(out.device().is_mps(), "output must be a MPS tensor");
-  TORCH_CHECK(out.is_contiguous(), "output must be contiguous");
-  TORCH_CHECK(input.scalar_type() == torch::kFloat ||
-                  input.scalar_type() == torch::kHalf,
-              "Unsupported data type: ", input.scalar_type());
-  TORCH_CHECK(input.scalar_type() == out.scalar_type(),
-              "Input and output must have the same dtype");
+void launch(const char* name, Tensor& out, const Tensor& input,
+            bool gated, bool with_threshold = false, double threshold = 0.0) {
+  check_pair(out, input, gated);
+  if (out.numel() == 0) return;
+  const int64_t d = out.size(-1);
+  DispatchArgs args;
+  args.tensors[0] = out.get();
+  args.tensors[1] = input.get();
+  args.num_tensors = 2;
+  const bool aligned = input.storage_offset() % 4 == 0 &&
+                       out.storage_offset() % 4 == 0;
+  if (gated) {
+    args.scalars[args.num_scalars++] = d;
+    if (with_threshold) args.scalars[args.num_scalars++] = threshold_bits(threshold);
+    // Both halves and every row start must be vector-aligned.
+    args.scalars[args.num_scalars++] = aligned && d % 4 == 0;
+    args.grid[0] = (d + 7) / 8;
+    args.grid[1] = out.numel() / d;
+    args.grid_rank = 2;
+  } else {
+    // Elementwise activations are flat: odd row widths do not affect alignment.
+    const int64_t count = out.numel();
+    args.scalars[args.num_scalars++] = count;
+    args.scalars[args.num_scalars++] = aligned;
+    args.grid[0] = (count + 7) / 8;
+    args.grid_rank = 1;
+  }
+  dispatch(name, input.scalar_type(), args);
 }
 
-void silu_and_mul(torch::Tensor &out, torch::Tensor &input) {
-  checkInputs(out, input);
-  dispatchGatedKernel("silu_and_mul", out, input);
+}  // namespace
+
+void silu_and_mul(Tensor& out, const Tensor& input) {
+  launch("silu_and_mul", out, input, true);
+}
+void mul_and_silu(Tensor& out, const Tensor& input) {
+  launch("mul_and_silu", out, input, true);
+}
+void gelu_and_mul(Tensor& out, const Tensor& input) {
+  launch("gelu_and_mul", out, input, true);
+}
+void gelu_tanh_and_mul(Tensor& out, const Tensor& input) {
+  launch("gelu_tanh_and_mul", out, input, true);
+}
+void fatrelu_and_mul(Tensor& out, const Tensor& input, double threshold) {
+  launch("fatrelu_and_mul", out, input, true, true, threshold);
+}
+void silu(Tensor& out, const Tensor& input) {
+  launch("silu", out, input, false);
+}
+void gelu(Tensor& out, const Tensor& input) {
+  launch("gelu", out, input, false);
+}
+void gelu_tanh(Tensor& out, const Tensor& input) {
+  launch("gelu_tanh", out, input, false);
+}
+void gelu_new(Tensor& out, const Tensor& input) {
+  launch("gelu_new", out, input, false);
+}
+void gelu_fast(Tensor& out, const Tensor& input) {
+  launch("gelu_fast", out, input, false);
+}
+void gelu_quick(Tensor& out, const Tensor& input) {
+  launch("gelu_quick", out, input, false);
 }
 
-void mul_and_silu(torch::Tensor &out, torch::Tensor &input) {
-  checkInputs(out, input);
-  dispatchGatedKernel("mul_and_silu", out, input);
-}
-
-void gelu_and_mul(torch::Tensor &out, torch::Tensor &input) {
-  checkInputs(out, input);
-  dispatchGatedKernel("gelu_and_mul", out, input);
-}
-
-void gelu_tanh_and_mul(torch::Tensor &out, torch::Tensor &input) {
-  checkInputs(out, input);
-  dispatchGatedKernel("gelu_tanh_and_mul", out, input);
-}
-
-void fatrelu_and_mul(torch::Tensor &out, torch::Tensor &input,
-                     double threshold) {
-  checkInputs(out, input);
-  dispatchGatedKernelWithThreshold("fatrelu_and_mul", out, input,
-                                   static_cast<float>(threshold));
-}
-
-void silu(torch::Tensor &out, torch::Tensor &input) {
-  checkInputs(out, input);
-  dispatchElementwiseKernel("silu", out, input);
-}
-
-void gelu(torch::Tensor &out, torch::Tensor &input) {
-  checkInputs(out, input);
-  dispatchElementwiseKernel("gelu", out, input);
-}
-
-void gelu_tanh(torch::Tensor &out, torch::Tensor &input) {
-  checkInputs(out, input);
-  dispatchElementwiseKernel("gelu_tanh", out, input);
-}
-
-void gelu_new(torch::Tensor &out, torch::Tensor &input) {
-  checkInputs(out, input);
-  dispatchElementwiseKernel("gelu_new", out, input);
-}
-
-void gelu_fast(torch::Tensor &out, torch::Tensor &input) {
-  checkInputs(out, input);
-  dispatchElementwiseKernel("gelu_fast", out, input);
-}
-
-void gelu_quick(torch::Tensor &out, torch::Tensor &input) {
-  checkInputs(out, input);
-  dispatchElementwiseKernel("gelu_quick", out, input);
+void activation_backward(Tensor& grad_input, const Tensor& grad_output,
+                         const Tensor& input, int64_t kind, double threshold) {
+  STD_TORCH_CHECK(kind >= 0 && kind <= 10, "Unsupported activation kind");
+  check_pair(grad_input, input, false);
+  check_pair(grad_output, input, kind >= 6);
+  if (input.numel() == 0) return;
+  DispatchArgs args;
+  args.tensors[0] = grad_input.get();
+  args.tensors[1] = grad_output.get();
+  args.tensors[2] = input.get();
+  args.num_tensors = 3;
+  args.scalars[0] = grad_output.size(-1);
+  args.scalars[1] = kind;
+  args.scalars[2] = threshold_bits(threshold);
+  args.scalars[3] = grad_output.numel();
+  args.num_scalars = 4;
+  args.grid[0] = grad_output.numel();
+  args.grid_rank = 1;
+  dispatch("activation_backward", input.scalar_type(), args);
 }

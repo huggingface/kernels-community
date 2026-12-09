@@ -47,6 +47,11 @@ on:
         required: false
         type: string
         default: ""
+      torch:
+        description: "Only build variants for this Torch version (e.g. 2.16)"
+        required: false
+        type: string
+        default: ""
       head_sha:
         description: "PR head SHA for posting commit statuses (empty = no status)"
         required: false
@@ -85,7 +90,8 @@ jobs:
       statuses: write
     runs-on: ubuntu-latest
     outputs:
-      skip: ${{ steps.validate.outputs.skip }}
+      skip: ${{ steps.matrix.outputs.empty || steps.validate.outputs.skip }}
+      empty: ${{ steps.matrix.outputs.empty }}
       kernel: ${{ steps.validate.outputs.kernel }}
       config: ${{ steps.validate.outputs.config }}
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -196,6 +202,7 @@ jobs:
           KERNEL: ${{ steps.validate.outputs.kernel }}
           MODE: ${{ inputs.mode }}
           BACKENDS_FILTER: ${{ inputs.backends }}
+          TORCH: ${{ inputs.torch }}
         run: |
           if [ "$MODE" = "pr" ]; then
             NIX_TARGET="backendCi"
@@ -204,6 +211,21 @@ jobs:
           fi
           X86_BACKENDS=$(cd "$KERNEL" && nix eval .#${NIX_TARGET} --apply builtins.attrNames --json --system x86_64-linux)
           ARM_BACKENDS=$(cd "$KERNEL" && nix eval .#${NIX_TARGET} --apply builtins.attrNames --json --system aarch64-linux)
+          if [ -n "$TORCH" ]; then
+            [[ "$TORCH" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Invalid torch input: $TORCH"; exit 1; }
+            torch_backends() {
+              (cd "$KERNEL" && nix eval --json ".#lib.$1.filterBundle" --apply "f: builtins.filter
+                (b: (f (c: c.torchVersion == \"$TORCH\" && c.backend == b)).drvPath != (f (_: false)).drvPath)
+                (builtins.fromJSON ''$2'')")
+            }
+            X86_BACKENDS=$(torch_backends x86_64-linux "$X86_BACKENDS")
+            ARM_BACKENDS=$(torch_backends aarch64-linux "$ARM_BACKENDS")
+            if [ "$X86_BACKENDS$ARM_BACKENDS" = "[][]" ]; then
+              echo "Nothing to build for Torch $TORCH." >> "$GITHUB_STEP_SUMMARY"
+              echo "empty=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
           MATRIX=$(python3 .github/workflows/generate-build-matrix.py "$X86_BACKENDS" "$ARM_BACKENDS")
           echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
           TPU_KERNEL=$(python3 -c 'import json, sys; print(str("tpu" in json.loads(sys.argv[1])).lower())' "$X86_BACKENDS")
@@ -262,9 +284,15 @@ jobs:
           KERNEL: ${{ needs.setup.outputs.kernel }}
           MODE: ${{ inputs.mode }}
           BACKEND: ${{ matrix.backend }}
+          ARCH: ${{ matrix.arch }}
+          TORCH: ${{ inputs.torch }}
         run: |
           if [ "$BACKEND" = "tpu" ]; then
             ( cd "$KERNEL" && nix build -L .#redistributable.torch-tpu && ls -l result/ )
+          elif [ -n "$TORCH" ]; then
+            DRV=$(cd "$KERNEL" && nix eval --raw ".#lib.$ARCH.filterBundle" \
+              --apply "f: (f (c: c.torchVersion == \"$TORCH\" && c.backend == \"$BACKEND\")).drvPath")
+            ( cd "$KERNEL" && nix build -L "$DRV^*" && ls -l result/ )
           elif [ "$MODE" = "pr" ]; then
             ( cd "$KERNEL" && nix build -L ".#backendCi.$BACKEND" && ls -l result/ )
           else
@@ -279,7 +307,7 @@ jobs:
           KERNEL: ${{ needs.setup.outputs.kernel }}
         run: |
           if [ -f "$KERNEL/CARD.md" ]; then
-            nix run -L github:huggingface/kernels#kernel-builder -- fill-card "$KERNEL" "$KERNEL/build/CARD.md"
+            nix run -L github:huggingface/kernels#kernel-tool -- fill-card "$KERNEL" "$KERNEL/build/CARD.md"
           fi
 
       - name: Set up Python for signing
@@ -825,6 +853,9 @@ jobs:
           if [ "${{ contains(needs.*.result, 'failure') }}" = "true" ]; then
             STATE="failure"
             DESC="Build or tests failed"
+          elif [ "${{ needs.setup.outputs.empty }}" = "true" ]; then
+            STATE="success"
+            DESC="Nothing to build"
           elif [ "$BUILD" = "success" ] && [ "${{ contains(needs.*.result, 'cancelled') }}" != "true" ]; then
             STATE="success"
             DESC="Build passed"

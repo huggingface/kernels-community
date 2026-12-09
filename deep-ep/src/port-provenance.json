@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "recipe": "sha256:4d727711e388e06bb04a95ee7e8f6e976023af45bcc76a6e0a39a28077e8392c",
+  "runner": "kernel-port 0.1.0",
+  "sources": {
+    "deepjit": {
+      "repo": "https://github.com/deepseek-ai/DeepJIT.git",
+      "commit": "cba802df081985141eeee36803685775c183a047"
+    },
+    "upstream": {
+      "repo": "https://github.com/deepseek-ai/DeepEP.git",
+      "commit": "def865146e95aa9ea223e277c0a8a4c6b81e5ac7"
+    }
+  },
+  "tree": "sha256:5331c1c1f76023f6cce21adcda2132be4558b93e06b2944391973ce261f25522"
+}

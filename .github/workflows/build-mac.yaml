@@ -47,6 +47,11 @@ on:
         required: false
         type: string
         default: ""
+      torch:
+        description: "Only build variants for this Torch version (e.g. 2.16)"
+        required: false
+        type: string
+        default: ""
       head_sha:
         description: "PR head SHA for posting commit statuses (empty = no status)"
         required: false
@@ -85,7 +90,8 @@ jobs:
       statuses: write
     runs-on: ubuntu-latest
     outputs:
-      skip: ${{ steps.validate.outputs.skip }}
+      skip: ${{ steps.torch.outputs.empty || steps.validate.outputs.skip }}
+      empty: ${{ steps.torch.outputs.empty }}
       kernel: ${{ steps.validate.outputs.kernel }}
       config: ${{ steps.validate.outputs.config }}
     steps:
@@ -160,6 +166,23 @@ jobs:
             echo "skip=true" >> $GITHUB_OUTPUT
           fi
 
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        if: steps.validate.outputs.skip == 'false' && inputs.torch != ''
+      - name: Check Torch filter
+        id: torch
+        if: steps.validate.outputs.skip == 'false' && inputs.torch != ''
+        env:
+          KERNEL: ${{ steps.validate.outputs.kernel }}
+          TORCH: ${{ inputs.torch }}
+        run: |
+          [[ "$TORCH" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Invalid torch input: $TORCH"; exit 1; }
+          EMPTY=$(cd "$KERNEL" && nix eval --raw .#lib.aarch64-darwin.filterBundle --apply \
+            "f: builtins.toJSON ((f (c: c.torchVersion == \"$TORCH\")).drvPath == (f (_: false)).drvPath)")
+          if [ "$EMPTY" = "true" ]; then
+            echo "Nothing to build for Torch $TORCH." >> "$GITHUB_STEP_SUMMARY"
+            echo "empty=true" >> "$GITHUB_OUTPUT"
+          fi
+
       # PR-only: verify the kernel has a Hub repo-id before burning CI time.
       - name: Check that repo-id is present
         if: steps.validate.outputs.skip == 'false' && inputs.mode == 'pr'
@@ -223,8 +246,13 @@ jobs:
         env:
           KERNEL: ${{ needs.setup.outputs.kernel }}
           MODE: ${{ inputs.mode }}
+          TORCH: ${{ inputs.torch }}
         run: |
-          if [ "$MODE" = "pr" ]; then
+          if [ -n "$TORCH" ]; then
+            DRV=$(cd "$KERNEL" && nix eval --raw .#lib.aarch64-darwin.filterBundle \
+              --apply "f: (f (c: c.torchVersion == \"$TORCH\")).drvPath")
+            ( cd "$KERNEL" && nix build -L "$DRV^*" && ls -l result/ )
+          elif [ "$MODE" = "pr" ]; then
             ( cd "$KERNEL" && nix build -L .#ci && ls -l result/ )
           else
             ( cd "$KERNEL" && nix build -L )
@@ -432,6 +460,9 @@ jobs:
           if [ "${{ contains(needs.*.result, 'failure') }}" = "true" ]; then
             STATE="failure"
             DESC="Build or Metal tests failed"
+          elif [ "${{ needs.setup.outputs.empty }}" = "true" ]; then
+            STATE="success"
+            DESC="Nothing to build"
           elif [ "$BUILD" = "success" ] && [ "${{ contains(needs.*.result, 'cancelled') }}" != "true" ]; then
             STATE="success"
             DESC="Build passed"

@@ -220,6 +220,7 @@ class causal_conv1d_fn(nn.Module):
         weight,
         bias=None,
         activation=None,
+        dilation=1,
         **kwargs,
     ):
         # For varlen
@@ -231,6 +232,7 @@ class causal_conv1d_fn(nn.Module):
             bias=bias,
             activation=activation,
             seq_idx=seq_idx,
+            dilation=dilation,
         )
 
 

@@ -1,0 +1,15 @@
+[general]
+name = "dynamic-conv1d"
+version = 1
+edition = 6
+license = "Apache-2.0"
+backends = [
+    "cuda",
+    "rocm",
+    "xpu",
+]
+
+[general.hub]
+repo-id = "kernels-community/dynamic-conv1d"
+
+[torch-noarch]
