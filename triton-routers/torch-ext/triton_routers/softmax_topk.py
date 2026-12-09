@@ -149,11 +149,12 @@ def _softmax_topk_backward(
 
 
 def _launch(num_tokens: int, num_experts: int) -> tuple[int, dict]:
-    """Rows per program and warps: one row per program at decode sizes; from 4096 rows, about 1024 logits per program
-    on 2 warps (1 for 512 experts and more). Measured on B200 over 64-512 experts and 1-65536 rows."""
+    """Rows per program and warps: one row per program on one warp below 4096 rows; from 4096 rows, about 1024 logits
+    per program on 2 warps (1 above 128 experts). Picked from sweeps on H100 and B300 (and B200 from 4096 rows) over
+    64-512 experts and 1-65536 rows."""
     block_e = triton.next_power_of_2(num_experts)
     if num_tokens < 4096:
-        return 1, {"num_warps": 1 if block_e <= 128 else 4}
+        return 1, {"num_warps": 1}
     return max(1, min(16, 1024 // block_e)), {"num_warps": 2 if block_e <= 128 else 1}
 
 
