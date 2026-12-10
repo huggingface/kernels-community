@@ -1,7 +1,7 @@
 import torch
 
 import kernels
-deep_ep = kernels.get_kernel("kernels-community/deep-ep", version=1)
+deep_ep = kernels.get_kernel("kernels-community/deep-ep", version=2)
 ceil_div = deep_ep.utils.math.ceil_div
 get_unbalanced_scores = deep_ep.utils.gate.get_unbalanced_scores
 

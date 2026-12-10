@@ -87,3 +87,33 @@ def test_runtime_checks():
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = value
+
+
+def test_functional_fakes():
+    # The fakes only need the rank layout of the buffer: register one for a buffer id no live buffer has
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    buffer_id = -1
+    deep_ep._C.ep_buffer_layouts[buffer_id] = (2, 1, 2)
+    ops = deep_ep._ops.ops
+    with FakeTensorMode(shape_env=ShapeEnv()):
+        x = torch.empty(5, 256, dtype=torch.bfloat16, device="cuda")
+        topk_idx = torch.empty(5, 3, dtype=torch.int64, device="cuda")
+        topk_weights = torch.empty(5, 3, device="cuda")
+
+        # Sync-free: sized for 8 tokens from each of the 2 ranks, each to at most 2 local experts
+        recv_x, recv_topk_idx, recv_topk_weights, *handle = ops.ep_dispatch(
+            buffer_id, x, topk_idx, topk_weights, 4, 8, 1, 2, 2, False, True)
+        assert recv_x.shape == (32, 256) and recv_topk_weights.shape == (32,) and recv_topk_idx.numel() == 0
+        assert [tuple(t.shape) for t in handle] == [(2,), (2,), (2,), (16, 5), (5, 3), (0,), (0,)]
+        recv_x, _ = ops.ep_cached_dispatch(buffer_id, x, topk_idx, None, *handle, 32, 4, 8, 1, 2, 2, True)
+        assert recv_x.shape == (32, 256)
+        combined_x, combined_topk_weights = ops.ep_combine(
+            buffer_id, recv_x, recv_topk_weights, handle[3], topk_idx, handle[0], handle[5], handle[6],
+            4, 8, 2, 2, True)
+        assert combined_x.shape == (5, 256) and combined_topk_weights.shape == (5, 3)
+
+        # With a CPU sync, the received sizes are data-dependent
+        recv_x, recv_topk_idx, *_ = ops.ep_dispatch(buffer_id, x, topk_idx, None, 4, 8, 1, 2, 2, True, False)
+        assert isinstance(recv_x.shape[0], torch.SymInt) and recv_topk_idx.shape[0] == recv_x.shape[0]

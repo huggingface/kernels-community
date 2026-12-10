@@ -155,11 +155,18 @@ class BufferBase:
         self._runtime.destroy()
 
 
+# EP buffer id -> (num_ranks, num_scaleout_ranks, num_scaleup_ranks), for the fakes of the functional EP ops
+ep_buffer_layouts = {}
+
+
 class EPBuffer(BufferBase):
     def __init__(self, *args):
         _ensure_initialized()
         super().__init__(_classes.EPBuffer(*args))
         self.context = _wrap(self._runtime.context())
+        # kernels-community: the functional EP ops (`functional.py`) take the buffer by id
+        self.id = self._runtime.id()
+        ep_buffer_layouts[self.id] = tuple(self._runtime.layout())
 
     @property
     def lb_storage(self) -> torch.Tensor:

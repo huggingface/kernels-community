@@ -58,6 +58,18 @@ top of the Hub kernel's own requirements, using it needs:
 These are checked when the first buffer is created, with an error explaining
 what is missing. Compiled kernels are cached in `$HOME/.dj` (`EP_JIT_CACHE_DIR`).
 
+## `torch.compile`
+
+`EPBuffer.dispatch` and `EPBuffer.combine` return events, deferred epilogues
+and an `EPHandle`, which `torch.compile` cannot trace. `deep_ep.functional`
+provides `dispatch`, `combine` and `cached_dispatch` (dispatch along an earlier
+layout, e.g. the backward of `combine`): the same kernels, run synchronously on
+the current stream, returning tensors only. They have fake implementations, so
+they trace under `torch.compile` (with `fullgraph=True` and through the
+backward) and capture in CUDA graphs. With `do_cpu_sync=False`, the received
+tensors are sized for the worst case; with `do_cpu_sync=True`, their sizes are
+data-dependent. Tracing is limited to one scale-up domain (no hybrid mode).
+
 ## Benchmarks
 {% if has_benchmark %}
 

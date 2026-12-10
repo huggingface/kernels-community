@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 
 import kernels
-deep_ep = kernels.get_kernel("kernels-community/deep-ep", version=1)
+deep_ep = kernels.get_kernel("kernels-community/deep-ep", version=2)
 dist_print = deep_ep.utils.envs.dist_print
 get_nvlink_gbs = deep_ep.utils.envs.get_nvlink_gbs
 get_physical_domain_size = deep_ep.utils.envs.get_physical_domain_size

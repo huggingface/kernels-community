@@ -34,6 +34,9 @@ from .buffers.pp import PPBuffer
 # noinspection PyUnresolvedReferences
 from .utils.event import EventOverlap, EventHandle
 
+# kernels-community: dispatch and combine as functional ops, which trace under `torch.compile`
+from . import functional
+
 # noinspection PyUnresolvedReferences
 from ._C import (
     get_num_allocation_alignment,
