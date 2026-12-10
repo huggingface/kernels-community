@@ -618,8 +618,9 @@ def is_nvidia() -> bool:
 
 @triton.constexpr_function
 def nvidia_target() -> bool:
-    """``is_nvidia`` inside a kernel, resolved at compile time: the guard for ``ptx``'s inline asm."""
-    return is_nvidia()
+    """``is_nvidia`` inside a kernel, resolved at compile time: the guard for ``ptx``'s inline asm. A kernel compiles
+    for the device of the torch build, so the build decides (Triton rejects calls in a ``constexpr_function``)."""
+    return torch.version.cuda is not None and torch.version.hip is None
 
 
 @functools.cache
