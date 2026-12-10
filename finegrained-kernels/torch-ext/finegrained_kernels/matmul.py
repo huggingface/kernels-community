@@ -1714,7 +1714,7 @@ def block_fp8_weight_only_matmul_2d_kernel(
         gdc_wait()
     n_width: tl.constexpr = 2 * BLOCK_SIZE_N if GATE else BLOCK_SIZE_N
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-        M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
+        M, N, None, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
     )
     a_ptrs = operand_tile_ptrs(A, offs_am, offs_k, stride_a_m, stride_a_k, A_MEMORY_MODE, True)
     b_ptrs = matmul_weight_ptrs(B, offs_bn, offs_k, stride_b_n, stride_b_k, B_MEMORY_MODE, SWAP_AB)
@@ -2833,7 +2833,7 @@ def block_fp8_weight_only_matmul_2d(
 
     # Prefill can instead dequantize the weight once (into cuBLAS when there is no GLU to fuse); the path tuner
     # times both per M bucket.
-    if block_fp8_weight_only_matmul_2d.paths.choose((N, K, M.bit_length(), gate, str(A.dtype))) == "offline_dequant":
+    if block_fp8_weight_only_matmul_2d.paths.choose((N, K, M.bit_length(), gate, A.dtype)) == "offline_dequant":
         weights = dequant_block_fp8_weight(B, Bs, A.dtype, gate=gate)
         # no GLU to fuse (ungated, or the raw gate|up output): cuBLAS over the dequantized rows
         if (not gate or act_fn is None) and output_dtype in (None, A.dtype) and (bias is None or bias.dtype == A.dtype):

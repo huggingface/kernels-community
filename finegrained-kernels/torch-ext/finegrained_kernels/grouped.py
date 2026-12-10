@@ -1846,7 +1846,7 @@ def block_fp8_weight_only_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -2821,7 +2821,7 @@ def block_fp8_weight_only_matmul_grouped(
     num_experts, _, N = expert_weight_shape(B, gate)
     S = routed_rows(A, gather_idx, scatter_idx, expert_start, num_experts)
     # DeepSeek-V3 experts, B200, graph: in-loop wins at 256-1024 rows per expert, staging at 2048
-    if _dequantizes_offline(block_fp8_weight_only_matmul_grouped, S, num_experts, N, K, gate, str(A.dtype)):
+    if _dequantizes_offline(block_fp8_weight_only_matmul_grouped, S, num_experts, N, K, gate, A.dtype):
         weights = dequant_block_fp8_weight(
             B,
             Bs,
@@ -2952,7 +2952,7 @@ def mx_weight_only_matmul_grouped(
         and b_global_scale is None
         and a_global_scale is None
         and A.dtype != torch.float32
-        and _dequantizes_offline(mx_weight_only_matmul_grouped, S, num_experts, N, K, gate, str(A.dtype), str(B.dtype))
+        and _dequantizes_offline(mx_weight_only_matmul_grouped, S, num_experts, N, K, gate, A.dtype, B.dtype)
     ):
         weights = dequant_mx_weight(B, Bs, A.dtype, expert_start=expert_start)
         return full_precision_matmul_grouped(
