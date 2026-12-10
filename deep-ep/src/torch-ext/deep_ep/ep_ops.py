@@ -6,9 +6,9 @@ kernels-community: `EPBuffer.dispatch` and `combine` as Torch ops (`deep_ep.ops.
 - They are differentiable: the backward of a dispatch is a combine and vice versa. `ep_combine` has no
   gradient for `topk_weights`.
 - The handle is `psum_num_recv_tokens_per_scaleup_rank`, `psum_num_recv_tokens_per_expert`,
-  `recv_src_metadata` and `dst_buffer_slot_idx`.
-- Expanded layout, single node only. Multi-node (hybrid mode) is not supported yet: its handle also
-  needs `token_metadata_at_forward` and `channel_linked_list`, which these ops do not carry.
+  `recv_src_metadata`, `dst_buffer_slot_idx`, `token_metadata_at_forward` and `channel_linked_list`.
+  The last two are the per-channel forwarding metadata of multi-node (hybrid mode) buffers, empty otherwise.
+- Expanded layout.
 - They take the buffer by `register` id: Torch ops cannot take Python objects.
 """
 
@@ -18,8 +18,10 @@ from typing import List, Optional, Tuple
 
 import torch
 
+from ._C import get_num_rdma_alignment, get_num_tma_alignment
 from ._ops import add_op_namespace_prefix
 from .buffers.ep import EPBuffer, EPHandle
+from .utils.math import align, ceil_div
 
 _buffers = weakref.WeakValueDictionary()
 _ids = itertools.count()
@@ -27,11 +29,6 @@ _ids = itertools.count()
 
 def register(buffer: EPBuffer) -> int:
     """The id the `ep_*` ops take for `buffer`."""
-    if buffer.num_scaleout_ranks > 1 or buffer.num_rdma_ranks > 1:
-        raise NotImplementedError(
-            "The ep_* ops are single-node only: multi-node (hybrid mode) buffers are not supported yet. "
-            "Use `EPBuffer.dispatch` / `combine` directly across nodes."
-        )
     buffer_id = next(_ids)
     _buffers[buffer_id] = buffer
     return buffer_id
@@ -42,12 +39,36 @@ def _zero_padding(rows: torch.Tensor, psum_per_expert: torch.Tensor) -> torch.Te
     return rows.masked_fill_((torch.arange(rows.size(0), device=rows.device) >= psum_per_expert[-1]).view(-1, 1), 0)
 
 
-def _ep_handle(topk_idx, handle, num_expanded_tokens, num_experts, num_max_tokens_per_rank, num_sms) -> EPHandle:
-    psum_per_scaleup_rank, psum_per_expert, recv_src_metadata, dst_buffer_slot_idx = handle
+def _ep_handle(buffer, topk_idx, handle, num_expanded_tokens, num_experts, num_max_tokens_per_rank,
+               num_sms) -> EPHandle:
+    (psum_per_scaleup_rank, psum_per_expert, recv_src_metadata, dst_buffer_slot_idx,
+     token_metadata_at_forward, channel_linked_list) = handle
+    if buffer.num_scaleout_ranks == 1:
+        token_metadata_at_forward = channel_linked_list = None
     # The unaligned per-expert counts are only read for zero padding: pass scratch
     return EPHandle(True, num_experts, 1, num_max_tokens_per_rank, num_sms, topk_idx,
                     recv_src_metadata.size(0), num_expanded_tokens, [], psum_per_scaleup_rank, psum_per_expert,
-                    torch.empty_like(psum_per_expert), recv_src_metadata, dst_buffer_slot_idx, None, None)
+                    torch.empty_like(psum_per_expert), recv_src_metadata, dst_buffer_slot_idx,
+                    token_metadata_at_forward, channel_linked_list)
+
+
+def _num_channels(buffer, x, num_topk, num_experts, num_sms) -> int:
+    # The hybrid channel count of `EPBuffer::dispatch` (`csrc/buffers/ep.hpp`), bounded by shared memory
+    tma, rdma = get_num_tma_alignment(), get_num_rdma_alignment()
+
+    def token_bytes(num_hidden_bytes, with_metadata):
+        # Top-k indices and weights, plus the source index and linked list slots; then an mbarrier
+        num_metadata_bytes = num_topk * 8 + ((1 + num_topk) * 4 if with_metadata else 0)
+        return align(align(num_hidden_bytes, tma) + align(num_metadata_bytes, tma), rdma) + align(8, tma)
+
+    num_smem_bytes = torch.cuda.get_device_properties().shared_memory_per_block_optin
+    num_notify_bytes = align(buffer.num_ranks + num_experts, 4 * 32) * 4
+    num_channels_per_sm = min((num_smem_bytes - num_notify_bytes) // token_bytes(x.size(1) * x.element_size(), True),
+                              32 - 4, num_smem_bytes // token_bytes(x.size(1) * 2, False))
+    num_channels_per_sm = min(num_channels_per_sm // 2, 8)
+    if not buffer.prefer_overlap_with_compute:
+        num_channels_per_sm = min(num_channels_per_sm, 4)
+    return num_sms * num_channels_per_sm
 
 
 @torch.library.custom_op(add_op_namespace_prefix("ep_dispatch"), mutates_args=())
@@ -61,28 +82,41 @@ def ep_dispatch(buffer_id: int, x: torch.Tensor, topk_idx: torch.Tensor, topk_we
         _zero_padding(recv_topk_weights.view(-1, 1), handle.psum_num_recv_tokens_per_expert)
     # `psum_num_recv_tokens_per_expert` is a slice of a larger tensor: return one of its own
     return [recv_x, recv_topk_weights, handle.psum_num_recv_tokens_per_scaleup_rank,
-            handle.psum_num_recv_tokens_per_expert.clone(), handle.recv_src_metadata, handle.dst_buffer_slot_idx]
+            handle.psum_num_recv_tokens_per_expert.clone(), handle.recv_src_metadata, handle.dst_buffer_slot_idx,
+            *(x.new_empty(0, dtype=torch.int32) if t is None else t
+              for t in (handle.token_metadata_at_forward, handle.channel_linked_list))]
 
 
 @ep_dispatch.register_fake
 def _(buffer_id, x, topk_idx, topk_weights, num_experts, num_max_tokens_per_rank, num_sms, do_cpu_sync):
-    num_ranks = _buffers[buffer_id].num_ranks
+    buffer = _buffers[buffer_id]
     num_tokens, num_topk = topk_idx.shape
-    num_local_experts = num_experts // num_ranks
+    num_local_experts = num_experts // buffer.num_ranks
     if do_cpu_sync:
         ctx = torch.library.get_ctx()
         num_recv_tokens, num_rows = ctx.new_dynamic_size(), ctx.new_dynamic_size()
     else:
         # The runtime's worst case
-        num_recv_tokens = num_ranks * num_max_tokens_per_rank
+        num_recv_tokens = buffer.num_ranks * num_max_tokens_per_rank
         num_rows = num_recv_tokens * min(num_topk, num_local_experts)
+    # `dst_buffer_slot_idx`, `token_metadata_at_forward` and `channel_linked_list`
+    layout_shapes = [(num_tokens, num_topk), (0,), (0,)]
+    if buffer.num_scaleout_ranks > 1:
+        # Hybrid mode lays them out per channel
+        num_sms = buffer.get_theoretical_num_sms(num_experts, num_topk) if num_sms == 0 else align(num_sms, 2)
+        num_channels = _num_channels(buffer, x, num_topk, num_experts, num_sms)
+        num_max_tokens_per_channel = ceil_div(num_max_tokens_per_rank, num_channels)
+        num_max_forwarded_tokens = buffer.num_scaleout_ranks * num_max_tokens_per_channel + 1
+        layout_shapes = [(num_channels, buffer.num_scaleout_ranks, num_max_tokens_per_channel, num_topk),
+                         (num_channels, num_max_forwarded_tokens, 2 + num_topk * 2),
+                         (num_channels, num_max_forwarded_tokens, buffer.num_scaleup_ranks)]
     return [
         x.new_empty(num_rows, x.size(1)),
         x.new_empty(num_rows, dtype=torch.float32),
-        x.new_empty(num_ranks, dtype=torch.int32),
+        x.new_empty(buffer.num_scaleup_ranks, dtype=torch.int32),
         x.new_empty(num_local_experts, dtype=torch.int32),
         x.new_empty(num_recv_tokens, num_topk + 2, dtype=torch.int32),
-        x.new_empty(num_tokens, num_topk, dtype=torch.int32),
+        *(x.new_empty(shape, dtype=torch.int32) for shape in layout_shapes),
     ]
 
 
@@ -90,8 +124,10 @@ def _(buffer_id, x, topk_idx, topk_weights, num_experts, num_max_tokens_per_rank
 def ep_cached_dispatch(buffer_id: int, x: torch.Tensor, topk_idx: torch.Tensor, handle: List[torch.Tensor],
                        num_expanded_tokens: int, num_experts: int, num_max_tokens_per_rank: int,
                        num_sms: int) -> torch.Tensor:
-    ep_handle = _ep_handle(topk_idx, handle, num_expanded_tokens, num_experts, num_max_tokens_per_rank, num_sms)
-    recv_x = _buffers[buffer_id].dispatch(x, handle=ep_handle, num_sms=num_sms, do_expand=True)[0]
+    buffer = _buffers[buffer_id]
+    ep_handle = _ep_handle(buffer, topk_idx, handle, num_expanded_tokens, num_experts, num_max_tokens_per_rank,
+                           num_sms)
+    recv_x = buffer.dispatch(x, handle=ep_handle, num_sms=num_sms, do_expand=True)[0]
     return _zero_padding(recv_x, handle[1])
 
 
@@ -104,8 +140,9 @@ def _(buffer_id, x, topk_idx, handle, num_expanded_tokens, num_experts, num_max_
 def ep_combine(buffer_id: int, x: torch.Tensor, topk_idx: torch.Tensor, handle: List[torch.Tensor],
                topk_weights: Optional[torch.Tensor], num_experts: int, num_max_tokens_per_rank: int,
                num_sms: int) -> Tuple[torch.Tensor, torch.Tensor]:
-    ep_handle = _ep_handle(topk_idx, handle, x.size(0), num_experts, num_max_tokens_per_rank, num_sms)
-    combined_x, combined_topk_weights, _ = _buffers[buffer_id].combine(x, ep_handle, topk_weights, num_sms=num_sms)
+    buffer = _buffers[buffer_id]
+    ep_handle = _ep_handle(buffer, topk_idx, handle, x.size(0), num_experts, num_max_tokens_per_rank, num_sms)
+    combined_x, combined_topk_weights, _ = buffer.combine(x, ep_handle, topk_weights, num_sms=num_sms)
     return combined_x, x.new_empty(0, dtype=torch.float32) if combined_topk_weights is None else combined_topk_weights
 
 

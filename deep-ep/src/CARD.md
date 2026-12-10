@@ -69,8 +69,8 @@ capture in CUDA graphs.
   expanded layout.
 - `num_sms` as for `EPBuffer.dispatch` (`get_theoretical_num_sms`), the same for
   a dispatch and the ops along its handle.
-- Single node only: multi-node (hybrid mode) buffers raise `NotImplementedError`
-  for now; use `EPBuffer.dispatch` / `combine` directly across nodes.
+- Single and multi-node: the handle also carries the per-channel forwarding
+  metadata of hybrid mode buffers (empty on a single node).
 - Non-deterministic buffers only; no FP8 scale factors or biases.
 - With `do_cpu_sync=False` the outputs are sized for the worst case, zero past
   the received rows; otherwise their sizes are data-dependent.
