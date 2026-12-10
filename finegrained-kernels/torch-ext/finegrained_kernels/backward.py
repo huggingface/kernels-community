@@ -432,7 +432,9 @@ def dgrad_matmul_2d_kernel(
 ):
     # the forward's grouped tile order with the output columns as K: a group of M-tiles shares one weight column tile,
     # and each M-tile's dY rows stay L2-hot across the K-tiles instead of re-streaming from HBM once per K-tile
-    pid_m, pid_k, _, _, _ = swizzle_offsets(M, K, None, BLOCK_SIZE_M, BLOCK_SIZE_K, BLOCK_SIZE_N, GROUP_SIZE_M=GROUP_SIZE_M)
+    pid_m, pid_k, _, _, _ = swizzle_offsets(
+        M, K, None, BLOCK_SIZE_M, BLOCK_SIZE_K, BLOCK_SIZE_N, GROUP_SIZE_M=GROUP_SIZE_M
+    )
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_k = pid_k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
