@@ -60,17 +60,20 @@ what is missing. Compiled kernels are cached in `$HOME/.dj` (`EP_JIT_CACHE_DIR`)
 
 ## `torch.compile`
 
-`ops.ep_dispatch`, `ops.ep_cached_dispatch` and `ops.ep_combine` run
+`ops.ep_dispatch`, `ops.ep_cached_dispatch` and `ops.ep_combine` (`ep_ops.py`) run
 `EPBuffer.dispatch`/`combine` on the current stream and return tensors only, so
 they trace under `torch.compile` (`fullgraph=True`, backward included) and
 capture in CUDA graphs.
 
-- They take the buffer by id (`EPBuffer.runtime.id`) and use the expanded layout.
+- They take the buffer by id (`deep_ep.ep_ops.register(buffer)`) and use the
+  expanded layout.
 - `num_sms` as for `EPBuffer.dispatch` (`get_theoretical_num_sms`), the same for
   a dispatch and the ops along its handle.
-- One node only; no deterministic sort, FP8 scale factors or biases.
-- With `do_cpu_sync=False` the outputs are sized for the worst case, otherwise
-  their sizes are data-dependent.
+- One node and non-deterministic buffers only; no FP8 scale factors or biases.
+- With `do_cpu_sync=False` the outputs are sized for the worst case, zero past
+  the received rows; otherwise their sizes are data-dependent.
+- Differentiable: a dispatch's backward is a combine and vice versa (no gradient
+  for `ep_combine`'s `topk_weights`).
 
 ## Benchmarks
 {% if has_benchmark %}

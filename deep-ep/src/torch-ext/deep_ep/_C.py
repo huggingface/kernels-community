@@ -155,18 +155,11 @@ class BufferBase:
         self._runtime.destroy()
 
 
-# kernels-community: EP buffer id -> number of ranks, for the fakes of the `ep_*` ops
-_ep_num_ranks = {}
-
-
 class EPBuffer(BufferBase):
     def __init__(self, *args):
         _ensure_initialized()
         super().__init__(_classes.EPBuffer(*args))
         self.context = _wrap(self._runtime.context())
-        # kernels-community: the `ep_*` ops take the buffer by id
-        self.id = self._runtime.id()
-        _ep_num_ranks[self.id] = args[1]
 
     @property
     def lb_storage(self) -> torch.Tensor:
@@ -286,38 +279,3 @@ class PPBuffer(BufferBase):
 
     def recv(self, x: torch.Tensor, src_rank_idx: int, num_sms: int = 0) -> None:
         self._runtime.recv(x, src_rank_idx, num_sms)
-
-
-# kernels-community: fakes of the `ep_*` ops (`torch_binding.cpp`), for `torch.compile`
-@torch.library.register_fake(add_op_namespace_prefix("ep_dispatch"))
-def _(buffer_id, x, topk_idx, topk_weights, num_experts, num_max_tokens_per_rank, num_sms, do_cpu_sync):
-    num_ranks = _ep_num_ranks[buffer_id]
-    num_tokens, num_topk = topk_idx.shape
-    num_local_experts = num_experts // num_ranks
-    if do_cpu_sync:
-        ctx = torch.library.get_ctx()
-        num_recv_tokens, num_rows = ctx.new_dynamic_size(), ctx.new_dynamic_size()
-    else:
-        # The runtime's worst case
-        num_recv_tokens = num_ranks * num_max_tokens_per_rank
-        num_rows = num_recv_tokens * min(num_topk, num_local_experts)
-    return (
-        x.new_empty(num_rows, x.size(1)),
-        x.new_empty(num_rows, dtype=torch.float32),
-        x.new_empty(num_ranks, dtype=torch.int32),
-        x.new_empty(num_local_experts, dtype=torch.int32),
-        x.new_empty(num_recv_tokens, num_topk + 2, dtype=torch.int32),
-        x.new_empty(num_tokens, num_topk, dtype=torch.int32),
-    )
-
-
-@torch.library.register_fake(add_op_namespace_prefix("ep_cached_dispatch"))
-def _(buffer_id, x, topk_idx, handle, num_expanded_tokens, num_experts, num_max_tokens_per_rank, num_sms):
-    return x.new_empty(num_expanded_tokens, x.size(1))
-
-
-@torch.library.register_fake(add_op_namespace_prefix("ep_combine"))
-def _(buffer_id, x, topk_idx, handle, topk_weights, num_experts, num_max_tokens_per_rank, num_sms):
-    num_tokens, num_topk = topk_idx.shape
-    weights_shape = (0,) if topk_weights is None else (num_tokens, num_topk)
-    return x.new_empty(num_tokens, x.size(1)), x.new_empty(weights_shape, dtype=torch.float32)

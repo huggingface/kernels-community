@@ -95,9 +95,12 @@ def test_ep_op_fakes():
     from torch._subclasses.fake_tensor import FakeTensorMode
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
-    # The fakes only need the buffer's rank count: register one for an id no live buffer has
-    buffer_id = -1
-    deep_ep._C._ep_num_ranks[buffer_id] = 2
+    # The fakes only need the buffer's rank count
+    class Buffer:
+        num_ranks = 2
+
+    buffer, buffer_id = Buffer(), -1
+    deep_ep.ep_ops._buffers[buffer_id] = buffer
     ops = deep_ep.ops
     with FakeTensorMode(shape_env=ShapeEnv()):
         x = torch.empty(5, 256, dtype=torch.bfloat16, device="cuda")
