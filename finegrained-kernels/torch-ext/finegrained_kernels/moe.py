@@ -38,6 +38,7 @@ NVFP4), and every forward takes ``activation_format`` naming the block's activat
 from collections.abc import Callable
 
 import torch
+from torch.nn.functional import ScalingType, SwizzleType
 import torch.nn.functional as F
 import triton
 import triton.language as tl
@@ -50,8 +51,6 @@ from ._ops import add_op_namespace_prefix
 from .compat import (
     MX_SCALE_GROUP_K,
     NVFP4_SCALE_GROUP_K,
-    ScalingType,
-    SwizzleType,
     compile_time_only_triton_op,
     compile_time_only_triton_wrap,
     device_context,
@@ -921,10 +920,6 @@ def moe_torch_grouped(
     ACTIVATION scale (which changes each call). The format is read off the dtypes (the block
     preserves them: E4M3 scale = NVFP4, uint8 = MX; packed-E2M1 weight = int8) since the blocked
     shape no longer matches the group-shape detectors."""
-    assert ScalingType is not None, (
-        "this torch has no torch.nn.functional.ScalingType — the baseline's scaled_grouped_mm "
-        "scaling enums arrived with the op itself, so an older torch cannot run it"
-    )
     assert gate_up_proj.dtype in (torch.int8, torch.float8_e4m3fn), (
         "torch grouped baseline is MX-only (packed E2M1 or E4M3 weights)"
     )
@@ -960,7 +955,7 @@ def moe_torch_grouped(
     f_dtype = torch.float8_e4m3fn if nvfp4 else torch.float8_e8m0fnu
     SWZ = SwizzleType.SWIZZLE_32_4_4
     BW = ScalingType.BlockWise1x16 if nvfp4 else ScalingType.BlockWise1x32
-    FP4 = getattr(torch, "float4_e2m1fn_x2", None)
+    FP4 = torch.float4_e2m1fn_x2
     E = gate_up_proj.shape[0]
     # NVFP4's tcgen05 MMA kind requires TWO-level scaling: the e4m3 per-16 block scale AND a
     # per-tensor global fp32 scale — unlike our kernels there is no "no global" form, so a

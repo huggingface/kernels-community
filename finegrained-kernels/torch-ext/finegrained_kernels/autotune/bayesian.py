@@ -12,15 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bayesian-optimization autotuner: benches a budgeted sample of the config grid instead of
-the full grid, via a Tree-structured Parzen Estimator (TPE) over the config *dimensions*
-(``num_warps`` / ``num_stages`` / tile sizes / flags). Subclasses Triton's ``Autotuner`` and
-uses only the Python stdlib (no external optimizer dependency). Grids smaller than ``n_trials``
-defer to the stock exhaustive bench-all.
+"""Bayesian-optimization autotuner: times ``n_trials`` configs of the grid, picked by a Tree-structured Parzen
+Estimator (TPE) over the config dimensions, instead of all of them. Grids no larger than ``n_trials`` defer to
+Triton's exhaustive tuner.
 
-This module is the Triton-facing tuner: the launch path (``run``), pruning and forced configs,
-parallel precompile, per-config timing (cold through ``timing``) and the disk cache. The search
-itself is ``search.ConfigSearch``, failure handling ``failures.CompileFailures``.
+This module is the Triton-facing part (launch, pruning and forced configs, precompile, timing, disk cache); the
+search is ``search.ConfigSearch``, failure handling ``failures.CompileFailures``.
 """
 
 from __future__ import annotations
@@ -58,10 +55,8 @@ HOST_TMA_DESCRIPTORS = (TensorDescriptor,)
 
 logger = logging.getLogger(__name__)
 
-# Host-execution counter (``call_count_path`` in FINEGRAINED_AUTOTUNE_CONFIG): every
-# BayesianAutotuner.run() call increments its kernel's tally, dumped to that path at exit.
-# Discriminates cudagraph REPLAY (host code runs only at capture) from per-token
-# re-execution — the decode-gap forensics tool.
+# per-kernel host launch counts (``call_count_path``), written at exit: tells CUDA-graph replay (host code runs only
+# at capture) from per-token host launches
 _CALL_COUNTS = None
 if load_autotune_config().get("call_count_path"):
     import atexit
@@ -76,9 +71,7 @@ if load_autotune_config().get("call_count_path"):
 
 
 class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
-    """Drop-in replacement for ``triton.runtime.autotuner.Autotuner`` that
-    benches ~``n_trials`` configs per key via TPE Bayesian optimization +
-    coordinate-descent refinement, instead of the full grid."""
+    """Drop-in replacement for Triton's ``Autotuner`` timing ~``n_trials`` configs per key (``search``)."""
 
     def __init__(
         self,
@@ -101,20 +94,14 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
         super().__init__(*args, **kwargs)
         self.fn_name = getattr(self.fn, "__name__", str(self.fn))
         overrides = load_autotune_config()
-        force = overrides.get("force", {})
+        force = overrides["force"]
         self.force = {**{k: v for k, v in force.items() if not isinstance(v, dict)}, **force.get(self.fn_name, {})}
         self.cold_banks = cold_banks
         self._tmp_cold_banks = None  # (banks, complete), built and freed per tune
-        # Bayesian trial budget — the per-decorator default, overridable via ``n_trials`` in
-        # FINEGRAINED_AUTOTUNE_CONFIG (quick sweeps / exhaustive runs without touching the
-        # decorators; set it >= grid size to fall back to stock exhaustive bench-all).
+        # options: the FINEGRAINED_AUTOTUNE_CONFIG override, else the decorator's argument
         self.n_trials = overrides.get("n_trials", n_trials)
-        # A tune aborts once this many configs have failed to compile/run without the measured
-        # budget being met. Defaults to n_trials: a grid that cannot land its measurements without
-        # that many rejects has a pruner gap, and the fix is to fence the dead region rather than
-        # to tolerate the compiles. Its own axis so a kernel can raise it deliberately.
-        # an explicit argument wins over the config override, which wins over the default
-        if max_failures is None:  # ``strict`` aborts on the first failure
+        # failures before the search warns of a pruner gap (an explicit argument wins); ``strict`` aborts on the first
+        if max_failures is None:
             max_failures = 0 if overrides.get("strict") else self.n_trials
         self.max_failures = int(max_failures)
         self.n_startup_trials = n_startup_trials
@@ -125,10 +112,7 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
         self.max_refine_iters = overrides.get("max_refine_iters", max_refine_iters)
         # the pair step's cap: 24 keeps it under a third of the default 80-trial search
         self.max_pair_trials = overrides.get("max_pair_trials", max_pair_trials)
-        # Branch axes (by kwarg name) that relocate the TILE optimum — the caller's
-        # declaration, since it is configuration knowledge (the tuner never hardcodes
-        # axis names). Each distinct value combination of these axes gets one guaranteed
-        # max-tile anchor; empty = median anchors only.
+        # branch axes that move the tile optimum: each value combination gets a wide-tile anchor
         self.path_anchor_axes = tuple(path_anchor_axes)
         # Joint choices share one TPE density and one coordinate-refinement step.
         self.coupled_axes = tuple(tuple(group) for group in coupled_axes)
@@ -140,23 +124,14 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
         unknown = sorted(self._coupled_names - set().union(*(c.all_kwargs() for c in self.configs)))
         if unknown:
             raise ValueError(f"Unknown coupled_axes configuration field: {unknown[0]}")
-        # Output arg NAMES (a declaration — the tuner never hardcodes kernel details) whose
-        # values are checked for NaN/inf after each config's bench: a config that writes
-        # non-finite output scores inf and can never be crowned. The tuner times, it never
-        # validates — this veto closes the NaN half of the "wrong-answer configs win
-        # tunes" class at negligible cost (one isfinite pass per benched config).
+        # output args checked for NaN/inf after each timed config: one writing them scores inf
         self.finite_check_args = tuple(finite_check_args)
-        # JSONL log of every benched (key, config, ms) — set here or via ``log_path`` in
-        # FINEGRAINED_AUTOTUNE_CONFIG. Analyse offline to prune bad configs.
         self.log_path = log_path or overrides.get("log_path")
         self.key_log_path = overrides.get("key_log_path")
-        self.tracebacks = overrides.get("tracebacks", False)
-        # Threads compiling a tune's configs ahead of timing when it times every pruned config
-        # (no search trajectory to wait on); timing stays serial. 0 = compile on first launch.
-        self.compile_workers = overrides.get("compile_workers", 0)
+        self.tracebacks = overrides["tracebacks"]
+        self.compile_workers = overrides["compile_workers"]
         self._precompile_pending = None
-        # steady-state launch support: key extraction without dict builds (eager decode
-        # is host-bound; the cache-hit path of run() is on the per-token critical path)
+        # key extraction without dict builds: a cache hit is on eager decode's host-bound path
         self._arg_position = {name: i for i, name in enumerate(self.arg_names)}
         self._arg_name_set = frozenset(self.arg_names)
         self._dtype_tag_cache: Dict[tuple, str] = {}
@@ -262,23 +237,12 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
         return s
 
     def _bench(self, *args, config, **meta):
-        """Score any failing config as inf instead of raising — a compile failure is data
-        for the search, not a fatal error. Stock Triton forgives only OutOfResources, but
-        e.g. Triton 3.7.1's ``warp_specialize`` raises RuntimeError at unsupported
-        (shape, config) combos; unguarded, one such config kills the whole tune when a
-        small grid falls through to the stock exhaustive path below. Every failure is
-        recorded and ``_report_bench_failures`` reports every distinct failure —
-        inf-scoring must not silently hide a broken path behind a healthy one.
-        (Stock already inf's OutOfResources / CompileTimeAssertionFailure / PTXASError
-        internally without reaching this handler — those are deliberate guard classes,
-        e.g. our own ``tl.static_assert`` fences; the reporter covers the UNEXPECTED
-        failure classes stock would otherwise let kill the tune.)
+        """Time one config, scoring any failure inf instead of raising: a failure is data for the search.
 
-        Compile-stage failures are memoized on disk keyed by everything that determines
-        compilation (kernel source hash + config + constexpr arg values + tensor dtypes +
-        invalidating env), so the next fresh tune of ANY shape skips the doomed compile
-        outright (~40-66 wasted compiles per nvfp4 tune before this). The memo dies with
-        the kernel source (``fn.cache_key``); bench-stage errors are never persisted."""
+        - Triton scores only OutOfResources, compile-time asserts and PTXAS errors inf; anything else (e.g. a
+          ``warp_specialize`` RuntimeError at some shapes) would kill the tune. Every failure is reported.
+        - Compile-stage failures are memoized on disk per kernel source (``failures``), so a later tune of any shape
+          skips the compile; run-time errors are never stored."""
         if self._precompile_pending is not None:
             pending, self._precompile_pending = self._precompile_pending, None
             self.precompile(*pending)
@@ -298,13 +262,9 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
                 return [float("inf")] * 3
             return timing
         except Exception as e:
-            # triton's CompilationError carries only the location + source snippet in str(e);
-            # the actual reason lives in the chained cause, so without it every compile failure
-            # reads as an anonymous caret. Keep the head of the location and the cause verbatim.
+            # Triton nests a CompilationError per @jit frame, each with only its location: the reason is at the
+            # bottom of the chain
             msg = str(e)[:250]
-            # triton nests a CompilationError per @jit frame, each carrying only its own location
-            # and source — the actual reason is at the BOTTOM of the chain. Walk to it, else every
-            # compile failure reads as an anonymous caret and cannot be fenced.
             root, seen = e, 0
             while (root.__cause__ or root.__context__) is not None and seen < 12:
                 root = root.__cause__ or root.__context__
@@ -326,10 +286,9 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
             return [float("inf")] * 3
 
     def _bench_rotating(self, *args, config, **meta):
-        """Cold timing: one CUDA graph replays the launch over every argument set ``cold_banks``
-        returns (built once per tune), each reading its inputs from beyond L2; the time is per call.
-        When memory cuts the rotation short the tune still times this way (partly warm) and its
-        crown is not written to the disk cache."""
+        """Cold timing: one CUDA graph replays the launch over every argument set of ``cold_banks`` (built once per
+        tune), together larger than L2; the time is per call. Short of memory the timing is partly warm and the
+        result is not stored."""
         if self._tmp_cold_banks is None:
             self._tmp_cold_banks = self.cold_banks({**dict(zip(self.arg_names, args)), **meta})
             if not self._tmp_cold_banks[1]:
@@ -363,11 +322,8 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
         if _CALL_COUNTS is not None:
             _CALL_COUNTS[self.fn_name] = _CALL_COUNTS.get(self.fn_name, 0) + 1
         self._failures = []
-        # Small grid → defer to parent (stock exhaustive bench-all). Steady state
-        # still short-circuits the parent's per-call dict builds: a crowned config
-        # with no pre_hook launches directly. The lookup key must be STOCK format
-        # (key values + untagged dtype strings) — it is the parent that populates
-        # this branch's cache entries.
+        # Small grid: Triton's exhaustive tuner, which also fills the cache, so the key is in its format (untagged
+        # dtypes). A tuned config without pre_hook launches directly, skipping its per-call dict builds.
         if len(self.configs) <= 1 or self.n_trials >= len(self.configs):
             config = self.configs[0] if len(self.configs) == 1 else None
             if config is None and self.cache:
@@ -402,10 +358,7 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
             self._report_bench_failures()
             return ret
 
-        # Key extraction runs on every launch and eager decode is host-bound, so it
-        # avoids dict builds: positional args by precomputed index, then kwargs —
-        # the same (arg_names-prefix, kwargs-order) iteration the dict merge gave,
-        # keeping keys byte-compatible with existing disk crown caches.
+        # positional args by precomputed index, then kwargs: the order a dict merge gives, without building one
         arg_names = self.arg_names
         n_positional = len(args)
         tags = self._dtype_tag_cache
@@ -416,10 +369,8 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
                 key.append(args[i])
             elif k in kwargs and k in self._arg_name_set:
                 key.append(kwargs[k])
-        # name-tagged, with an explicit token for absent optional tensors: a positional
-        # dtype list lets a gather-only and a scatter-only launch alias to one entry,
-        # while descriptor-arm legality (descriptor_support_pruner) hangs off GatherIdx
-        # presence — the aliased replay would read wrong rows without ever re-pruning
+        # dtypes tagged by arg name, absent tensors included: untagged, a gather-only and a scatter-only launch would
+        # share an entry, though the pruners admit different configs for them
         for i in range(n_positional):
             v = args[i]
             dtype = getattr(v, "dtype", None) if v is not None else None
@@ -482,12 +433,9 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
             config.pre_hook({**self.nargs, **kwargs, **config_kwargs})
         ret = self.fn.run(*args, **kwargs, **config_kwargs)
         if first_launch and self.finite_check_args:
-            # First launch after a key miss: the one regime where a crowned launch has been
-            # observed returning non-finite output while every subsequent identical launch
-            # is correct (large multi-device models; root cause open — see the DSV3
-            # investigation record). Detect via the declared output args and relaunch once,
-            # loudly. Sentinel/padding rows can false-trigger (uninitialized by contract);
-            # the cost is one duplicate launch per key, never a dropped config.
+            # the first launch of a tuned config has returned non-finite output where every later one was correct
+            # (large multi-GPU models, cause open): relaunch once, loudly. Uninitialized padding rows can trigger it,
+            # costing one extra launch per key.
             bad = self._nonfinite_output(kwargs)
             if bad is not None:
                 logger.warning(
@@ -501,16 +449,12 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
         return ret
 
     def check_disk_cache(self, tuning_key, configs, bench_fn):
-        """Persist the tuned best config in the tuner cache (``cache.tuner_cache``) so a later run (or process)
-        skips the whole minutes-long search+compile — most of which is Triton codegen, not
-        benching. Keyed like Triton's own autotune cache (triton version + backend +
-        kernel/tuner source hashes + invalidating env + key + the full config grid), so any
-        of those changing re-tunes.
+        """Store the tuned config on disk (``cache.tuner_cache``) so a later process skips the search.
 
-        Unlike Triton's stock version we do NOT bail when configs carry a ``pre_hook`` (ours
-        always do): we persist each config's ``all_kwargs()`` — serializable and pre_hook-free —
-        and on a hit re-match it to the live ``Config`` object, so the pre_hook is preserved from
-        code rather than lost in (de)serialization. A hit launches only the winning config."""
+        - Keyed like Triton's autotune cache (Triton version, backend, kernel and tuner source, env, key, grid) plus
+          the search options.
+        - Unlike Triton's, it works with ``pre_hook`` configs: it stores ``all_kwargs()`` and matches it back to the
+          live ``Config`` on a hit."""
         if not tuning_key:
             bench_fn()
             return False
@@ -527,10 +471,7 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
             fn.cache_key,
             TUNER_SOURCE_HASH,
             str(sorted(env_vars.items())),
-            # Key NAMES and the search budget are determinants too: tuning_key holds
-            # values only (renaming a key or swapping two same-typed keys would collide),
-            # and the n_trials override is not in Triton's invalidating-env list —
-            # without n_trials a 3-trial exploratory winner gets replayed at 100 trials.
+            # key names (``tuning_key`` holds values only) and the search options
             str(self.keys),
             f"n_trials={self.n_trials},n_startup_trials={self.n_startup_trials},gamma={self.gamma},"
             f"runoff={self.runoff},basin_probes={self.basin_probes},max_refine_iters={self.max_refine_iters},"
@@ -610,38 +551,23 @@ def bayesian_autotune(
     restore_value=None,
     **kwargs,
 ):
-    """Decorator mirroring ``@triton.autotune``. Extra kwargs:
-    n_trials:                 successfully measured configs per key (TPE budget; configs
-                              that fail to compile/run are skipped without consuming it)
-                              (runtime override: ``n_trials`` in FINEGRAINED_AUTOTUNE_CONFIG)
-    n_startup_trials:         random seed configs before the TPE model kicks in
-    gamma:                    top fraction of measured configs treated as "good"
-    runoff:                   remeasure the top candidates before choosing the winner
-                              (runtime override: ``runoff``)
-    basin_probes:             measure categorical basin anchors before the TPE
-                              (runtime override: ``basin_probes``)
-    max_refine_iters:         coordinate-descent iterations after the TPE (0 disables)
-                              (runtime override: ``max_refine_iters``)
-    max_pair_trials:          two-axis neighbors of the converged winner benched after the
-                              coordinate descent (0 disables) (runtime override: ``max_pair_trials``)
-    path_anchor_axes:         branch axes (kwarg names) whose values relocate the tile
-                              optimum — one guaranteed max-tile anchor per value combo
-                              (see _basin_anchor_indices); the kernel declares them, the
-                              tuner stays independent of configuration details
-    coupled_axes:             groups of config fields treated as joint choices by TPE and
-                              refinement, including Config fields such as num_stages
-    cold_banks:               ``nargs -> ([launch args, ...], complete)``: argument sets that together
-                              read more than L2, timed as one CUDA graph per candidate so each call
-                              runs cold (e.g. ``timing.gemm_cold_banks``); an incomplete rotation is
-                              still timed this way but its crown is not cached
-    max_failures:             abort the tune once this many configs fail to compile/run before
-                              the measured budget is met (default n_trials; runtime override
-                              ``strict`` in FINEGRAINED_AUTOTUNE_CONFIG sets 0). Without it a broadly broken
-                              grid spins: failures don't consume the trial budget, so the search
-                              keeps picking and each pick costs an O(configs) rescan.
-    log_path:                 JSONL of benched configs (or ``log_path`` in FINEGRAINED_AUTOTUNE_CONFIG)
-    cache_results:            persist the tuned best config to disk (on by default) so later
-                              runs skip the search+compile — see BayesianAutotuner.check_disk_cache"""
+    """Decorator mirroring ``@triton.autotune``. Extra arguments (``*``: FINEGRAINED_AUTOTUNE_CONFIG overrides it):
+
+    - ``n_trials``*: configs measured per key (failed ones do not count);
+    - ``n_startup_trials``: random seed configs before the TPE;
+    - ``gamma``: top fraction of measured configs the TPE treats as good;
+    - ``runoff``*: re-time the top candidates before choosing the winner;
+    - ``basin_probes``*: measure one anchor per basin before the TPE;
+    - ``max_refine_iters``*: coordinate-descent iterations after the TPE (0 disables);
+    - ``max_pair_trials``*: two-axis neighbors of the winner measured after the descent (0 disables);
+    - ``path_anchor_axes``: branch axes that move the tile optimum, each value combination getting a wide-tile anchor;
+    - ``coupled_axes``: groups of config fields the TPE and the descent treat as one choice;
+    - ``finite_check_args``: output args whose NaN/inf disqualifies a config;
+    - ``cold_banks``: ``nargs -> ([launch args, ...], complete)``, argument sets read cold in one CUDA graph per
+      config (``timing.gemm_cold_banks``); an incomplete rotation is timed but not stored;
+    - ``max_failures``: failures before the search warns of a pruner gap (default ``n_trials``, 0 under ``strict``);
+    - ``log_path``*: JSONL of every timed config;
+    - ``cache_results``: store the tuned config on disk (``check_disk_cache``)."""
 
     def decorator(fn):
         return BayesianAutotuner(

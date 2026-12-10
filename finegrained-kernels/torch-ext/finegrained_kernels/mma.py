@@ -17,7 +17,7 @@ import triton.language as tl
 
 from .quant import e2m1_cols_to_bf16, e2m1_cols_to_e4m3, e2m1_cols_to_f32, e2m1_to_bf16, e2m1_to_e4m3, e2m1_to_f32
 from .loading.scales import decode_group_scale
-from .compat import is_nvidia
+from .compat import nvidia_target
 from .ptx import (
     e2m1x8_to_f16x2,
     e4m3x4_to_f16x2,
@@ -229,11 +229,6 @@ def mx_weight_only_scalar_swapped(
     return acc + tl.reshape(tl.sum(grp * decode_group_scale(w_scale), axis=1), (1, ROWS_W))
 
 
-# ptx.py's inline asm needs an NVIDIA target; elsewhere plain Triton
-_PTX = tl.constexpr(is_nvidia())
-# Keep architecture-specific integer fast paths on the measured sm_10x target.
-
-
 @triton.jit
 def bytes_to_words(x):
     """A ``[R, C]`` tile of a byte dtype as ``[R, C // 4]`` uint32 words, four consecutive values a word, the first in
@@ -299,7 +294,7 @@ def word_group_dot(a, w, GROUPS: tl.constexpr):
     time (``e4m3_word_products``, ``e2m1_e4m3_word_products``); off NVIDIA, value by value in fp32."""
     R: tl.constexpr = w.shape[0]
     BK: tl.constexpr = a.numel
-    if _PTX:
+    if nvidia_target():
         a_words = bytes_to_words(tl.reshape(a, (1, BK)))
         w_words = bytes_to_words(w)
         if w.dtype == tl.uint8:
