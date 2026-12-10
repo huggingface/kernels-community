@@ -27,26 +27,18 @@ from ._ops import add_op_namespace_prefix
 from .compat import (
     FP8_DTYPE,
     NIBBLES_PER_BYTE,
-    clone_config,
     compile_time_only_triton_op,
     compile_time_only_triton_wrap,
     device_context,
-    get_accelerator_autotuning_configs,
     persistent_grid,
     persistent_program_count,
     tl_dtype,
     MX_SCALE_GROUP_K,
     NVFP4_SCALE_GROUP_K,
-    pipeline_autotuning_configs,
-    persistent_programs_per_sm,
-    is_sm10x,
-    block_fp8_scale_mode_configs,
-    int_scale_mode_configs,
-    narrow_scalar_autotuning_configs,
     is_triton_greater_or_equal,
 )
 from .autotune.timing import gemm_cold_banks
-from .descriptors import build_grouped_operand_descriptors, rebind_grouped_descriptors, rebind_grouped_mx_descriptors
+from .descriptors import build_grouped_operand_descriptors
 from .formats import (
     WEIGHT_ONLY_STAGE_MIN_ROWS,
     block_fp8_weight_scale_grid,
@@ -106,10 +98,11 @@ from .mma import (
 from .scheduling import (
     expand_gather_below_parity,
     expand_regime,
-    fill_packed_schedule,
     packed_schedule_buffer,
     grouped_tile_schedule,
     grouped_schedule_tile,
+    single_buffered_acc,
+    specialize_tile_loop,
 )
 from .loading.tiles import (
     load_act_block_dynamic,
@@ -127,198 +120,62 @@ from .loading.tiles import (
     weight_tile_ptrs,
 )
 from .epilogue import acc_init, bias_strides, gemm_epilogue
-from .pruners import (
+from .pruning.shared import (
     PATH_ANCHOR_AXES,
-    grouped_scalar_decode_pruner,
-    block_fp8_scale_mode_pruner,
-    int_scale_group_tile_pruner,
-    fp8_dot_warp_pruner,
-    raw_activation_pointer_pruner,
-    warp_spec_memory_mode_pruner,
-    packed_schedule_scope_pruner,
-    tile_order_pruner,
-    affine_scale_warp_spec_pruner,
-    block_dynamic_grouped_matmul_pruner,
-    block_static_grouped_matmul_pruner,
     block_fits_dim_pruner,
+    block_fp8_scale_mode_pruner,
     block_within_dim_pruner,
     compose_pruners,
     descriptor_support_pruner,
+    exact_memory_pruner,
+    fp8_dot_smem,
+    fp8_dot_warp_pruner,
     gate_stacked_tmem_trap_pruner,
-    gated_pointer_weight_warp_spec_pruner,
-    grouped_mx_swap_scope_pruner,
-    grouped_swap_scope_pruner,
+    int_scale_group_tile_pruner,
     mx_config_pruner,
     require_moe_dims_aligned,
     smem_pruner,
     swizzled_out_bm_pruner,
     swizzled_scale_config_pruner,
-    swizzled_scales_bm_pruner,
     warp_spec_compile_guard_pruner,
-    warp_spec_scatter_epilogue_pruner,
-    weight_only_dot_scaled_warps_pruner,
-    mxfp4_operand_warps_pruner,
-    exact_memory_pruner,
-    fp8_dot_smem,
-    mx_grouped_smem,
-    mx_weight_only_grouped_smem,
-    mx_weight_only_grouped_tmem,
+    warp_spec_memory_mode_pruner,
     weight_only_grouped_smem,
     weight_only_grouped_tmem,
 )
-
-
-def grouped_pre_hook(nargs):
-    """Per-config pre_hook of the grouped kernels: the operand descriptor boxes, and the packed schedule for the
-    configs that read it."""
-    rebind_grouped_descriptors(nargs)
-    fill_packed_schedule(nargs)
-
-
-def grouped_mx_pre_hook(nargs):
-    """``grouped_pre_hook`` plus the MX scale boxes."""
-    rebind_grouped_mx_descriptors(nargs)
-    fill_packed_schedule(nargs)
-
-
-# ``GROUP_SIZE_M`` depths the grouped tiles are tuned over (1 is the row-major tile id). ``tile_order_pruner`` keeps
-# only 1 where an expert averages fewer than two M-tiles. Fresh 100-trial tunes, B200, Mixtral gate|up at T=16384
-# (32 M-tiles per expert) crown 32: MXFP8 1.23x and row-wise FP8 1.06x the previous fixed order.
-GROUPED_GROUP_SIZES_M = (1, 4, 8, 32)
-
-
-def _mx_grouped_configs():
-    configs = get_accelerator_autotuning_configs(
-        group_sizes_m=GROUPED_GROUP_SIZES_M,
-        packed_schedule=True,
-        mx=True,
-        tune_block_nk=True,
-        tune_block_m=True,
-        compute_modes=("dot_scaled", "dot"),
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=grouped_mx_pre_hook,
-        warp_spec=True,  # dot_scaled+WS+TMA compiles+wins on a clean context (was a num_warps=2 misread)
-    )  # prefill: no scalar branch; TMA descriptor vs pointer loads on both operands
-
-    for config in configs:
-        config.kwargs["PIPELINE"] = "k_loop"
-
-    seeds = (
-        [
-            c
-            for c in configs
-            if c.kwargs["WARP_SPEC"]
-            and c.kwargs["COMPUTE_MODE"] == "dot_scaled"
-            and c.kwargs["BLOCK_SIZE_M"] == 128
-            and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
-            and c.kwargs["BLOCK_SIZE_N"] >= 128
-            and c.kwargs["BLOCK_SIZE_K"] in (128, 256)
-            and c.num_warps == 4
-        ]
-        if is_sm10x()
-        else []
-    )
-
-    for config in configs:
-        config.kwargs["SWAP_AB"] = False
-
-    # BK=512 halves the swapped tile's K steps: GLM-5.2 NVFP4 T=64 (E256 H6144 I2048) 762 -> 713 us at 2 stages.
-    # No warp-specialized swapped tile: they fail TritonGPU lowering (PassManager::run failed, Triton 3.9).
-    swapped = (
-        [
-            triton.Config(
-                dict(
-                    BLOCK_SIZE_M=bm,
-                    BLOCK_SIZE_N=bn,
-                    BLOCK_SIZE_K=bk,
-                    COMPUTE_MODE="dot_scaled",
-                    WARP_SPEC=False,
-                    GROUP_SIZE_M=1,
-                    PACKED_SCHEDULE=False,
-                    A_MEMORY_MODE=a_mode,
-                    B_MEMORY_MODE=b_mode,
-                    PIPELINE="k_loop",
-                    SWAP_AB=True,
-                ),
-                num_warps=4,
-                num_stages=stages,
-                pre_hook=grouped_mx_pre_hook,
-            )
-            for bm in (16, 32, 64)
-            for bn in (64, 128)
-            for bk in (128, 256, 512)
-            for stages in (2, 3, 4)
-            for a_mode in ("pointer", "host_descriptor")
-            for b_mode in ("pointer", "host_descriptor")
-        ]
-        if is_sm10x()
-        else []
-    )
-    return configs + pipeline_autotuning_configs(seeds, ("tile_loop", "flattened")) + swapped
-
-
-def _grouped_dot_configs():
-    return get_accelerator_autotuning_configs(
-        group_sizes_m=GROUPED_GROUP_SIZES_M,
-        packed_schedule=True,
-        tune_block_nk=True,
-        warp_spec=True,
-        tune_block_m=True,
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=grouped_pre_hook,
-    )
-
-
-def _block_fp8_grouped_configs():
-    """The block-FP8 grouped grid (quant-block N/K pinned at launch), plus warp-specialized host-TMA tiles over the
-    output-tile pipelines (sm10x)."""
-    configs = get_accelerator_autotuning_configs(
-        group_sizes_m=GROUPED_GROUP_SIZES_M,
-        packed_schedule=True,
-        warp_spec=True,
-        tune_block_m=True,
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=grouped_pre_hook,
-    )
-    for config in configs:
-        config.kwargs["PIPELINE"] = "k_loop"
-    if is_sm10x():
-        seeds = [
-            c
-            for c in configs
-            if c.kwargs["WARP_SPEC"]
-            and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
-            and c.kwargs["BLOCK_SIZE_M"] == 128
-            and c.num_stages in (3, 4)
-            and c.num_warps in (4, 8)
-        ]
-        configs.extend(pipeline_autotuning_configs(seeds, ("tile_loop", "flattened")))
-    return configs
-
-
-def _block_dynamic_fp8_grouped_configs():
-    """The block-FP8 grouped grid plus swapped token tiles (weight rows on the tcgen05 M side) for experts holding
-    16-64 rows, where an unswapped BM <= 32 tile runs on mma.sync."""
-    configs = _block_fp8_grouped_configs()
-    for config in configs:
-        config.kwargs["SWAP_AB"] = False
-    if is_sm10x():
-        configs.extend(
-            clone_config(c, SWAP_AB=True)
-            for c in list(configs)
-            if c.kwargs["BLOCK_SIZE_M"] in (16, 32, 64) and c.kwargs["PIPELINE"] == "k_loop"
-        )
-    return configs
+from .pruning.grouped import (
+    affine_scale_warp_spec_pruner,
+    block_dynamic_fp8_grouped_configs,
+    block_dynamic_grouped_matmul_pruner,
+    block_fp8_grouped_configs,
+    block_fp8_weight_only_grouped_configs,
+    block_static_grouped_matmul_pruner,
+    full_precision_grouped_configs,
+    gated_pointer_weight_warp_spec_pruner,
+    grouped_mx_swap_scope_pruner,
+    grouped_scalar_decode_pruner,
+    grouped_swap_scope_pruner,
+    int_grouped_configs,
+    mx_grouped_configs,
+    mx_grouped_smem,
+    mx_weight_only_grouped_configs,
+    mx_weight_only_grouped_smem,
+    mx_weight_only_grouped_tmem,
+    mxfp4_operand_warps_pruner,
+    packed_schedule_scope_pruner,
+    raw_activation_pointer_pruner,
+    swizzled_scales_bm_pruner,
+    tensor_grouped_configs,
+    tile_order_pruner,
+    warp_spec_scatter_epilogue_pruner,
+    weight_only_dot_scaled_warps_pruner,
+)
 
 
 @bayesian_autotune(
     # SWAP_AB (sm_100): swapped token tiles, the weight box loaded rows-major as the MMA lhs; unswapped, the
     # descriptor loads the natural-orientation ((2|1), BN, BK) gate|up box and transposes once to the same
     # K-major tile the pointer arm builds. Both memory axes are emitted; the tuner routes per key.
-    _block_dynamic_fp8_grouped_configs(),
+    block_dynamic_fp8_grouped_configs(),
     # GATE keys the gate|up arm separately: its dot is 2*BN wide, a different tile optimum.
     # BLOCK_SIZE_N/BLOCK_SIZE_K here are the launch-pinned quant block (not tuned) — they gate
     # descriptor-box legality, so checkpoints with different blocks must not share a winner.
@@ -444,16 +301,13 @@ def w8a8_block_dynamic_fp8_matmul_grouped_kernel(
     )
     offs_k = tl.arange(0, BLOCK_SIZE_K)
 
-    # PIPELINE != "k_loop" warp-specializes the tile loop instead of the K loop, so the next tile's loads
-    # stream while this one's MMAs run; the stacked gate|up accumulator (2*BN wide, plus dot_scaled's
-    # scales in TMEM) stays single-buffered, as in the MX kernel.
     for logical_tile_id in tl.range(
         start_pid,
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
-        disallow_acc_multi_buffer=PIPELINE != "k_loop" and (2 if GATE else 1) * BLOCK_SIZE_N > 128,
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
+        disallow_acc_multi_buffer=single_buffered_acc(PIPELINE, (2 if GATE else 1) * BLOCK_SIZE_N),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -575,7 +429,7 @@ def w8a8_block_dynamic_fp8_matmul_grouped_kernel(
     # Mirrors the block-dynamic grouped decorator (same (2|1, BN, BK) gate|up descriptor box, no
     # SWAP_AB axis, both memory axes emitted). No dot_scaled here — the static activation scale is
     # a per-tensor scalar applied post-loop (see the kernel), so the K-loop is a plain dot.
-    _block_fp8_grouped_configs(),
+    block_fp8_grouped_configs(),
     ["N", "K", "tokens_per_expert_bit_length", "GATE", "BLOCK_SIZE_N", "BLOCK_SIZE_K"],
     n_trials=100,
     cold_banks=gemm_cold_banks,
@@ -690,8 +544,8 @@ def w8a8_block_static_fp8_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
-        disallow_acc_multi_buffer=PIPELINE != "k_loop" and (2 if GATE else 1) * BLOCK_SIZE_N > 128,
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
+        disallow_acc_multi_buffer=single_buffered_acc(PIPELINE, (2 if GATE else 1) * BLOCK_SIZE_N),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -795,56 +649,8 @@ def w8a8_block_static_fp8_matmul_grouped_kernel(
         )
 
 
-def _tensor_grouped_configs():
-    """The shared grouped dot grid, plus warp-specialized host-TMA tiles over the output-tile pipelines (sm10x)."""
-    configs = _grouped_dot_configs()
-    for config in configs:
-        config.kwargs["PIPELINE"] = "k_loop"
-        config.kwargs["SWAP_AB"] = False
-    if is_sm10x():
-        seeds = [
-            c
-            for c in configs
-            if c.kwargs["WARP_SPEC"]
-            and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
-            and c.kwargs["BLOCK_SIZE_M"] == 128
-            and c.kwargs["BLOCK_SIZE_K"] == 128
-            and c.num_stages in (3, 4)
-            and (c.kwargs["BLOCK_SIZE_N"], c.num_warps) in ((128, 8), (256, 4))
-        ]
-        configs.extend(pipeline_autotuning_configs(seeds, ("tile_loop", "flattened")))
-        # Swapped small-token tiles put the weight rows on the MMA M side, for experts averaging a few routed rows
-        # (grouped_swap_scope_pruner), as in the INT grid. Mistral-4 FP8 static MoE: T=512 737 -> 616 us, T=256
-        # 585 -> 561 us; the gate|up tile wants BK=256 (BN=128, 3 stages: a further 482 -> 473 us at T=64).
-        # No warp-specialized swapped tile: they fail TritonGPU lowering (PassManager::run failed, Triton 3.9).
-        for bm in (16, 32):
-            for bn in (64, 128):
-                for bk, stages in ((128, 3), (128, 4), (256, 2), (256, 3)):
-                    for a_mode in ("pointer", "host_descriptor"):
-                        configs.append(
-                            triton.Config(
-                                dict(
-                                    BLOCK_SIZE_M=bm,
-                                    BLOCK_SIZE_N=bn,
-                                    BLOCK_SIZE_K=bk,
-                                    WARP_SPEC=False,
-                                    GROUP_SIZE_M=1,
-                                    A_MEMORY_MODE=a_mode,
-                                    B_MEMORY_MODE="host_descriptor",
-                                    PACKED_SCHEDULE=False,
-                                    PIPELINE="k_loop",
-                                    SWAP_AB=True,
-                                ),
-                                num_warps=4,
-                                num_stages=stages,
-                                pre_hook=grouped_pre_hook,
-                            )
-                        )
-    return configs
-
-
 @bayesian_autotune(
-    _tensor_grouped_configs(),
+    tensor_grouped_configs(),
     # GATE keys the gate|up arm separately (its dot is 2*BN wide, a different tile optimum).
     ["N", "K", "tokens_per_expert_bit_length", "GATE"],
     n_trials=100,
@@ -965,7 +771,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -1075,7 +881,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
 @bayesian_autotune(
     # the native tiles and their output-tile PIPELINE variants (a 256-column accumulator stays single-buffered:
     # double-buffered with its scales it needs 576 of the 512 TMEM columns)
-    _mx_grouped_configs(),
+    mx_grouped_configs(),
     # the MXFP4/MXFP8 (and packed-activation) splits key themselves — the tuner appends
     # every tensor arg's dtype to its cache key (memory and disk);
     # GATE keys the gate|up arm separately (its stacked dot is 2*BN wide, a different tile optimum).
@@ -1247,16 +1053,13 @@ def mx_dynamic_matmul_grouped_kernel(
     offs_ka = tl.arange(0, BLOCK_SIZE_K // ACT_VALUES_PER_BYTE)
     offs_kb = tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE)
 
-    # PIPELINE != "k_loop" warp-specializes the tile loop instead of the K loop, so the next tile's loads
-    # stream while this one's MMAs run. A double-buffered 256-column accumulator plus its scales would need
-    # 576 of the 512 TMEM columns, so a wide accumulator stays single-buffered (the epilogue then waits).
     for logical_tile_id in tl.range(
         start_pid,
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
-        disallow_acc_multi_buffer=PIPELINE != "k_loop" and (2 if GATE else 1) * BLOCK_SIZE_N > 128,
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
+        disallow_acc_multi_buffer=single_buffered_acc(PIPELINE, (2 if GATE else 1) * BLOCK_SIZE_N),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -1443,49 +1246,6 @@ def mx_dynamic_matmul_grouped_kernel(
         )
 
 
-def _mx_weight_only_grouped_configs():
-    configs = get_accelerator_autotuning_configs(
-        group_sizes_m=GROUPED_GROUP_SIZES_M,
-        packed_schedule=True,
-        swap_ab_prefill=True,
-        tune_block_nk=True,
-        tune_block_m=True,
-        warp_spec=True,
-        compute_modes=("dot", "dot_scaled"),
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=grouped_pre_hook,
-    )
-    for config in configs:
-        config.kwargs["PIPELINE"] = "k_loop"
-    # Overlap consecutive output tiles behind the computed-lhs prefill seeds.
-    for config in [c for c in configs if c.kwargs["SWAP_AB"] and c.num_stages == 2]:
-        for packed in (False, True):
-            seed = triton.Config(
-                dict(config.kwargs, PACKED_SCHEDULE=packed),
-                num_warps=config.num_warps,
-                num_stages=config.num_stages,
-                pre_hook=config.pre_hook,
-            )
-            configs.extend(pipeline_autotuning_configs([seed], ("tile_loop", "flattened")))
-    # one-row tiles on the CUDA-core reduce (the batched kernel's decode arm), below half a routed row per expert
-    # (grouped_scalar_decode_pruner): a fine decode grid instead of a mostly empty MMA tile
-    scalar = narrow_scalar_autotuning_configs(
-        block_ms=(1,),
-        block_ns=(8, 16, 32),
-        WARP_SPEC=False,
-        PACKED_SCHEDULE=False,
-        SWAP_AB=True,
-        PIPELINE="k_loop",
-        GROUP_SIZE_M=1,
-        A_MEMORY_MODE="pointer",
-        B_MEMORY_MODE="pointer",
-    )
-    for config in scalar:
-        config.pre_hook = grouped_pre_hook
-    return configs + scalar
-
-
 @bayesian_autotune(
     # weight-only is a plain bf16 dot (fp4/fp8 weight upcast per-group in-loop). Host-TMA memory-mode axis
     # on both operands + WS. weight-only uses NO swizzled scales (those are a tcgen05 dot_scaled layout;
@@ -1494,7 +1254,7 @@ def _mx_weight_only_grouped_configs():
     # value load (`other=0.0`); the descriptor arm's tma gather4 has no such constant, so WS pairs
     # with A_MEMORY_MODE=descriptor. warp_spec_compile_guard_pruner owns the num_warps%4 / BM>=64
     # WS-compile region; WS+pointer-A (masked load) is scored out.
-    _mx_weight_only_grouped_configs(),
+    mx_weight_only_grouped_configs(),
     ["N", "K", "tokens_per_expert_bit_length", "GATE"],
     n_trials=100,
     cold_banks=gemm_cold_banks,
@@ -1607,7 +1367,7 @@ def mx_weight_only_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -1742,135 +1502,9 @@ def mx_weight_only_matmul_grouped_kernel(
         )
 
 
-def _int_grouped_configs():
-    configs = _grouped_dot_configs()
-
-    for config in configs:
-        # the small-tile oversubscription was measured on SM10x only; elsewhere one program per SM
-        config.kwargs["PROGRAMS_PER_SM"] = (
-            persistent_programs_per_sm(config.kwargs["BLOCK_SIZE_M"]) if is_sm10x() else 1
-        )
-        config.kwargs["SWAP_AB"] = False
-
-    # These narrower tiles fit twice per SM when the initial WS register reservation is capped.
-    # Without the cap the vector partition reserves the whole register file, even with no spills.
-    if is_sm10x():
-        for bn in (64, 128):
-            for packed in (False, True):
-                for stages in (2, 3):
-                    configs.append(
-                        triton.Config(
-                            dict(
-                                BLOCK_SIZE_M=128,
-                                BLOCK_SIZE_N=bn,
-                                BLOCK_SIZE_K=128,
-                                WARP_SPEC=True,
-                                A_MEMORY_MODE="host_descriptor",
-                                B_MEMORY_MODE="host_descriptor",
-                                PACKED_SCHEDULE=packed,
-                                PROGRAMS_PER_SM=2,
-                                SWAP_AB=False,
-                            ),
-                            num_warps=4,
-                            num_stages=stages,
-                            maxnreg=128,
-                            pre_hook=grouped_pre_hook,
-                        )
-                    )
-        # A computed MMA lhs can stay in tensor memory instead of staging decoded weights through shared memory.
-        for bn in (64, 128):
-            for packed in (False, True):
-                for stages in (2, 3):
-                    configs.append(
-                        triton.Config(
-                            dict(
-                                BLOCK_SIZE_M=128,
-                                BLOCK_SIZE_N=bn,
-                                BLOCK_SIZE_K=256,
-                                WARP_SPEC=True,
-                                A_MEMORY_MODE="host_descriptor",
-                                B_MEMORY_MODE="host_descriptor",
-                                PACKED_SCHEDULE=packed,
-                                PROGRAMS_PER_SM=1,
-                                SWAP_AB=True,
-                            ),
-                            num_warps=4,
-                            num_stages=stages,
-                            pre_hook=grouped_pre_hook,
-                        )
-                    )
-        # Swapped small-token tiles put the weight rows on the MMA M side: Qwen3 AWQ INT4 zp T=64
-        # (E128 H2048 I768 top8) 122 -> 104 us at BM16 BN128 3 stages, bit-identical to the unswapped crown.
-        # A host-TMA activation also warp-specializes (4 or 8 warps), as in the INT 2D grid.
-        for bm in (16, 32):
-            for bn in (64, 128):
-                for stages in (3, 4):
-                    for a_mode, ws, warps in (
-                        ("pointer", False, 4),
-                        ("host_descriptor", False, 4),
-                        ("host_descriptor", True, 4),
-                        ("host_descriptor", True, 8),
-                    ):
-                        configs.extend(
-                            triton.Config(
-                                dict(
-                                    BLOCK_SIZE_M=bm,
-                                    BLOCK_SIZE_N=bn,
-                                    BLOCK_SIZE_K=128,
-                                    WARP_SPEC=ws,
-                                    GROUP_SIZE_M=group,
-                                    A_MEMORY_MODE=a_mode,
-                                    B_MEMORY_MODE="host_descriptor",
-                                    PACKED_SCHEDULE=False,
-                                    PROGRAMS_PER_SM=persistent_programs_per_sm(bm),
-                                    SWAP_AB=True,
-                                ),
-                                num_warps=warps,
-                                num_stages=stages,
-                                pre_hook=grouped_pre_hook,
-                            )
-                            for group in (1, 8)
-                        )
-
-    for config in configs:
-        config.kwargs["PIPELINE"] = "k_loop"
-
-    # Tile overlap and flattening are separate choices: GLU register pressure can favor preserving the K loop.
-    for config in list(configs):
-        if config.kwargs["SWAP_AB"] and config.num_stages == 2:
-            configs.extend(pipeline_autotuning_configs([config], ("flattened",)))
-            if config.kwargs["BLOCK_SIZE_N"] == 64:
-                pipelines = ("tile_loop", "flattened") if config.kwargs["PACKED_SCHEDULE"] else ("tile_loop",)
-                configs.extend(pipeline_autotuning_configs([config], pipelines, num_warps=8))
-            elif config.kwargs["PACKED_SCHEDULE"]:
-                # More epilogue warps relieve FP32 register pressure when the down projection adds bias.
-                configs.extend(pipeline_autotuning_configs([config], ("flattened",), num_warps=8))
-
-    for config in configs:
-        config.kwargs["COMPUTE_MODE"] = "dot"
-
-    scalar = narrow_scalar_autotuning_configs(
-        block_ms=(1, 2, 4),
-        block_ns=(8, 16, 32),
-        WARP_SPEC=False,
-        PACKED_SCHEDULE=False,
-        SWAP_AB=False,
-        PIPELINE="k_loop",
-        GROUP_SIZE_M=1,
-        A_MEMORY_MODE="pointer",
-        B_MEMORY_MODE="pointer",
-        PROGRAMS_PER_SM=8,
-    )
-
-    for config in scalar:
-        config.pre_hook = grouped_pre_hook
-
-    return int_scale_mode_configs(configs) + scalar
-
-
 @bayesian_autotune(
     # the MX weight-only grouped kernel's space minus dot_scaled (the scaled MMA takes float formats only)
-    _int_grouped_configs(),
+    int_grouped_configs(),
     # the width and the scale group decide which tiles fit and compile: part of the key
     ["N", "K", "tokens_per_expert_bit_length", "GATE", "INT_BITS", "SCALE_GROUP_K", "SIMULATE_UNFUSED"],
     n_trials=100,
@@ -1994,7 +1628,7 @@ def int_weight_only_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -2194,68 +1828,8 @@ def int_weight_only_matmul_grouped_kernel(
         )
 
 
-def _full_precision_grouped_configs():
-    """The grouped dot grid, plus on sm_100 the output-tile pipelines, 256-row tiles, and swapped token tiles: weight
-    rows on the tcgen05 M side and a 16-128-row token tile on N, for experts holding a few dozen rows
-    (``grouped_swap_scope_pruner``)."""
-    configs = _grouped_dot_configs()
-
-    for config in configs:
-        config.kwargs["PIPELINE"] = "k_loop"
-        config.kwargs["SWAP_AB"] = False
-
-    if is_sm10x():
-        seeds = [
-            c
-            for c in configs
-            if c.kwargs["WARP_SPEC"]
-            and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
-            and c.kwargs["BLOCK_SIZE_M"] == 128
-            and c.kwargs["BLOCK_SIZE_K"] == 64
-            and c.num_stages == 4
-            and (c.kwargs["BLOCK_SIZE_N"], c.num_warps) in ((128, 8), (256, 4))
-        ]
-        configs.extend(pipeline_autotuning_configs(seeds, ("tile_loop", "flattened")))
-        # 256-row tiles: two M=128 MMAs per CTA read each weight tile once for an expert's ~192-256 rows, where
-        # two 128-row tiles fetch it twice (DeepSeek-V4 gate|up + GLU, B200: 2238 vs 2460us). The packed schedule
-        # is built for BM=128 only.
-        configs.extend(
-            triton.Config(
-                dict(
-                    BLOCK_SIZE_M=256,
-                    BLOCK_SIZE_N=bn,
-                    BLOCK_SIZE_K=64,
-                    WARP_SPEC=True,
-                    GROUP_SIZE_M=g,
-                    PACKED_SCHEDULE=False,
-                    A_MEMORY_MODE="host_descriptor",
-                    B_MEMORY_MODE="host_descriptor",
-                    PIPELINE="k_loop",
-                    SWAP_AB=False,
-                ),
-                num_warps=w,
-                num_stages=st,
-                pre_hook=grouped_pre_hook,
-            )
-            for bn in (64, 128)
-            for g in (1, 8)
-            for w in (4, 8)
-            for st in (3, 4)
-        )
-        configs.extend(
-            clone_config(c, SWAP_AB=True)
-            for c in list(configs)
-            if c.kwargs["BLOCK_SIZE_M"] in (16, 32, 64, 128)
-            and c.kwargs["BLOCK_SIZE_N"] == 128
-            and c.kwargs["PIPELINE"] == "k_loop"
-            and not c.kwargs["SWAP_AB"]
-        )
-
-    return configs
-
-
 @bayesian_autotune(
-    _full_precision_grouped_configs(),
+    full_precision_grouped_configs(),
     # GATE keys the gate|up arm separately (its dot is 2*BN wide, a different tile optimum).
     ["N", "K", "tokens_per_expert_bit_length", "GATE"],
     n_trials=100,
@@ -2319,7 +1893,7 @@ def full_precision_matmul_grouped_kernel(
     # descriptor modes (host-built TMA / in-kernel tensormap) load weight tiles via the
     # descriptor and run the swapped (weights-in-M) loop; "pointer" is the natural loop.
     B_MEMORY_MODE: tl.constexpr = "pointer",
-    # weight rows on the MMA's M side and the token tile on N (see _full_precision_grouped_configs)
+    # weight rows on the MMA's M side and the token tile on N (see full_precision_grouped_configs)
     SWAP_AB: tl.constexpr = False,
     WARP_SPEC: tl.constexpr = False,
     PIPELINE: tl.constexpr = "k_loop",
@@ -2363,7 +1937,7 @@ def full_precision_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -2500,44 +2074,8 @@ def full_precision_matmul_grouped_kernel(
         )
 
 
-def _block_fp8_weight_only_grouped_configs():
-    configs = _grouped_dot_configs()
-    for config in configs:
-        config.kwargs.update(SWAP_AB=False, PIPELINE="k_loop")
-    # Decode tiles with the weight rows on the MMA's M side: an expert holding a row or two leaves most of a
-    # 16-row token tile empty (B200, E128 H=I=6144 top-4 gate|up T=64: 1477 -> 1360 us; Qwen3-30B-A3B T=8
-    # 37.1 -> 34.9 us). The INT grouped kernel measured slower swapped (its rows-major decode costs more).
-    configs.extend(
-        clone_config(c, SWAP_AB=True)
-        for c in list(configs)
-        if c.kwargs["BLOCK_SIZE_M"] <= 32
-        and c.kwargs["BLOCK_SIZE_N"] in (64, 128)
-        and c.kwargs["BLOCK_SIZE_K"] in (128, 256)
-    )
-    # Stage decoded weights on the MMA lhs and overlap consecutive output tiles.
-    if is_sm10x():
-        for packed in (False, True):
-            seed = triton.Config(
-                dict(
-                    BLOCK_SIZE_M=128,
-                    BLOCK_SIZE_N=64,
-                    BLOCK_SIZE_K=256,
-                    WARP_SPEC=True,
-                    PACKED_SCHEDULE=packed,
-                    SWAP_AB=True,
-                    A_MEMORY_MODE="host_descriptor",
-                    B_MEMORY_MODE="host_descriptor",
-                ),
-                num_warps=8,
-                num_stages=2,
-                pre_hook=grouped_pre_hook,
-            )
-            configs.extend(pipeline_autotuning_configs([seed], ("tile_loop", "flattened")))
-    return block_fp8_scale_mode_configs(configs)
-
-
 @bayesian_autotune(
-    _block_fp8_weight_only_grouped_configs(),
+    block_fp8_weight_only_grouped_configs(),
     # GATE keys the gate|up arm separately (its dot is 2*BN wide, a different tile optimum).
     ["N", "K", "tokens_per_expert_bit_length", "GATE", "BLOCK_N", "BLOCK_K", "GATE_SCALES"],
     n_trials=100,
@@ -2643,7 +2181,7 @@ def block_fp8_weight_only_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -3655,7 +3193,7 @@ def block_fp8_weight_only_matmul_grouped(
     num_experts, _, N = expert_weight_shape(B, gate)
     S = routed_rows(A, gather_idx, scatter_idx, expert_start, num_experts)
     # DeepSeek-V3 experts, B200, graph: in-loop wins at 256-1024 rows per expert, staging at 2048
-    if _dequantizes_offline(block_fp8_weight_only_matmul_grouped, S, num_experts, N, K, gate, str(A.dtype)):
+    if _dequantizes_offline(block_fp8_weight_only_matmul_grouped, S, num_experts, N, K, gate, A.dtype):
         weights = dequant_block_fp8_weight(
             B,
             Bs,
@@ -3786,7 +3324,7 @@ def mx_weight_only_matmul_grouped(
         and b_global_scale is None
         and a_global_scale is None
         and A.dtype != torch.float32
-        and _dequantizes_offline(mx_weight_only_matmul_grouped, S, num_experts, N, K, gate, str(A.dtype), str(B.dtype))
+        and _dequantizes_offline(mx_weight_only_matmul_grouped, S, num_experts, N, K, gate, A.dtype, B.dtype)
     ):
         weights = dequant_mx_weight(B, Bs, A.dtype, expert_start=expert_start)
         return full_precision_matmul_grouped(
@@ -3916,7 +3454,7 @@ def int_weight_only_matmul_grouped(
         and a_pre_quant_scale is None
         and a_scale is None
         and b_scale2 is None
-        and _dequantizes_offline(int_weight_only_matmul_grouped, S, num_experts, N, K, bits, gate, str(A.dtype))
+        and _dequantizes_offline(int_weight_only_matmul_grouped, S, num_experts, N, K, bits, gate, A.dtype)
     ):
         return full_precision_matmul_grouped(
             A,

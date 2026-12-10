@@ -33,8 +33,8 @@ from utils import internals, make_weights, TEST_DEVICE  # type: ignore
 
 bayesian_autotune = internals.bayesian.bayesian_autotune
 is_sm10x = internals.compat.is_sm10x
-block_within_dim_pruner = internals.pruners.block_within_dim_pruner
-mx_config_pruner = internals.pruners.mx_config_pruner
+block_within_dim_pruner = internals.pruning.shared.block_within_dim_pruner
+mx_config_pruner = internals.pruning.shared.mx_config_pruner
 gemm_cold_banks = internals.timing.gemm_cold_banks
 routed_banks = internals.timing.routed_banks
 active_experts = internals.timing.active_experts
