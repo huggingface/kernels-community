@@ -13,7 +13,6 @@
 # limitations under the License.
 
 
-import os
 import contextlib
 import functools
 from typing import List
@@ -41,9 +40,7 @@ from .compat import (
     NVFP4_SCALE_GROUP_K,
     narrow_dot_autotuning_configs,
     narrow_scalar_autotuning_configs,
-    split_k_autotuning_configs,
     persistent_program_count,
-    pipeline_autotuning_configs,
     block_fp8_scale_mode_configs,
     int_scale_mode_configs,
     FP8_MAX,
@@ -53,7 +50,6 @@ from .descriptors import (
     can_back_descriptor,
     maybe_descriptor,
     rebind_bd_descriptors,
-    rebind_mx_descriptors,
     rebind_tiled_descriptors,
     weight_descriptor,
 )
@@ -77,6 +73,7 @@ from .formats import (
     INT_WEIGHT_DTYPES,
 )
 from .autotune.timing import gemm_cold_banks
+from .scheduling import specialize_tile_loop
 from .swizzle import swizzle_mx_scales, swizzled_scale_descriptor
 from .quant import (
     MX_ACT_QUANT,
@@ -129,49 +126,58 @@ from .loading.tiles import (
     swizzle_offsets,
 )
 from .epilogue import acc_finalize, acc_init, add_bias, bias_strides, gemm_epilogue, store_masked, store_masked_oriented
-from .pruners import (
+from .pruning.shared import (
     PATH_ANCHOR_AXES,
     block_fp8_scale_mode_pruner,
-    group_size_m_pruner,
-    persistent_tmem_pruner,
-    fp8_dot_warp_pruner,
-    fp4_act_gate_warp_spec_pruner,
-    fp4_activation_unpack_pruner,
-    gate_stacked_tmem_trap_pruner,
-    block_dynamic_2d_warp_spec_pruner,
-    block_dynamic_mma_width_pruner,
     block_within_dim_pruner,
     compose_pruners,
     descriptor_support_pruner,
-    descriptor_needs_prequant_pruner,
-    matched_memory_modes_pruner,
-    mx_2d_swap_scope_pruner,
-    mx_2d_dot_scope_pruner,
-    native_mma_m_pruner,
+    exact_memory_pruner,
+    fp8_dot_smem,
+    fp8_dot_warp_pruner,
+    gate_stacked_tmem_trap_pruner,
+    int_scale_group_tile_pruner,
     mx_config_pruner,
-    scalar_max_m_pruner,
     smem_pruner,
-    swap_decode_scope_pruner,
-    swap_max_m_pruner,
-    k_slices_pruner,
     swizzled_out_bm_pruner,
     swizzled_scale_config_pruner,
     warp_spec_compile_guard_pruner,
     warp_spec_memory_mode_pruner,
-    mx_auxiliary_pruner,
+    weight_only_grouped_tmem,
+)
+from .pruning.dense import (
+    BLOCK_FP8_SPLIT_K_MAX_BLOCK_M,
+    DENSE_GROUP_SIZES_M,
+    SPLIT_K_MAX_BLOCK_N,
+    SPLIT_K_VALUES,
+    block_dynamic_2d_configs,
+    block_dynamic_2d_smem,
+    block_dynamic_2d_warp_spec_pruner,
+    block_dynamic_mma_width_pruner,
     block_m_cap_pruner,
+    descriptor_needs_prequant_pruner,
+    fp4_act_gate_warp_spec_pruner,
+    fp4_activation_unpack_pruner,
+    fp8_dot_tmem,
+    group_size_m_pruner,
     int_2d_warp_spec_pruner,
     int_split_k_pruner,
-    scalar_block_m_pruner,
-    int_scale_group_tile_pruner,
-    nvfp4_requant_warps_pruner,
-    exact_memory_pruner,
-    block_dynamic_2d_smem,
-    fp8_dot_smem,
-    fp8_dot_tmem,
+    k_slices_pruner,
+    matched_memory_modes_pruner,
+    mx_2d_dot_scope_pruner,
+    mx_2d_swap_scope_pruner,
+    mx_auxiliary_pruner,
     mx_dynamic_2d_smem,
+    mx_matmul_configs,
+    native_mma_m_pruner,
+    nvfp4_requant_warps_pruner,
+    persistent_tmem_pruner,
+    scalar_block_m_pruner,
+    scalar_max_m_pruner,
+    swap_decode_scope_pruner,
+    swap_max_m_pruner,
+    tensor_2d_configs,
     weight_only_2d_smem,
-    weight_only_grouped_tmem,
 )
 
 # The 2D-grid kernels' L2-locality swizzle depth is derived per-tile inside
@@ -179,11 +185,6 @@ from .pruners import (
 
 # the largest M tile of the quantized 2D kernels; the activations they derive are padded to it
 MATMUL_A_ROW_MULTIPLE = 128
-
-# ``GROUP_SIZE_M`` depths the dense tiles are tuned over: ``None`` is ``swizzle_offsets``'s 512KB rule. A fixed rule
-# cannot follow the shape (fresh 100-trial tunes, B200, bf16 M=8192: N=8192 K=29568 crowns 16 at 1.07x the rule,
-# N=16384 K=16384 crowns 16/32 at 1.04-1.08x), and depths below 16 never won a dense prefill shape.
-DENSE_GROUP_SIZES_M = (None, 16, 32, 64)
 
 
 def _padded_rows(M: int) -> int:
@@ -222,62 +223,15 @@ def _dense_2d_grid(M: int, N: int, device_index: int):
 # H=6144 b128), as the inline arm pays a per-tile fp32 amax+div.
 
 
-SPLIT_K_VALUES = (2, 4, 8)
 # block FP8 splits K up to batch-sized M: a narrow layer (N=2048) gives 16-32 output tiles at M=64-256, a fraction of
 # the SMs (2048x6144 at M=64, B200, CUDA graph: 14.3 -> 11.5 us at split 8). Its split tiles reach BM=64.
 BLOCK_FP8_SPLIT_K_MAX_M = 256
-BLOCK_FP8_SPLIT_K_MAX_BLOCK_M = 64
 # the narrowest block FP8 split-K tile (BM and BN): the arrival counters are sized for its tile grid
 BLOCK_FP8_SPLIT_K_MIN_BLOCK = 16
-# the widest split-K N tile: the split-K partials buffers are sized for the tile grid at this width
-SPLIT_K_MAX_BLOCK_N = 64
 # the narrowest MX split-K N tile: mx_dynamic_matmul sizes its arrival counters for the tile grid at this width
 MX_SPLIT_K_MIN_BLOCK_N = 32
 # the widest MX split-K N tile: the partials are sized for the tile grid at this width
 MX_SPLIT_K_MAX_BLOCK_N = 256
-
-
-def _pipeline_seeds(configs):
-    """The unswapped warp-specialized host-TMA prefill tiles (BM >= 64) the output-tile pipelines expand."""
-    return [
-        c
-        for c in configs
-        if c.kwargs.get("WARP_SPEC")
-        and c.kwargs.get("BLOCK_SIZE_M", 0) >= 64
-        and not c.kwargs.get("SWAP_AB")
-        and c.kwargs.get("A_MEMORY_MODE") == c.kwargs.get("B_MEMORY_MODE") == "host_descriptor"
-    ]
-
-
-def _block_dynamic_2d_configs():
-    """The k_loop grid, plus its warp-specialized host-TMA prefill tiles over the output-tile
-    pipelines (persistent, WS across tiles: one tile's epilogue overlaps the next tile's MMA)."""
-    configs = get_accelerator_autotuning_configs(
-        group_sizes_m=DENSE_GROUP_SIZES_M,
-        warp_spec=True,
-        tune_block_m=True,
-        tune_block_n=True,
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=rebind_bd_descriptors,
-    )
-    for c in configs:
-        c.kwargs["SPLIT_K"] = 1
-    # decode and small-batch tiles split along K: a narrow N leaves most SMs idle on a deep K (DeepSeek-V3 kv_a,
-    # N=576, runs 9 programs), and under one program per SM a single program streams too little of the weight to
-    # saturate HBM (the partials buffer is sized for the widest split tile)
-    decode = [
-        c
-        for c in configs
-        if c.kwargs["BLOCK_SIZE_M"] <= BLOCK_FP8_SPLIT_K_MAX_BLOCK_M
-        and not c.kwargs["WARP_SPEC"]
-        and c.kwargs["BLOCK_SIZE_N"] <= SPLIT_K_MAX_BLOCK_N
-    ]
-    return (
-        configs
-        + pipeline_autotuning_configs(_pipeline_seeds(configs), ("tile_loop", "flattened"))
-        + split_k_autotuning_configs(SPLIT_K_VALUES, decode)
-    )
 
 
 @bayesian_autotune(
@@ -294,7 +248,7 @@ def _block_dynamic_2d_configs():
     #    pointer arm's K-major rhs): wins wide-N compute prefill, feeding the big tiles the pointer
     #    arm cannot. WS is load-bearing here: the per-iteration transpose races without it.
     # Emitting both axes lets the tuner route per regime. Verdicts B200 (sm_100) — re-chart on H100.
-    _block_dynamic_2d_configs(),
+    block_dynamic_2d_configs(),
     # m_bit_length (log2 M bucket) keys the M tile, mirroring mx_dynamic_matmul_kernel; GATE keys the
     # gate|up arm separately (its stacked dot is 2*BN wide, a distinct config space). block_n/block_k
     # (the launch-pinned quant block) gate descriptor-box legality and the K tile — two checkpoints
@@ -420,10 +374,10 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
         tile_end,
         tile_step,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-            M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, block_k, GATE=GATE, tile_id=tile_id, GROUP_SIZE_M=GROUP_SIZE_M
+            M, N, tile_id, BLOCK_SIZE_M, BLOCK_SIZE_N, block_k, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
         )
         # Scale pointers index off AFFINE row/col offsets + a bounds mask; the %-wrapped forms
         # (offs_am/offs_bn from swizzle_offsets) drive ONLY the pointer arm's operand tiles
@@ -609,29 +563,11 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
         gdc_launch_dependents()
 
 
-def _tensor_2d_configs():
-    """The k_loop grid, plus its warp-specialized host-TMA prefill tiles over the output-tile pipelines (persistent,
-    WS across tiles: one tile's epilogue overlaps the next tile's MMA), as in the block-dynamic 2D grid."""
-    configs = get_accelerator_autotuning_configs(
-        group_sizes_m=DENSE_GROUP_SIZES_M,
-        tune_block_nk=True,
-        warp_spec=True,
-        tune_block_m=True,
-        swap_ab=True,
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=rebind_tiled_descriptors,
-    )
-    for c in configs:
-        c.kwargs["PIPELINE"] = "k_loop"
-    return configs + pipeline_autotuning_configs(_pipeline_seeds(configs), ("tile_loop", "flattened"))
-
-
 @bayesian_autotune(
     # tune_block_m mirrors the block-dynamic kernel (adaptive BM=128 cost it 17% at prefill), and
     # so do the two memory regimes: pointer loads for decode / short K, host-TMA on both operands
     # to feed the big prefill tiles. The K tile is free here (no scale block pins it).
-    _tensor_2d_configs(),
+    tensor_2d_configs(),
     # GATE keys the gate|up arm separately (its stacked dot is 2*BN wide, a distinct config space).
     ["N", "K", "m_bit_length", "GATE"],
     n_trials=100,
@@ -722,10 +658,10 @@ def w8a8_tensor_dynamic_fp8_matmul_kernel(
         tile_end,
         tile_step,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-            M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, tile_id=tile_id, GROUP_SIZE_M=GROUP_SIZE_M
+            M, N, tile_id, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
         )
         a_descriptor = operand_tile_descriptor(
             ADescriptor, A, M, K, stride_a_m, stride_a_k, BLOCK_SIZE_M, BLOCK_SIZE_K, A_MEMORY_MODE
@@ -945,7 +881,7 @@ def w8a8_block_static_fp8_matmul_kernel(
     n_width: tl.constexpr = 2 * BLOCK_SIZE_N if GATE else BLOCK_SIZE_N
     n_rows = 2 * N if GATE else N
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-        M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, block_k, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
+        M, N, None, BLOCK_SIZE_M, BLOCK_SIZE_N, block_k, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
     )
     a_descriptor = operand_tile_descriptor(
         ADescriptor, A, M, K, stride_a_m, stride_a_k, BLOCK_SIZE_M, block_k, A_MEMORY_MODE
@@ -1118,44 +1054,6 @@ def split_k_workspace(device: torch.device, partials_numel: int, counters_numel:
     return pair
 
 
-def _mx_matmul_configs():
-    """The MX 2D tuning grid, plus split-K decode tiles."""
-    configs = get_accelerator_autotuning_configs(
-        group_sizes_m=DENSE_GROUP_SIZES_M,
-        mx=True,
-        tune_block_nk=True,
-        compute_modes=("dot_scaled", "dot", "scalar"),
-        tune_block_m=True,
-        swap_ab=True,
-        # host-TMA on both operands, tuner-picked vs pointers (measured +14-17pp: mxfp8
-        # 54->71%, W4A8 50->67% via mixed A=ptr/B=desc, W4A4 +14%). Mixed A/B modes KEPT
-        # (unlike dense bd): A=pointer + B=descriptor wins the mid-M band.
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=rebind_mx_descriptors,
-        # WS tuner axis: dot_scaled + WS + TMA compiles + wins at prefill (1918 -> ~1995 @M=4k);
-        # warp_spec_compile_guard_pruner keeps it to num_warps%4==0, BM>=64.
-        warp_spec=True,
-    )
-    for c in configs:
-        c.kwargs["SPLIT_K"] = 1
-    # the single-token scalar reduce, split along K: its BM=1 GEVM leaves most SMs idle on a deep K
-    scalar = [
-        c
-        for c in configs
-        if c.kwargs["COMPUTE_MODE"] == "scalar"
-        and c.kwargs["BLOCK_SIZE_M"] == 1
-        and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "pointer"
-        and not c.kwargs["SWAP_AB"]
-        and not c.kwargs["WARP_SPEC"]
-        and c.kwargs["BLOCK_SIZE_N"] in (32, 64)
-        and c.kwargs["BLOCK_SIZE_K"] in (256, 512)
-        and c.num_warps in (2, 4, 8)
-        and c.num_stages in (2, 3, 5)
-    ]
-    return configs + split_k_autotuning_configs(SPLIT_K_VALUES, scalar)
-
-
 @bayesian_autotune(
     # tune_block_m: BLOCK_SIZE_M becomes a config axis, so the tuner sizes the M tile
     # per workload — small at decode, large at prefill.
@@ -1166,7 +1064,7 @@ def _mx_matmul_configs():
     # arm (dot_scaled has no sub-M=128 E4M3 form; scalar is unpack-bound: 60-142µs vs swap's
     # 22-50µs on the GLM attn shape, 2026-08-05). UE8M0 formats keep swap OFF: an 18-cell
     # forced-swap sweep (cudagraph, M3+dsv4 decode) showed swap losing there (M3 attn −38%).
-    _mx_matmul_configs(),
+    mx_matmul_configs(),
     # the MXFP4/MXFP8 split keys itself — the tuner appends every tensor arg's dtype to
     # its cache key (memory and disk);
     # m_bit_length (log2 M bucket) keys the M tile — the winner keeps shifting with M well past the
@@ -1321,6 +1219,7 @@ def mx_dynamic_matmul_kernel(
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
         M,
         N,
+        None,
         BLOCK_SIZE_M,
         BLOCK_SIZE_N,
         BLOCK_SIZE_K,
@@ -1614,7 +1513,15 @@ def mx_weight_only_matmul_2d_kernel(
     SCALE_COLS: tl.constexpr = BLOCK_SIZE_K // SCALE_GROUP_K
     offs_kb = tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE)
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-        M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WEIGHT_VALUES_PER_BYTE, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
+        M,
+        N,
+        None,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        BLOCK_SIZE_K,
+        WEIGHT_VALUES_PER_BYTE,
+        GATE=GATE,
+        GROUP_SIZE_M=GROUP_SIZE_M,
     )
     # Only the weight scale is needed (bf16 acts carry no scale). Build it N-clamped + UNMASKED
     # (bs_mask=None): valid columns (offs_bn_lin < N) read their real scale; the tail reads a clamped
@@ -2159,7 +2066,7 @@ def block_fp8_weight_only_matmul_2d_kernel(
         gdc_wait()
     n_width: tl.constexpr = 2 * BLOCK_SIZE_N if GATE else BLOCK_SIZE_N
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-        M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
+        M, N, None, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
     )
     a_ptrs = operand_tile_ptrs(A, offs_am, offs_k, stride_a_m, stride_a_k, A_MEMORY_MODE, True)
     b_ptrs = matmul_weight_ptrs(B, offs_bn, offs_k, stride_b_n, stride_b_k, B_MEMORY_MODE, SWAP_AB)
@@ -2328,7 +2235,7 @@ def full_precision_matmul_2d_kernel(
         gdc_wait()
     n_width: tl.constexpr = 2 * BLOCK_SIZE_N if GATE else BLOCK_SIZE_N
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-        M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
+        M, N, None, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
     )
     a_ptrs = operand_tile_ptrs(A, offs_am, offs_k, stride_a_m, stride_a_k, A_MEMORY_MODE, True)
     b_ptrs = matmul_weight_ptrs(B, offs_bn, offs_k, stride_b_n, stride_b_k, B_MEMORY_MODE, SWAP_AB)
@@ -2621,7 +2528,7 @@ def w8a8_block_static_fp8_matmul(
     A_q, _ = maybe_act_quant(
         A.view(M, K),
         lambda x: ((x.to(torch.float32) / As).clamp(-FP8_MAX, FP8_MAX).to(FP8_DTYPE), As),
-        w8a8_block_static_fp8_matmul.paths.choose((N, K, M.bit_length(), gate, str(A.dtype))) == "offline_quant",
+        w8a8_block_static_fp8_matmul.paths.choose((N, K, M.bit_length(), gate, A.dtype)) == "offline_quant",
     )
     # Host-TMA descriptors over (M, K)/(N, K); placeholder boxes re-bound per config by
     # rebind_bd_descriptors. Read only by the descriptor configs the tuner picks for wide-N
@@ -2920,7 +2827,7 @@ def mx_dynamic_matmul(
     else:
         offline = (
             mx_dynamic_matmul.paths.choose(
-                (N, K, M.bit_length(), activation_format, str(B.dtype), str(Bs.dtype), gate, str(A.dtype)),
+                (N, K, M.bit_length(), activation_format, B.dtype, Bs.dtype, gate, A.dtype),
                 offered=("inline_quant", "offline_quant"),
             )
             == "offline_quant"
@@ -3098,7 +3005,7 @@ def full_precision_matmul_2d(
         and not simulate_unfused
         and output_dtype in (None, A.dtype)
         and (bias is None or bias.dtype == A.dtype)
-        and full_precision_matmul_2d.paths.choose((N, K, M.bit_length(), bias is None, str(A.dtype))) == "cublas"
+        and full_precision_matmul_2d.paths.choose((N, K, M.bit_length(), bias is None, A.dtype)) == "cublas"
     ):
         return _cublas_linear(A, B, bias)
     C = A.new_empty(A.shape[:-1] + (gate_out_cols(N, gate, act_fn),), dtype=output_dtype)
@@ -3278,7 +3185,7 @@ def block_fp8_weight_only_matmul_2d(
 
     # Prefill can instead dequantize the weight once (into cuBLAS when there is no GLU to fuse); the path tuner
     # times both per M bucket.
-    if block_fp8_weight_only_matmul_2d.paths.choose((N, K, M.bit_length(), gate, str(A.dtype))) == "offline_dequant":
+    if block_fp8_weight_only_matmul_2d.paths.choose((N, K, M.bit_length(), gate, A.dtype)) == "offline_dequant":
         weights = dequant_block_fp8_weight(B, Bs, A.dtype, gate=gate)
         # no GLU to fuse (ungated, or the raw gate|up output): cuBLAS over the dequantized rows
         if (not gate or act_fn is None) and output_dtype in (None, A.dtype) and (bias is None or bias.dtype == A.dtype):
@@ -3570,12 +3477,6 @@ def _scaled_mm_2d(
     )
 
 
-def _smm_reject(reason):
-    if os.environ.get("FINEGRAINED_SCALED_MM_DEBUG"):
-        print(f"[scaled_mm route] rejected: {reason}", flush=True)
-    return None
-
-
 def _torch_scaled_mm_2d_tensor_wise(A, B, As, Bs, activation_format, out_dtype, paths, activation_scale_ub=None):
     """The scaled_mm route for the K-constant FP8 scales, or ``None`` to take the Triton ops.
 
@@ -3586,40 +3487,30 @@ def _torch_scaled_mm_2d_tensor_wise(A, B, As, Bs, activation_format, out_dtype, 
       arm runs, or handed in pre-quantized (``RowWise``).
     Where it is valid, ``paths`` (the op's path tuner) decides between it and the Triton kernel.
     """
-    if os.environ.get("FINEGRAINED_DISABLE_SCALED_MM"):
-        return _smm_reject("env-disabled")
-    if not is_sm10x():
-        return _smm_reject("not-sm10x")
-    if not (hasattr(torch.nn.functional, "scaled_mm") and hasattr(torch.nn.functional, "ScalingType")):
-        return _smm_reject("no-F.scaled_mm")
-    if activation_format not in (None, "fp8"):
-        return _smm_reject("activation_format")
-    if out_dtype is not torch.bfloat16:
-        return _smm_reject("out-dtype")
+    if not is_sm10x() or activation_format not in (None, "fp8") or out_dtype is not torch.bfloat16:
+        return None
     K = A.shape[-1]
     M = A.numel() // K
     rowwise = is_rowwise(B, Bs)
     if rowwise:
-        if As is not None and As.numel() != M:
-            return _smm_reject("static activation scale on row-wise weights")
+        if As is not None and As.numel() != M:  # a static activation scale on row-wise weights
+            return None
     elif As is None or As.numel() != 1:
-        return _smm_reject("not-static-per-tensor")
+        return None
+    # a UE8M0 container's scalar is an exponent, which TensorWise would read as a multiplier
     if (As is not None and As.dtype is not torch.float32) or Bs.dtype is not torch.float32:
-        # a UE8M0 container's scalar is an EXPONENT, which TensorWise would read as a multiplier
-        return _smm_reject("non-fp32 scale")
-    if K % 16 or B.shape[0] % 16:
-        return _smm_reject("shape")
-    if B.stride(-1) != 1 or (B.storage_offset() * B.element_size()) % 16:
-        return _smm_reject("weight-layout")
-    if paths.choose((B.shape[0], K, M.bit_length(), rowwise, str(A.dtype))) != "cublas":
-        return _smm_reject("tuned to Triton")
+        return None
+    if K % 16 or B.shape[0] % 16 or B.stride(-1) != 1 or (B.storage_offset() * B.element_size()) % 16:
+        return None
+    if paths.choose((B.shape[0], K, M.bit_length(), rowwise, A.dtype)) != "cublas":
+        return None
     if rowwise:
         Aq, As, _, _ = tensor_wide_act_operands(A.reshape(M, K), As, activation_scale_ub=activation_scale_ub)
     else:
         As = As.reshape(-1).float()
         Aq = A.reshape(M, K) if A.dtype == FP8_DTYPE else quantize_rows_static(A.reshape(M, K), As)
     if (Aq.storage_offset() * Aq.element_size()) % 16:
-        return _smm_reject("activation-alignment")
+        return None
     out = _scaled_mm_2d(Aq, As.contiguous(), B, Bs.contiguous(), None, None, "fp8")
     return out.reshape(*A.shape[:-1], B.shape[0])
 
@@ -3635,41 +3526,17 @@ def _torch_scaled_mm_2d_block(A, B, Bs, block_size, out_dtype, paths):
       swizzled group-32 slots, the weight's ``128 x 128`` grid expands to one row per weight row), bit-identical;
       DeepSeek-V4 qkv prefill (B200, M=8192 N=12288 K=4096) GEMM 489 -> 288 us. Blackwell has no cuBLAS fp32-scale
       block GEMM."""
-
-    if os.environ.get("FINEGRAINED_DISABLE_SCALED_MM"):
-        return _smm_reject("env-disabled")
-
-    if not (is_sm10x() or is_sm90()):
-        return _smm_reject("arch")
-
-    if not (hasattr(torch.nn.functional, "scaled_mm") and hasattr(torch.nn.functional, "ScalingType")):
-        return _smm_reject("no-F.scaled_mm")
-
+    if not (is_sm10x() or is_sm90()) or list(block_size) != [128, 128] or out_dtype is not torch.bfloat16:
+        return None
     bs_u8 = ue8m0_as_uint8(Bs)
-
     if is_sm10x() and bs_u8.dtype != torch.uint8:
-        return _smm_reject("fp32 block scale")  # not a power of two: no MX form
-
-    if list(block_size) != [128, 128]:
-        return _smm_reject("block")
-
-    if out_dtype is not torch.bfloat16:
-        return _smm_reject("out-dtype")
-
+        return None  # not a power of two: no MX form
     N, K = B.shape
     M = A.numel() // K
-
-    if K % 128 or N % 128:
-        return _smm_reject("shape")
-
-    if B.stride(-1) != 1:
-        return _smm_reject("weight-layout")
-
-    if is_sm90() and M < 16:
-        return _smm_reject("rows")
-
-    if paths.choose((N, K, M.bit_length(), str(A.dtype))) != "cublas":
-        return _smm_reject("tuned to Triton")
+    if K % 128 or N % 128 or B.stride(-1) != 1 or (is_sm90() and M < 16):
+        return None
+    if paths.choose((N, K, M.bit_length(), A.dtype)) != "cublas":
+        return None
 
     if is_sm90():
         Aq, As = fp8_act_quant_block_dynamic(A.reshape(M, K), 128)
@@ -3699,40 +3566,36 @@ def _torch_scaled_mm_2d(A, B, As, Bs, activation_format, a_global_scale, b_globa
     where ``paths`` (the op's path tuner) measured it faster: plain ungated GEMM, quantized activations in
     the WEIGHT's fmt, SWIZZLE_32_4_4 weight scales (Blackwell scaled_mm rejects row-major
     outright), bf16 out, eager, no grad."""
-    if os.environ.get("FINEGRAINED_DISABLE_SCALED_MM"):
-        return _smm_reject("env-disabled")
     if not is_sm10x():
-        return _smm_reject("not-sm10x")
-    if not (hasattr(torch.nn.functional, "scaled_mm") and hasattr(torch.nn.functional, "ScalingType")):
-        return _smm_reject("no-F.scaled_mm")
+        return None
     fmt = weight_format(B, Bs)
     if fmt not in ("mxfp8", "nvfp4") or activation_format == "bf16":
-        return _smm_reject("format/activation_format")
+        return None
     if (a_global_scale is not None and a_global_scale.numel() > 1) or (
         b_global_scale is not None and b_global_scale.numel() > 1
     ):
         # scaled_mm's second level is one TensorWise value per operand, so a gate|up stack whose
         # halves carry their own global has no form here — the Triton kernels fold it by column
-        return _smm_reject("multi-valued global")
+        return None
     # None follows the weights; resolve it before comparing (the bench and the integrations pass it)
     if resolve_activation_format(activation_format, B, Bs) != fmt:
-        return _smm_reject("format-mismatch-after-resolve")
+        return None
     if Bs.ndim != 5:  # affine (row-major) scales: scaled_mm rejects them on Blackwell
-        return _smm_reject("affine-Bs")
+        return None
     if out_dtype is not torch.bfloat16:
-        return _smm_reject("out-dtype")
+        return None
     M = A.numel() // A.shape[-1]
     group = 32 if fmt == "mxfp8" else 16
     K = A.shape[-1] if As is None else (A.shape[-1] * (2 if fmt == "nvfp4" else 1))
     if K % group or B.shape[0] % 16:
-        return _smm_reject("shape")
+        return None
     if As is not None and As.ndim != 5:
-        return _smm_reject("affine-As")  # pre-quantized activations must arrive with swizzled scales too
+        return None  # pre-quantized activations must arrive with swizzled scales too
     if (
-        paths.choose((B.shape[0], K, M.bit_length(), fmt, As is None, str(A.dtype)), offered=("triton", "cublas"))
+        paths.choose((B.shape[0], K, M.bit_length(), fmt, As is None, A.dtype), offered=("triton", "cublas"))
         != "cublas"
     ):
-        return _smm_reject("tuned to Triton")
+        return None
     if fmt == "mxfp8":
         Aq = A.reshape(M, K) if As is not None else None
         if Aq is None:

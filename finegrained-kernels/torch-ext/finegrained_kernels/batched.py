@@ -34,14 +34,13 @@ from .compat import (
     compile_time_only_triton_wrap,
     device_context,
     get_accelerator_autotuning_configs,
-    clone_config,
     narrow_scalar_autotuning_configs,
     tl_dtype,
     pdl_launch_kwargs,
     block_fp8_scale_mode_configs,
     int_scale_mode_configs,
 )
-from .descriptors import batched_weight_descriptor, rebind_batched_mx_bs_descriptor, rebind_batched_weight_descriptor
+from .descriptors import batched_weight_descriptor, rebind_batched_mx_bs_descriptor, with_weight_stream
 from .formats import (
     block_fp8_weight_scale_grid,
     validate_quantization_args,
@@ -104,29 +103,31 @@ from .loading.tiles import (
     weight_tile_ptrs,
 )
 from .epilogue import acc_init, bias_strides, gemm_epilogue
-from .pruners import (
+from .pruning.shared import (
     PATH_ANCHOR_AXES,
-    block_fp8_scale_mode_pruner,
-    fp8_dot_warp_pruner,
-    dot_scaled_staging_pruner,
     block_fits_dim_pruner,
+    block_fp8_scale_mode_pruner,
     block_within_dim_pruner,
     compose_pruners,
     descriptor_support_pruner,
-    gate_tile_cap_pruner,
+    exact_memory_pruner,
+    fp8_dot_warp_pruner,
+    int_scale_group_tile_pruner,
     mx_config_pruner,
     require_moe_dims_aligned,
-    scale_subblock_pruner,
-    single_row_tile_pruner,
     smem_pruner,
     swizzled_scale_config_pruner,
-    weight_only_swap_scope_pruner,
-    int_scale_group_tile_pruner,
-    exact_memory_pruner,
+    weight_only_grouped_tmem,
+)
+from .pruning.batched import (
+    dot_scaled_staging_pruner,
+    gate_tile_cap_pruner,
     int_weight_only_batched_smem,
     mx_batched_smem,
+    scale_subblock_pruner,
+    single_row_tile_pruner,
     tensor_batched_smem,
-    weight_only_grouped_tmem,
+    weight_only_swap_scope_pruner,
 )
 
 
@@ -174,22 +175,6 @@ def expert_setup(
     if ADVANCE_BS:
         Bs = Bs + expert_id * stride_bs_e
     return batch_id, pid_n, expert_id, A, B, C, Bs, in_row, out_row
-
-
-def with_weight_stream(configs):
-    """Cross the weight-stream axis into a batched kernel's configs: ``B_MEMORY_MODE`` pointer or a
-    host TMA descriptor over the expert stack (``batched_weight_descriptor``), the box re-bound per
-    config after the config's own pre_hook."""
-
-    def stream(config, mode):
-        def pre_hook(nargs, own=config.pre_hook):
-            if own is not None:
-                own(nargs)
-            rebind_batched_weight_descriptor(nargs)
-
-        return clone_config(config, pre_hook=pre_hook, B_MEMORY_MODE=mode)
-
-    return [stream(config, mode) for config in configs for mode in ("pointer", "host_descriptor")]
 
 
 @triton.jit

@@ -15,7 +15,7 @@
 """``FINEGRAINED_AUTOTUNE_CONFIG``: the one runtime control over both tuners.
 
 Its value is a mode name (``fast``), inline JSON, or a path to a JSON file. JSON keys are the
-tuners' options (documented in the README); ``"mode"`` there applies a preset whose keys explicit ones override.
+tuners' options (documented in DEVELOPMENT.md); ``"mode"`` there applies a preset whose keys explicit ones override.
 
 The tuners read this when each kernel or function is decorated, i.e. when the package is imported.
 """
@@ -42,6 +42,9 @@ KEYS = {
     "force": dict,
     "cache_dir": str,
 }
+
+# keys with no per-decorator default (the others default in the tuners' arguments)
+DEFAULTS = {"tracebacks": False, "lock_timeout": 1800.0, "compile_workers": 0, "force": {}}
 
 MODES = {
     # one measured config, no search phases: correctness runs, not performance
@@ -73,4 +76,4 @@ def load_autotune_config() -> dict:
     unknown = set(config) - set(KEYS)
     if unknown:
         raise ValueError(f'{ENV_VAR} has unknown keys {sorted(unknown)}; expected a subset of {sorted(KEYS)} or "mode"')
-    return {key: KEYS[key](value) for key, value in config.items()}
+    return {**DEFAULTS, **{key: KEYS[key](value) for key, value in config.items()}}

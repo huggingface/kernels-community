@@ -14,6 +14,8 @@
 
 import math
 
+import functools
+
 import torch
 import triton
 
@@ -112,22 +114,22 @@ def is_preswizzled_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     return weight.dtype in (torch.float8_e4m3fn, torch.int8) and scale.ndim in (5, 6) and scale.element_size() == 1
 
 
-_IS_MX: dict = {}
-
-
 def is_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     """Any microscaled weight/scale pair — MXFP8 (``float8_e4m3fn`` values), MXFP4
     (``int8``, two E2M1 codes/byte), both UE8M0 group-32, or NVFP4 (packed E2M1 + E4M3
     group-16); also an already-swizzled MX scale (``is_preswizzled_mx``). The dispatchers route
-    on this into the ``mx_*`` kernels; the op picks the format from the dtypes. Eager calls memoize
+    on this into the ``mx_*`` kernels; the op picks the format from the dtypes. Eager calls cache
     the answer per dtypes and shapes: dispatch asks it several times per launch, ~1.5us each."""
     if scale is None or torch.compiler.is_compiling():
         return _is_mx(weight, scale)
-    key = (weight.dtype, weight.shape, scale.dtype, scale.shape)
-    answer = _IS_MX.get(key)
-    if answer is None:
-        answer = _IS_MX[key] = _is_mx(weight, scale)
-    return answer
+    return _is_mx_cached(weight.dtype, weight.shape, scale.dtype, scale.shape)
+
+
+@functools.cache
+def _is_mx_cached(weight_dtype, weight_shape, scale_dtype, scale_shape) -> bool:
+    """``_is_mx`` by dtypes and shapes, all it reads."""
+    meta = functools.partial(torch.empty, device="meta")
+    return _is_mx(meta(weight_shape, dtype=weight_dtype), meta(scale_shape, dtype=scale_dtype))
 
 
 def _is_mx(weight: torch.Tensor, scale: torch.Tensor) -> bool:
