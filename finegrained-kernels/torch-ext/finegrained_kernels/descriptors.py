@@ -21,6 +21,8 @@ argument is a dead placeholder."""
 import torch
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from .compat import clone_config
+
 
 def rebind_operand_box(nargs, mode_key, desc_key, rows, cols):
     """Set one operand's host-TMA box to ``[rows, cols]`` in place — MUST mutate (a rebind never
@@ -52,31 +54,24 @@ def can_back_descriptor(t: torch.Tensor | None) -> bool:
     return not any(offset * t.element_size() % 16 for offset in offsets)
 
 
-_WEIGHT_DESCRIPTORS = "_finegrained_descriptors"
-_MISSING = object()
-
-
 def weight_descriptor(t: torch.Tensor, box: list[int], owner: torch.Tensor | None = None) -> TensorDescriptor | None:
-    """``maybe_descriptor`` for a weight, memoized on the tensor ``t`` views (``t`` itself when it is no view):
-    eager decode is host-bound and rebuilding the same descriptor every launch costs ~7us. The entry keys on the
-    address, shape, strides and dtype it encodes, so a weight moved or reloaded in place rebuilds. Its descriptor
-    reads a storage alias with no ``_base`` link back to the weight, so the cache holds no reference cycle and
-    dies with the weight. Fake tensors (torch.compile) and tensor subclasses take the uncached path; the per-config
-    ``rebind_*`` hooks still set the box before every launch. A dtype reinterpret (``int8`` packed E2M1 read as
-    ``uint8``) does not chain ``_base`` back to the weight, so callers holding one pass the weight as ``owner``."""
+    """``maybe_descriptor`` for a weight, cached on the weight (``owner``, default: the tensor ``t`` views): rebuilding
+    it costs ~7us per launch on host-bound eager decode.
+
+    - Keyed on address, shape, strides and dtype: a weight moved or reloaded in place rebuilds.
+    - The descriptor reads a storage alias, so the cache holds no reference cycle and dies with the weight.
+    - Fake tensors (torch.compile) and tensor subclasses are not cached.
+    - A dtype reinterpret (packed E2M1 ``int8`` read as ``uint8``) has no ``_base``: pass the weight as ``owner``."""
     if owner is None:
         owner = t._base if t._base is not None else t
     if type(owner) not in (torch.Tensor, torch.nn.Parameter) or torch.compiler.is_compiling():
         return maybe_descriptor(t, box)
     key = (t.data_ptr(), t.shape, t.stride(), t.dtype, tuple(box))
-    cache = owner.__dict__.get(_WEIGHT_DESCRIPTORS)
-    if cache is None:
-        cache = owner.__dict__[_WEIGHT_DESCRIPTORS] = {}
-    desc = cache.get(key, _MISSING)
-    if desc is _MISSING:
+    cache = owner.__dict__.setdefault("_finegrained_descriptors", {})
+    if key not in cache:  # None (no descriptor) is cached too
         alias = t.new_empty(0).set_(t.untyped_storage(), t.storage_offset(), t.shape, t.stride())
-        desc = cache[key] = maybe_descriptor(alias, box)
-    return desc
+        cache[key] = maybe_descriptor(alias, box)
+    return cache[key]
 
 
 def rebind_bd_descriptors(nargs):
@@ -165,6 +160,22 @@ def rebind_batched_weight_descriptor(nargs):
         (2 if nargs.get("GATE") else 1) * nargs["BLOCK_SIZE_N"],
         nargs["BLOCK_SIZE_K"] // weight_values_per_element(nargs),
     )
+
+
+def with_weight_stream(configs):
+    """Cross the weight-stream axis into a batched kernel's configs: ``B_MEMORY_MODE`` pointer or a
+    host TMA descriptor over the expert stack (``batched_weight_descriptor``), the box re-bound per
+    config after the config's own pre_hook."""
+
+    def stream(config, mode):
+        def pre_hook(nargs, own=config.pre_hook):
+            if own is not None:
+                own(nargs)
+            rebind_batched_weight_descriptor(nargs)
+
+        return clone_config(config, pre_hook=pre_hook, B_MEMORY_MODE=mode)
+
+    return [stream(config, mode) for config in configs for mode in ("pointer", "host_descriptor")]
 
 
 def rebind_grouped_weight_descriptor(nargs):

@@ -76,16 +76,16 @@ from .compat import (
 )
 from .descriptors import maybe_descriptor, rebind_dgrad_descriptors, rebind_dgrad_grouped_descriptors, weight_descriptor
 from .matmul import matmul_2d
-from .pruners import (
+from .pruning.shared import (
     PATH_ANCHOR_AXES,
     block_within_dim_pruner,
+    compose_pruners,
     config_filter,
     descriptor_support_pruner,
-    dgrad_grouped_warps_pruner,
-    compose_pruners,
     smem_pruner,
     warp_spec_compile_guard_pruner,
 )
+from .pruning.grouped import dgrad_grouped_warps_pruner
 from .formats import global_scale_stride, normalize_global_scale, ue8m0_as_uint8
 from .quant import e2m1_cols_to_bf16, e2m1_cols_to_f32
 from .loading.scales import decode_group_scale
