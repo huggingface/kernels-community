@@ -75,15 +75,6 @@ def pdl_launch_kwargs() -> dict:
     return {"PDL": True, "launch_pdl": True} if decode_pdl() else {"PDL": False}
 
 
-# The scaled_grouped_mm scaling enums the torch MoE baseline hands its scale operands. Older
-# torch has neither them nor the op, and only that one baseline reads them, so a missing pair is
-# ``None`` here and the baseline refuses on it rather than the whole package failing to import.
-try:
-    from torch.nn.functional import ScalingType, SwizzleType
-except ImportError:
-    ScalingType = SwizzleType = None
-
-
 # ── Format constants ──────────────────────────────────────────────────────────
 
 # FP8 (E4M3) is the main format for weights and activations;
