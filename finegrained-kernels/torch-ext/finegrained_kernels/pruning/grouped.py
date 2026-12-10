@@ -559,7 +559,7 @@ def raw_activation_pointer_pruner():
     A pre-quantized ``A`` keeps the full grid, unchanged — which is what the grouped prefill
     now hands it (``quantize_routed_rows_per_expert`` lays the routed rows out quantized once
     the row count pays for the copy), so the raw arm is reached below that regime, or above it
-    when ``FINEGRAINED_FORCE_GATHER`` holds the gather. The BN fence is load-bearing there."""
+    when ``expand_regime`` keeps the gather. The BN fence is load-bearing there."""
 
     def ok(c, args):
         a = args.get("A")
