@@ -91,25 +91,27 @@ from .loading.tiles import (
     weight_tile_ptrs,
 )
 from .epilogue import acc_init, bias_strides, gemm_epilogue
-from .pruners import (
+from .pruning.shared import (
     PATH_ANCHOR_AXES,
-    fp8_dot_warp_pruner,
-    dot_scaled_staging_pruner,
     block_fits_dim_pruner,
     block_within_dim_pruner,
     compose_pruners,
     descriptor_support_pruner,
-    gate_tile_cap_pruner,
+    exact_memory_pruner,
+    fp8_dot_warp_pruner,
     mx_config_pruner,
     require_moe_dims_aligned,
-    scale_subblock_pruner,
-    single_row_tile_pruner,
     smem_pruner,
     swizzled_scale_config_pruner,
-    weight_only_swap_scope_pruner,
-    exact_memory_pruner,
+)
+from .pruning.batched import (
+    dot_scaled_staging_pruner,
+    gate_tile_cap_pruner,
     mx_batched_smem,
+    scale_subblock_pruner,
+    single_row_tile_pruner,
     tensor_batched_smem,
+    weight_only_swap_scope_pruner,
 )
 
 

@@ -38,9 +38,7 @@ from .compat import (
     pdl_launch_kwargs,
     tl_dtype,
     NVFP4_SCALE_GROUP_K,
-    split_k_autotuning_configs,
     persistent_program_count,
-    pipeline_autotuning_configs,
     FP8_MAX,
     is_triton_greater_or_equal,
 )
@@ -48,7 +46,6 @@ from .descriptors import (
     can_back_descriptor,
     maybe_descriptor,
     rebind_bd_descriptors,
-    rebind_mx_descriptors,
     rebind_tiled_descriptors,
     weight_descriptor,
 )
@@ -112,42 +109,51 @@ from .loading.tiles import (
     swizzle_offsets,
 )
 from .epilogue import acc_finalize, acc_init, add_bias, bias_strides, gemm_epilogue, store_masked, store_masked_oriented
-from .pruners import (
+from .pruning.shared import (
     PATH_ANCHOR_AXES,
-    group_size_m_pruner,
-    persistent_tmem_pruner,
-    fp8_dot_warp_pruner,
-    fp4_act_gate_warp_spec_pruner,
-    fp4_activation_unpack_pruner,
-    gate_stacked_tmem_trap_pruner,
-    block_dynamic_2d_warp_spec_pruner,
-    block_dynamic_mma_width_pruner,
     block_within_dim_pruner,
     compose_pruners,
     descriptor_support_pruner,
-    descriptor_needs_prequant_pruner,
-    matched_memory_modes_pruner,
-    mx_2d_swap_scope_pruner,
-    mx_2d_dot_scope_pruner,
-    native_mma_m_pruner,
+    exact_memory_pruner,
+    fp8_dot_smem,
+    fp8_dot_warp_pruner,
+    gate_stacked_tmem_trap_pruner,
     mx_config_pruner,
-    scalar_max_m_pruner,
     smem_pruner,
-    swap_decode_scope_pruner,
-    swap_max_m_pruner,
-    k_slices_pruner,
     swizzled_out_bm_pruner,
     swizzled_scale_config_pruner,
     warp_spec_compile_guard_pruner,
     warp_spec_memory_mode_pruner,
-    mx_auxiliary_pruner,
-    int_split_k_pruner,
-    nvfp4_requant_warps_pruner,
-    exact_memory_pruner,
+)
+from .pruning.dense import (
+    BLOCK_FP8_SPLIT_K_MAX_BLOCK_M,
+    DENSE_GROUP_SIZES_M,
+    SPLIT_K_MAX_BLOCK_N,
+    SPLIT_K_VALUES,
+    block_dynamic_2d_configs,
     block_dynamic_2d_smem,
-    fp8_dot_smem,
+    block_dynamic_2d_warp_spec_pruner,
+    block_dynamic_mma_width_pruner,
+    descriptor_needs_prequant_pruner,
+    fp4_act_gate_warp_spec_pruner,
+    fp4_activation_unpack_pruner,
     fp8_dot_tmem,
+    group_size_m_pruner,
+    int_split_k_pruner,
+    k_slices_pruner,
+    matched_memory_modes_pruner,
+    mx_2d_dot_scope_pruner,
+    mx_2d_swap_scope_pruner,
+    mx_auxiliary_pruner,
     mx_dynamic_2d_smem,
+    mx_matmul_configs,
+    native_mma_m_pruner,
+    nvfp4_requant_warps_pruner,
+    persistent_tmem_pruner,
+    scalar_max_m_pruner,
+    swap_decode_scope_pruner,
+    swap_max_m_pruner,
+    tensor_2d_configs,
 )
 
 # The 2D-grid kernels' L2-locality swizzle depth is derived per-tile inside
@@ -155,11 +161,6 @@ from .pruners import (
 
 # the largest M tile of the quantized 2D kernels; the activations they derive are padded to it
 MATMUL_A_ROW_MULTIPLE = 128
-
-# ``GROUP_SIZE_M`` depths the dense tiles are tuned over: ``None`` is ``swizzle_offsets``'s 512KB rule. A fixed rule
-# cannot follow the shape (fresh 100-trial tunes, B200, bf16 M=8192: N=8192 K=29568 crowns 16 at 1.07x the rule,
-# N=16384 K=16384 crowns 16/32 at 1.04-1.08x), and depths below 16 never won a dense prefill shape.
-DENSE_GROUP_SIZES_M = (None, 16, 32, 64)
 
 
 def _padded_rows(M: int) -> int:
@@ -198,62 +199,15 @@ def _dense_2d_grid(M: int, N: int, device_index: int):
 # H=6144 b128), as the inline arm pays a per-tile fp32 amax+div.
 
 
-SPLIT_K_VALUES = (2, 4, 8)
 # block FP8 splits K up to batch-sized M: a narrow layer (N=2048) gives 16-32 output tiles at M=64-256, a fraction of
 # the SMs (2048x6144 at M=64, B200, CUDA graph: 14.3 -> 11.5 us at split 8). Its split tiles reach BM=64.
 BLOCK_FP8_SPLIT_K_MAX_M = 256
-BLOCK_FP8_SPLIT_K_MAX_BLOCK_M = 64
 # the narrowest block FP8 split-K tile (BM and BN): the arrival counters are sized for its tile grid
 BLOCK_FP8_SPLIT_K_MIN_BLOCK = 16
-# the widest split-K N tile: the split-K partials buffers are sized for the tile grid at this width
-SPLIT_K_MAX_BLOCK_N = 64
 # the narrowest MX split-K N tile: mx_dynamic_matmul sizes its arrival counters for the tile grid at this width
 MX_SPLIT_K_MIN_BLOCK_N = 32
 # the widest MX split-K N tile: the partials are sized for the tile grid at this width
 MX_SPLIT_K_MAX_BLOCK_N = 256
-
-
-def _pipeline_seeds(configs):
-    """The unswapped warp-specialized host-TMA prefill tiles (BM >= 64) the output-tile pipelines expand."""
-    return [
-        c
-        for c in configs
-        if c.kwargs.get("WARP_SPEC")
-        and c.kwargs.get("BLOCK_SIZE_M", 0) >= 64
-        and not c.kwargs.get("SWAP_AB")
-        and c.kwargs.get("A_MEMORY_MODE") == c.kwargs.get("B_MEMORY_MODE") == "host_descriptor"
-    ]
-
-
-def _block_dynamic_2d_configs():
-    """The k_loop grid, plus its warp-specialized host-TMA prefill tiles over the output-tile
-    pipelines (persistent, WS across tiles: one tile's epilogue overlaps the next tile's MMA)."""
-    configs = get_accelerator_autotuning_configs(
-        group_sizes_m=DENSE_GROUP_SIZES_M,
-        warp_spec=True,
-        tune_block_m=True,
-        tune_block_n=True,
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=rebind_bd_descriptors,
-    )
-    for c in configs:
-        c.kwargs["SPLIT_K"] = 1
-    # decode and small-batch tiles split along K: a narrow N leaves most SMs idle on a deep K (DeepSeek-V3 kv_a,
-    # N=576, runs 9 programs), and under one program per SM a single program streams too little of the weight to
-    # saturate HBM (the partials buffer is sized for the widest split tile)
-    decode = [
-        c
-        for c in configs
-        if c.kwargs["BLOCK_SIZE_M"] <= BLOCK_FP8_SPLIT_K_MAX_BLOCK_M
-        and not c.kwargs["WARP_SPEC"]
-        and c.kwargs["BLOCK_SIZE_N"] <= SPLIT_K_MAX_BLOCK_N
-    ]
-    return (
-        configs
-        + pipeline_autotuning_configs(_pipeline_seeds(configs), ("tile_loop", "flattened"))
-        + split_k_autotuning_configs(SPLIT_K_VALUES, decode)
-    )
 
 
 @bayesian_autotune(
@@ -270,7 +224,7 @@ def _block_dynamic_2d_configs():
     #    pointer arm's K-major rhs): wins wide-N compute prefill, feeding the big tiles the pointer
     #    arm cannot. WS is load-bearing here: the per-iteration transpose races without it.
     # Emitting both axes lets the tuner route per regime. Verdicts B200 (sm_100) — re-chart on H100.
-    _block_dynamic_2d_configs(),
+    block_dynamic_2d_configs(),
     # m_bit_length (log2 M bucket) keys the M tile, mirroring mx_dynamic_matmul_kernel; GATE keys the
     # gate|up arm separately (its stacked dot is 2*BN wide, a distinct config space). block_n/block_k
     # (the launch-pinned quant block) gate descriptor-box legality and the K tile — two checkpoints
@@ -585,29 +539,11 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
         gdc_launch_dependents()
 
 
-def _tensor_2d_configs():
-    """The k_loop grid, plus its warp-specialized host-TMA prefill tiles over the output-tile pipelines (persistent,
-    WS across tiles: one tile's epilogue overlaps the next tile's MMA), as in the block-dynamic 2D grid."""
-    configs = get_accelerator_autotuning_configs(
-        group_sizes_m=DENSE_GROUP_SIZES_M,
-        tune_block_nk=True,
-        warp_spec=True,
-        tune_block_m=True,
-        swap_ab=True,
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=rebind_tiled_descriptors,
-    )
-    for c in configs:
-        c.kwargs["PIPELINE"] = "k_loop"
-    return configs + pipeline_autotuning_configs(_pipeline_seeds(configs), ("tile_loop", "flattened"))
-
-
 @bayesian_autotune(
     # tune_block_m mirrors the block-dynamic kernel (adaptive BM=128 cost it 17% at prefill), and
     # so do the two memory regimes: pointer loads for decode / short K, host-TMA on both operands
     # to feed the big prefill tiles. The K tile is free here (no scale block pins it).
-    _tensor_2d_configs(),
+    tensor_2d_configs(),
     # GATE keys the gate|up arm separately (its stacked dot is 2*BN wide, a distinct config space).
     ["N", "K", "m_bit_length", "GATE"],
     n_trials=100,
@@ -1094,44 +1030,6 @@ def split_k_workspace(device: torch.device, partials_numel: int, counters_numel:
     return pair
 
 
-def _mx_matmul_configs():
-    """The MX 2D tuning grid, plus split-K decode tiles."""
-    configs = get_accelerator_autotuning_configs(
-        group_sizes_m=DENSE_GROUP_SIZES_M,
-        mx=True,
-        tune_block_nk=True,
-        compute_modes=("dot_scaled", "dot", "scalar"),
-        tune_block_m=True,
-        swap_ab=True,
-        # host-TMA on both operands, tuner-picked vs pointers (measured +14-17pp: mxfp8
-        # 54->71%, W4A8 50->67% via mixed A=ptr/B=desc, W4A4 +14%). Mixed A/B modes KEPT
-        # (unlike dense bd): A=pointer + B=descriptor wins the mid-M band.
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=rebind_mx_descriptors,
-        # WS tuner axis: dot_scaled + WS + TMA compiles + wins at prefill (1918 -> ~1995 @M=4k);
-        # warp_spec_compile_guard_pruner keeps it to num_warps%4==0, BM>=64.
-        warp_spec=True,
-    )
-    for c in configs:
-        c.kwargs["SPLIT_K"] = 1
-    # the single-token scalar reduce, split along K: its BM=1 GEVM leaves most SMs idle on a deep K
-    scalar = [
-        c
-        for c in configs
-        if c.kwargs["COMPUTE_MODE"] == "scalar"
-        and c.kwargs["BLOCK_SIZE_M"] == 1
-        and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "pointer"
-        and not c.kwargs["SWAP_AB"]
-        and not c.kwargs["WARP_SPEC"]
-        and c.kwargs["BLOCK_SIZE_N"] in (32, 64)
-        and c.kwargs["BLOCK_SIZE_K"] in (256, 512)
-        and c.num_warps in (2, 4, 8)
-        and c.num_stages in (2, 3, 5)
-    ]
-    return configs + split_k_autotuning_configs(SPLIT_K_VALUES, scalar)
-
-
 @bayesian_autotune(
     # tune_block_m: BLOCK_SIZE_M becomes a config axis, so the tuner sizes the M tile
     # per workload — small at decode, large at prefill.
@@ -1142,7 +1040,7 @@ def _mx_matmul_configs():
     # arm (dot_scaled has no sub-M=128 E4M3 form; scalar is unpack-bound: 60-142µs vs swap's
     # 22-50µs on the GLM attn shape, 2026-08-05). UE8M0 formats keep swap OFF: an 18-cell
     # forced-swap sweep (cudagraph, M3+dsv4 decode) showed swap losing there (M3 attn −38%).
-    _mx_matmul_configs(),
+    mx_matmul_configs(),
     # the MXFP4/MXFP8 split keys itself — the tuner appends every tensor arg's dtype to
     # its cache key (memory and disk);
     # m_bit_length (log2 M bucket) keys the M tile — the winner keeps shifting with M well past the
