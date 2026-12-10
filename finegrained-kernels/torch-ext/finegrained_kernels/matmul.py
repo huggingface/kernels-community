@@ -2929,7 +2929,7 @@ def mx_dynamic_matmul(
                 output_dtype,
             )
             and mx_dynamic_matmul.paths.choose(
-                (N, K, M.bit_length(), bias is None, simulate_unfused, str(A.dtype)),
+                (N, K, M.bit_length(), bias is None, simulate_unfused, A.dtype),
                 offered=("triton", "gluon"),
             )
             == "gluon"
