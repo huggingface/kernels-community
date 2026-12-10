@@ -36,9 +36,7 @@ logger = logging.getLogger(__name__)
 class CompileFailures:
     """Mixin of ``BayesianAutotuner``: failure memo, numerics veto and failure report."""
 
-    # substrings marking a COMPILE-stage failure — the only class safe to memoize on
-    # disk (a benching/CUDA error can be transient or sticky-context contamination;
-    # persisting one would permanently fence a healthy config for this source version)
+    # compile-stage failures, the only ones stored (a run-time error can be transient)
     _COMPILE_FAILURE_MARKS = (
         "PassManager",
         "CompilationError",
@@ -77,14 +75,8 @@ class CompileFailures:
         return None
 
     def _compile_signature(self, config, meta=None) -> str | None:
-        """Hash of the compile determinants for one config: the config itself plus the
-        constexpr argument VALUES and tensor argument dtypes from this launch (both feed
-        specialization — e.g. GATE flips arms, a uint8 A packs the loads). Source/env
-        live in the memo FILE's key, not here.
-
-        ``meta`` carries the launch kwargs: every constexpr is kwarg-passed at the call
-        sites, so ``self.nargs`` (positional-only) alone would hash GATE/format flags as
-        None and collide memo entries across arms."""
+        """Hash of what one config compiles from at this launch: the config, constexpr values and tensor dtypes
+        (``meta``: the launch kwargs, which carry the constexprs). Source and env key the memo file instead."""
         nargs = {**(getattr(self, "nargs", None) or {}), **(meta or {})}
         if not nargs:
             return None
@@ -99,9 +91,7 @@ class CompileFailures:
             elif param.is_constexpr and isinstance(v, (bool, int, float, str, type(None))):
                 parts.append(f"{param.name}={v}")
             elif isinstance(v, int) and not isinstance(v, bool):
-                # non-constexpr ints feed Triton's specialization (==1 / %16 divisibility),
-                # which is (shape, config)-dependent for WS lowering failures — hashing the
-                # bucket keeps one shape's PassManager failure from fencing every shape
+                # Triton specializes ints on == 1 and % 16: one shape's failure must not fence the others
                 parts.append(f"{param.name}:i{1 if v == 1 else (16 if v % 16 == 0 else 0)}")
         return hashlib.sha256("-".join(parts).encode("utf-8")).hexdigest()
 
@@ -139,11 +129,8 @@ class CompileFailures:
             pass  # persistence is best-effort; the in-memory memo still holds
 
     def _report_bench_failures(self):
-        """After every tune, report every UNIQUE failure — a failure is never silent:
-        inf-scoring keeps the search alive, but a human must see what broke (e.g. a code
-        change that kills one compute path would otherwise silently degrade into "the other
-        path wins"). Distinct errors are deduped with a count and an example config; the
-        JSONL autotune log has per-config detail."""
+        """Log every distinct failure of the tune, with a count and an example config: scoring failures inf keeps the
+        search going, but a broken path must not hide behind a healthy one."""
         if not self._failures:
             return
         by_err = defaultdict(list)

@@ -19,7 +19,7 @@ import triton.language as tl
 from .quant import e2m1_cols_to_bf16, e2m1_cols_to_e4m3, e2m1_cols_to_f32, e2m1_to_bf16, e2m1_to_e4m3, e2m1_to_f32
 from .loading.scales import block_fp8_scaled_act, block_fp8_weight_scale_cols, decode_group_scale
 from .loading.tiles import load_weight_block_fp8, load_weight_plain
-from .compat import compile_time_only_triton_wrap, device_context, is_nvidia, is_sm10x
+from .compat import compile_time_only_triton_wrap, device_context, is_sm10x, nvidia_target
 from .formats import int_weight_bits
 from .ptx import (
     add_mul_x2,
@@ -241,8 +241,6 @@ def mx_weight_only_scalar_swapped(
     return acc + tl.reshape(tl.sum(grp * decode_group_scale(w_scale), axis=1), (1, ROWS_W))
 
 
-# ptx.py's inline asm needs an NVIDIA target; elsewhere plain Triton
-_PTX = tl.constexpr(is_nvidia())
 # Keep architecture-specific integer fast paths on the measured sm_10x target.
 SM10X = tl.constexpr(is_sm10x())
 
@@ -313,7 +311,7 @@ def int_words_to_offset(
     once as ``int_dequant`` rounds it: unpacked lanes would leave the multiply to scalar ``mul.bf16``. Output-rows
     ``[R, C]`` -> ``[R, (32 // BITS) C]`` (``K_MAJOR``: ``[R, C]`` -> ``[(32 // BITS) R, C]``), natural K order."""
     MAGIC: tl.constexpr = 0x64006400 if FP16 or BITS == 8 else 0x43004300
-    if _PTX and BITS == 8:
+    if nvidia_target() and BITS == 8:
         # Keep both byte pairs with their word before orienting the MMA tile.
         lo, hi = int8_bytes_to_f16_lanes(w)
         pairs = tl.join(lo, hi)
@@ -329,15 +327,15 @@ def int_words_to_offset(
         pairs = int_word_pairs(w, BITS, K_MAJOR)
     if zero_words is not None:
         zero_words = tl.broadcast_to(zero_words[:, None, :] if K_MAJOR else zero_words[:, :, None], pairs.shape)
-    if zero_words is not None and not _PTX:
+    if zero_words is not None and not nvidia_target():
         pairs += zero_words
     if not WHOLE_WORD:
         pairs = pairs | MAGIC
-    if zero_words is not None and _PTX and scale_words is not None:
+    if zero_words is not None and nvidia_target() and scale_words is not None:
         # (pair - (OFFSET + z)) * s: the exact difference, then the product's one rounding
         scale_words = tl.broadcast_to(scale_words[:, None, :] if K_MAJOR else scale_words[:, :, None], pairs.shape)
         pairs = add_mul_x2(pairs, zero_words, scale_words, FP16 or BITS == 8)
-    elif zero_words is not None and _PTX:
+    elif zero_words is not None and nvidia_target():
         pairs = add_x2(pairs, zero_words, FP16 or BITS == 8)  # pair - (OFFSET + z), exact
     ODT: tl.constexpr = tl.float16 if FP16 or BITS == 8 else tl.bfloat16
     return _orient_values(_pair_halves(pairs, ODT), w, 32 // BITS, K_MAJOR)
@@ -388,7 +386,7 @@ def int_zero_words(
     copies into both lanes (bf16 ``0xC300 | z``, fp16 ``0xE400 | z``); elsewhere the lift ``2 ** BITS - z`` in both
     lanes."""
     z = w_zero.to(tl.uint32)
-    if _PTX:
+    if nvidia_target():
         lane = (z | (0xC300 if BITS < 8 and not FP16 else 0xE400)).to(tl.uint16)
     else:
         lane = ((1 << BITS) - z) * 0x00010001
@@ -477,7 +475,7 @@ def word_group_dot(a, w, GROUPS: tl.constexpr):
     time (``e4m3_word_products``, ``e2m1_e4m3_word_products``); off NVIDIA, value by value in fp32."""
     R: tl.constexpr = w.shape[0]
     BK: tl.constexpr = a.numel
-    if _PTX:
+    if nvidia_target():
         a_words = bytes_to_words(tl.reshape(a, (1, BK)))
         w_words = bytes_to_words(w)
         if w.dtype == tl.uint8:
@@ -586,7 +584,7 @@ def int_dequant_tile(
     groups: ``w_scale`` and ``w_zero`` (``None``: symmetric, zero point ``2 ** (BITS - 1)``) are
     ``[N, BK // SCALE_GROUP_K]``; ``w_scale`` ``None`` leaves the exact ``q - z`` for the accumulator to scale.
     Rows-major INT4 into E4M3 takes the table lookup (``int4_e4m3_tile``)."""
-    if _PTX and BITS == 4 and OUT_DTYPE == tl.float8e4nv and ROWS_MAJOR:
+    if nvidia_target() and BITS == 4 and OUT_DTYPE == tl.float8e4nv and ROWS_MAJOR:
         out = int4_e4m3_tile(w, w_scale, w_zero, SCALE_GROUP_K, divisor)
     else:
         out = int_offset_dequant_tile(
@@ -631,18 +629,18 @@ def int_offset_dequant_tile(
     # 2 ** (BITS - 1) in the packed add an explicit one takes: subtracted per unpacked value it costs a scalar op each
     # (Qwen3 GPTQ INT4 swapped gate|up T=64: 102 -> 61 us). The pair-split tiles keep the scalar subtract, which
     # measured faster there (unswapped tile scale: 71 vs 83 us).
-    SYM_ZERO: tl.constexpr = _PTX and w_zero is None and BITS < 8 and ROWS_MAJOR and WHOLE_WORD
+    SYM_ZERO: tl.constexpr = nvidia_target() and w_zero is None and BITS < 8 and ROWS_MAJOR and WHOLE_WORD
     # what int_words_to_offset leaves on top of q - z
     if w_zero is None and not SYM_ZERO:
         ZERO: tl.constexpr = OFFSET + (1 << (BITS - 1))
-    elif _PTX:
+    elif nvidia_target():
         ZERO: tl.constexpr = 0.0
     else:
         ZERO: tl.constexpr = OFFSET + (1 << BITS)
     WPG: tl.constexpr = SCALE_GROUP_K // VPW  # words per scale group
     # a zero-point tile already in the scale's dtype takes its scale inside int_words_to_offset's packed asm
     PACKED_SCALE: tl.constexpr = (
-        _PTX
+        nvidia_target()
         and (w_zero is not None or SYM_ZERO)
         and divisor is None
         and BITS < 8
@@ -930,7 +928,7 @@ def int_weight_only_scalar(
     zero = 8388608.0 + (1 << (BITS - 1)) if w_zero is None else (w_zero.to(tl.float32) + 8388608.0)[:, :, None]
     # q - zero is exact, its product with a bf16/fp16 scale exact in fp32: one rounding, in the scale dtype
     wt = (v - zero) * w_scale.to(tl.float32)[:, :, None]
-    if _PTX and w_scale.dtype == tl.bfloat16 and a.dtype == tl.bfloat16:
+    if nvidia_target() and w_scale.dtype == tl.bfloat16 and a.dtype == tl.bfloat16:
         wt = round_f32_to_bf16_f32(wt)
     else:
         wt = wt.to(w_scale.dtype).to(a.dtype).to(tl.float32)
@@ -984,7 +982,7 @@ def int_weight_only_compute(
             rhs = int8_words_to_int8(w, not ROWS_MAJOR)
             if ROWS_MAJOR:
                 rhs = tl.trans(rhs)
-        elif _PTX and BITS == 4 and a.dtype == tl.float8e4nv and ROWS_MAJOR:
+        elif nvidia_target() and BITS == 4 and a.dtype == tl.float8e4nv and ROWS_MAJOR:
             # below the tcgen05 M the fp8 dot is a 16-bit mma.sync: hand it fp16 operands (exact E4M3 values)
             rhs = int4_e4m3_tile(w, w_scale, w_zero, TILE_GROUP, weight_global, F16=True)
             a = a.to(tl.float16)

@@ -107,29 +107,24 @@ def offset_int8_to_bf16_lanes(w):
     )
 
 
-# Nibbles 0-3 of a word index table entries 0-7 ($3, $4) and 8-15 ($5, $6) by two prmt; the high nibble bit picks
-# between them through a byte mask from a sign-replicating prmt (selector 8: replicate the sign of 0x80; 4: zero).
-_NIBBLE_LOOKUP_HALF = (
-    "and.b32 s, {f}, 0x7777; prmt.b32 lo, $3, $4, s; prmt.b32 hi, $5, $6, s; "
-    "and.b32 t, {f}, 0x8888; shr.b32 t, t, 1; add.u32 t, t, 0x4444; prmt.b32 m, sgn, zero, t; "
-    "lop3.b32 {out}, hi, lo, m, 0xE4; "
-)
-_NIBBLE_LOOKUP = tl.constexpr(
-    "{ .reg .b32 s, t, lo, hi, m, f, a, b, sgn, zero; mov.b32 sgn, 0x80; mov.b32 zero, 0; "
-    + _NIBBLE_LOOKUP_HALF.format(f="$2", out="a")
-    + "shr.b32 f, $2, 16; "
-    + _NIBBLE_LOOKUP_HALF.format(f="f", out="b")
-    + "prmt.b32 $0, a, b, 0x5140; prmt.b32 $1, a, b, 0x7362; }"
-)
-
-
 @triton.jit
 def nibbles_to_table_bytes(w, t0, t1, t2, t3):
     """Each of a word's eight nibbles replaced by its entry of a 16-byte table (``t0`` entries 0-3, ..., ``t3`` 12-15,
     byte ``i`` of word ``j`` entry ``4j + i``): two words, the bytes of nibbles ``(0, 4, 1, 5)`` and ``(2, 6, 3, 7)``,
     which for the kernels' interleaved INT4 words (``int_word_pairs``) are K offsets 0-3 and 4-7."""
+    # Nibbles 0-3 of a word index table entries 0-7 ($3, $4) and 8-15 ($5, $6) by two prmt; the high nibble bit picks
+    # between them through a byte mask from a sign-replicating prmt (selector 8: replicate the sign of 0x80; 4: zero).
+    # The same lookup runs on the low half-word of $2 into a, then on its high half-word (f) into b.
     return tl.inline_asm_elementwise(
-        _NIBBLE_LOOKUP,
+        "{ .reg .b32 s, t, lo, hi, m, f, a, b, sgn, zero; mov.b32 sgn, 0x80; mov.b32 zero, 0; "
+        "and.b32 s, $2, 0x7777; prmt.b32 lo, $3, $4, s; prmt.b32 hi, $5, $6, s; "
+        "and.b32 t, $2, 0x8888; shr.b32 t, t, 1; add.u32 t, t, 0x4444; prmt.b32 m, sgn, zero, t; "
+        "lop3.b32 a, hi, lo, m, 0xE4; "
+        "shr.b32 f, $2, 16; "
+        "and.b32 s, f, 0x7777; prmt.b32 lo, $3, $4, s; prmt.b32 hi, $5, $6, s; "
+        "and.b32 t, f, 0x8888; shr.b32 t, t, 1; add.u32 t, t, 0x4444; prmt.b32 m, sgn, zero, t; "
+        "lop3.b32 b, hi, lo, m, 0xE4; "
+        "prmt.b32 $0, a, b, 0x5140; prmt.b32 $1, a, b, 0x7362; }",
         "=r,=r,r,r,r,r,r",
         [w, t0, t1, t2, t3],
         dtype=(tl.uint32, tl.uint32),
@@ -275,7 +270,8 @@ def e2m1x2_to_e4m3x2(packed):
     )
 
 
-def _int_word_dot_asm(rows: int, bits: int, fp16: bool = False) -> str:
+@triton.constexpr_function
+def int_word_dot_asm(rows, bits, fp16):
     """Pair-unpack interleaved 2/4/8-bit words, dequantize in bf16/fp16, then FMA into each token row's fp32 sum.
     Operands: row sums, word, packed zero/scale, then ``16 // bits`` activation pairs per row."""
     w, z, sc = rows, rows + 1, rows + 2
@@ -304,28 +300,20 @@ def _int_word_dot_asm(rows: int, bits: int, fp16: bool = False) -> str:
     return "\n".join(lines)
 
 
-# BF16 supports widths (2, 4), FP16 (2, 4, 8), each with token-row counts (1, 2, 4).
-_INT_WORD_DOT_ASMS = tl.constexpr(
-    tuple(
-        _int_word_dot_asm(rows, bits, fp16)
-        for fp16 in (False, True)
-        for bits in ((2, 4, 8) if fp16 else (2, 4))
-        for rows in (1, 2, 4)
-    )
-)
-_INT_WORD_DOT_CONSTRAINTS = tl.constexpr(
-    tuple(",".join(["=r"] * rows + ["r"] * (3 + (16 // bits) * rows)) for bits in (2, 4, 8) for rows in (1, 2, 4))
-)
+@triton.constexpr_function
+def int_word_dot_constraints(rows, bits):
+    """``int_word_dot_asm``'s constraints: ``rows`` fp32 sums out; the word, zero, scale and activation pairs in."""
+    return ",".join(["=r"] * rows + ["r"] * (3 + (16 // bits) * rows))
 
 
 @triton.jit
 def int_words_fma_rows(operands, BITS: tl.constexpr, BM: tl.constexpr, FP16: tl.constexpr):
-    """``_int_word_dot_asm`` over ``operands`` = (words, packed zeros, packed scales, then each of the ``BM`` token
-    rows' ``16 // BITS`` activation pairs): ``BM`` words of fp32 bits, each row's sum over the word's values."""
-    IDX: tl.constexpr = (0 if BITS == 2 else (3 if BITS == 4 else 6)) + (0 if BM == 1 else (1 if BM == 2 else 2))
+    """``int_word_dot_asm`` over ``operands`` = (words, packed zeros, packed scales, then each of the ``BM`` token
+    rows' ``16 // BITS`` activation pairs): ``BM`` words of fp32 bits, each row's sum over the word's values. BF16 takes
+    2/4-bit words, FP16 2/4/8-bit."""
     return tl.inline_asm_elementwise(
-        _INT_WORD_DOT_ASMS[IDX + (6 if FP16 else 0)],
-        _INT_WORD_DOT_CONSTRAINTS[IDX],
+        int_word_dot_asm(BM, BITS, FP16),
+        int_word_dot_constraints(BM, BITS),
         operands,
         dtype=(tl.uint32,) * BM,
         is_pure=True,

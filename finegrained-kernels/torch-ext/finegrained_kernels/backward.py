@@ -79,23 +79,22 @@ from .compat import (
 )
 from .descriptors import maybe_descriptor, rebind_dgrad_descriptors, rebind_dgrad_grouped_descriptors, weight_descriptor
 from . import batched, grouped, matmul, moe
-from .matmul import DENSE_GROUP_SIZES_M, SPLIT_K_VALUES, split_k_reduce, split_k_workspace
-from .pruners import (
+from .matmul import split_k_reduce, split_k_workspace
+from .pruning.shared import (
     PATH_ANCHOR_AXES,
     block_within_dim_pruner,
+    compose_pruners,
     config_filter,
     descriptor_support_pruner,
-    dgrad_grouped_warps_pruner,
-    compose_pruners,
     group_size_m_pruner,
-    k_slices_pruner,
-    swap_max_m_pruner,
     int_split_k_pruner,
+    k_slices_pruner,
     smem_pruner,
+    swap_max_m_pruner,
     warp_spec_compile_guard_pruner,
-    warp_spec_small_act_box_pruner,
-    dgrad_subtile_pruner,
 )
+from .pruning.dense import DENSE_GROUP_SIZES_M, SPLIT_K_VALUES
+from .pruning.grouped import dgrad_grouped_warps_pruner, dgrad_subtile_pruner, warp_spec_small_act_box_pruner
 from .formats import INT_WEIGHT_DTYPES, global_scale_stride, normalize_global_scale, ue8m0_as_uint8
 from .quant import e2m1_cols_to_bf16, e2m1_cols_to_f32, e2m1_words_to_bf16
 from .loading.scales import decode_group_scale, swizzled_scale_offsets
@@ -433,7 +432,7 @@ def dgrad_matmul_2d_kernel(
 ):
     # the forward's grouped tile order with the output columns as K: a group of M-tiles shares one weight column tile,
     # and each M-tile's dY rows stay L2-hot across the K-tiles instead of re-streaming from HBM once per K-tile
-    pid_m, pid_k, _, _, _ = swizzle_offsets(M, K, BLOCK_SIZE_M, BLOCK_SIZE_K, BLOCK_SIZE_N, GROUP_SIZE_M=GROUP_SIZE_M)
+    pid_m, pid_k, _, _, _ = swizzle_offsets(M, K, None, BLOCK_SIZE_M, BLOCK_SIZE_K, BLOCK_SIZE_N, GROUP_SIZE_M=GROUP_SIZE_M)
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_k = pid_k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)

@@ -38,6 +38,7 @@ NVFP4), and every forward takes ``activation_format`` naming the block's activat
 from collections.abc import Callable
 
 import torch
+from torch.nn.functional import ScalingType, SwizzleType
 import torch.nn.functional as F
 import triton
 import triton.language as tl
@@ -51,8 +52,6 @@ from .compat import (
     FP8_DTYPE,
     MX_SCALE_GROUP_K,
     NVFP4_SCALE_GROUP_K,
-    ScalingType,
-    SwizzleType,
     compile_time_only_triton_op,
     compile_time_only_triton_wrap,
     device_context,
@@ -212,6 +211,24 @@ def weighted_reduce(
     return reduced
 
 
+def _validate_int_moe(
+    gate_up_proj, gate_up_proj_scale, down_proj, down_proj_scale, gate_up_zero, down_zero, hidden, intermediate
+):
+    """Both integer projections share a bit width, scale group size and zero-point recipe."""
+    error = "gate_up_proj and down_proj must use the same integer quantization recipe"
+    gate_up_int = gate_up_proj.dtype in INT_WEIGHT_DTYPES
+    down_int = down_proj.dtype in INT_WEIGHT_DTYPES
+    if not (gate_up_int and down_int) or gate_up_proj_scale is None or down_proj_scale is None:
+        raise ValueError(error)
+    gate_up_bits = int_weight_bits(hidden, gate_up_proj)
+    down_bits = int_weight_bits(intermediate, down_proj)
+    gate_up_groups, down_groups = gate_up_proj_scale.shape[-1], down_proj_scale.shape[-1]
+    # Per-channel recipes span each projection's own K; H and I need not match.
+    same_groups = gate_up_groups == down_groups == 1 or hidden // gate_up_groups == intermediate // down_groups
+    if gate_up_bits != down_bits or not same_groups or (gate_up_zero is None) != (down_zero is None):
+        raise ValueError(error)
+
+
 def _validate_moe(
     gate_up_proj,
     gate_up_proj_scale,
@@ -222,21 +239,12 @@ def _validate_moe(
     down_zero,
 ):
     """Both projections share a weight format, scale grouping and integer zero-point recipe."""
-    gate_up_int = gate_up_proj.dtype in INT_WEIGHT_DTYPES
-    down_int = down_proj.dtype in INT_WEIGHT_DTYPES
     hidden = down_proj.shape[-2]
     intermediate = gate_up_proj.shape[-2] // (2 if gate else 1)
-    if gate_up_int or down_int:
-        error = "gate_up_proj and down_proj must use the same integer quantization recipe"
-        if not (gate_up_int and down_int) or gate_up_proj_scale is None or down_proj_scale is None:
-            raise ValueError(error)
-        gate_up_bits = int_weight_bits(hidden, gate_up_proj)
-        down_bits = int_weight_bits(intermediate, down_proj)
-        gate_up_groups, down_groups = gate_up_proj_scale.shape[-1], down_proj_scale.shape[-1]
-        # Per-channel recipes span each projection's own K; H and I need not match.
-        same_groups = gate_up_groups == down_groups == 1 or hidden // gate_up_groups == intermediate // down_groups
-        if gate_up_bits != down_bits or not same_groups or (gate_up_zero is None) != (down_zero is None):
-            raise ValueError(error)
+    if gate_up_proj.dtype in INT_WEIGHT_DTYPES or down_proj.dtype in INT_WEIGHT_DTYPES:
+        _validate_int_moe(
+            gate_up_proj, gate_up_proj_scale, down_proj, down_proj_scale, gate_up_zero, down_zero, hidden, intermediate
+        )
         return
     gate_up_is_mx = is_mx(gate_up_proj, gate_up_proj_scale)
     if gate_up_proj_scale is None or down_proj_scale is None:
@@ -690,10 +698,10 @@ def moe_fused_grouped(
         num_experts,
         rows.bit_length(),
         tuple(gate_up_proj.shape[1:]),
-        str(gate_up_proj.dtype),
-        str(getattr(gate_up_proj_scale_inv, "dtype", None)),
+        gate_up_proj.dtype,
+        getattr(gate_up_proj_scale_inv, "dtype", None),
         activation_format,
-        str(hidden_states.dtype),
+        hidden_states.dtype,
     )
     path = moe_fused_grouped.paths.choose(key, offered)
     if path == "batched":
@@ -1160,10 +1168,6 @@ def moe_torch_grouped(
     ACTIVATION scale (which changes each call). The format is read off the dtypes (the block
     preserves them: E4M3 scale = NVFP4, uint8 = MX; packed-E2M1 weight = int8) since the blocked
     shape no longer matches the group-shape detectors."""
-    assert ScalingType is not None, (
-        "this torch has no torch.nn.functional.ScalingType — the baseline's scaled_grouped_mm "
-        "scaling enums arrived with the op itself, so an older torch cannot run it"
-    )
     assert gate_up_proj.dtype in (torch.int8, torch.float8_e4m3fn), (
         "torch grouped baseline is MX-only (packed E2M1 or E4M3 weights)"
     )
@@ -1199,7 +1203,7 @@ def moe_torch_grouped(
     f_dtype = torch.float8_e4m3fn if nvfp4 else torch.float8_e8m0fnu
     SWZ = SwizzleType.SWIZZLE_32_4_4
     BW = ScalingType.BlockWise1x16 if nvfp4 else ScalingType.BlockWise1x32
-    FP4 = getattr(torch, "float4_e2m1fn_x2", None)
+    FP4 = torch.float4_e2m1fn_x2
     E = gate_up_proj.shape[0]
     # NVFP4's tcgen05 MMA kind requires TWO-level scaling: the e4m3 per-16 block scale AND a
     # per-tensor global fp32 scale — unlike our kernels there is no "no global" form, so a

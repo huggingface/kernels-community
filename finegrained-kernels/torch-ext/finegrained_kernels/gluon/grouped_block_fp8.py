@@ -50,7 +50,7 @@ from ..formats import (
     ue8m0_as_uint8,
 )
 from ..loading.scales import decode_group_scale
-from ..pruners import require_moe_dims_aligned
+from ..pruning.shared import require_moe_dims_aligned
 from ..quant import fp8_act_quant_block_dynamic, fp8_act_quant_inline
 from ..autotune import bayesian_autotune
 from .common import (
