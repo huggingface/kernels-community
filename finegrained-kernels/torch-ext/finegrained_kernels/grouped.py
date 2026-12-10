@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import itertools
 from typing import List
 
 import torch
@@ -97,6 +98,8 @@ from .scheduling import (
     packed_schedule_buffer,
     grouped_tile_schedule,
     grouped_schedule_tile,
+    single_buffered_acc,
+    specialize_tile_loop,
 )
 from .loading.tiles import (
     load_act_block_dynamic,
@@ -426,16 +429,13 @@ def w8a8_block_dynamic_fp8_matmul_grouped_kernel(
     )
     offs_k = tl.arange(0, BLOCK_SIZE_K)
 
-    # PIPELINE != "k_loop" warp-specializes the tile loop instead of the K loop, so the next tile's loads
-    # stream while this one's MMAs run; the stacked gate|up accumulator (2*BN wide, plus dot_scaled's
-    # scales in TMEM) stays single-buffered, as in the MX kernel.
     for logical_tile_id in tl.range(
         start_pid,
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
-        disallow_acc_multi_buffer=PIPELINE != "k_loop" and (2 if GATE else 1) * BLOCK_SIZE_N > 128,
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
+        disallow_acc_multi_buffer=single_buffered_acc(PIPELINE, (2 if GATE else 1) * BLOCK_SIZE_N),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -672,8 +672,8 @@ def w8a8_block_static_fp8_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
-        disallow_acc_multi_buffer=PIPELINE != "k_loop" and (2 if GATE else 1) * BLOCK_SIZE_N > 128,
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
+        disallow_acc_multi_buffer=single_buffered_acc(PIPELINE, (2 if GATE else 1) * BLOCK_SIZE_N),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -799,29 +799,28 @@ def _tensor_grouped_configs():
         # (grouped_swap_scope_pruner), as in the INT grid. Mistral-4 FP8 static MoE: T=512 737 -> 616 us, T=256
         # 585 -> 561 us; the gate|up tile wants BK=256 (BN=128, 3 stages: a further 482 -> 473 us at T=64).
         # No warp-specialized swapped tile: they fail TritonGPU lowering (PassManager::run failed, Triton 3.9).
-        for bm in (16, 32):
-            for bn in (64, 128):
-                for bk, stages in ((128, 3), (128, 4), (256, 2), (256, 3)):
-                    for a_mode in ("pointer", "host_descriptor"):
-                        configs.append(
-                            triton.Config(
-                                dict(
-                                    BLOCK_SIZE_M=bm,
-                                    BLOCK_SIZE_N=bn,
-                                    BLOCK_SIZE_K=bk,
-                                    WARP_SPEC=False,
-                                    GROUP_SIZE_M=1,
-                                    A_MEMORY_MODE=a_mode,
-                                    B_MEMORY_MODE="host_descriptor",
-                                    PACKED_SCHEDULE=False,
-                                    PIPELINE="k_loop",
-                                    SWAP_AB=True,
-                                ),
-                                num_warps=4,
-                                num_stages=stages,
-                                pre_hook=grouped_pre_hook,
-                            )
-                        )
+        configs += [
+            triton.Config(
+                dict(
+                    BLOCK_SIZE_M=bm,
+                    BLOCK_SIZE_N=bn,
+                    BLOCK_SIZE_K=bk,
+                    WARP_SPEC=False,
+                    GROUP_SIZE_M=1,
+                    A_MEMORY_MODE=a_mode,
+                    B_MEMORY_MODE="host_descriptor",
+                    PACKED_SCHEDULE=False,
+                    PIPELINE="k_loop",
+                    SWAP_AB=True,
+                ),
+                num_warps=4,
+                num_stages=stages,
+                pre_hook=grouped_pre_hook,
+            )
+            for bm, bn, (bk, stages), a_mode in itertools.product(
+                (16, 32), (64, 128), ((128, 3), (128, 4), (256, 2), (256, 3)), ("pointer", "host_descriptor")
+            )
+        ]
     return configs
 
 
@@ -947,7 +946,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -1229,16 +1228,13 @@ def mx_dynamic_matmul_grouped_kernel(
     offs_ka = tl.arange(0, BLOCK_SIZE_K // ACT_VALUES_PER_BYTE)
     offs_kb = tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE)
 
-    # PIPELINE != "k_loop" warp-specializes the tile loop instead of the K loop, so the next tile's loads
-    # stream while this one's MMAs run. A double-buffered 256-column accumulator plus its scales would need
-    # 576 of the 512 TMEM columns, so a wide accumulator stays single-buffered (the epilogue then waits).
     for logical_tile_id in tl.range(
         start_pid,
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
-        disallow_acc_multi_buffer=PIPELINE != "k_loop" and (2 if GATE else 1) * BLOCK_SIZE_N > 128,
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
+        disallow_acc_multi_buffer=single_buffered_acc(PIPELINE, (2 if GATE else 1) * BLOCK_SIZE_N),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -1589,7 +1585,7 @@ def mx_weight_only_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -1893,7 +1889,7 @@ def full_precision_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(

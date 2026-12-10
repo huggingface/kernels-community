@@ -35,11 +35,10 @@ from .compat import (
     compile_time_only_triton_wrap,
     device_context,
     get_accelerator_autotuning_configs,
-    clone_config,
     tl_dtype,
     pdl_launch_kwargs,
 )
-from .descriptors import batched_weight_descriptor, rebind_batched_mx_bs_descriptor, rebind_batched_weight_descriptor
+from .descriptors import batched_weight_descriptor, rebind_batched_mx_bs_descriptor, with_weight_stream
 from .formats import (
     validate_quantization_args,
     global_scale_stride,
@@ -158,22 +157,6 @@ def expert_setup(
     if ADVANCE_BS:
         Bs = Bs + expert_id * stride_bs_e
     return batch_id, pid_n, expert_id, A, B, C, Bs, in_row, out_row
-
-
-def with_weight_stream(configs):
-    """Cross the weight-stream axis into a batched kernel's configs: ``B_MEMORY_MODE`` pointer or a
-    host TMA descriptor over the expert stack (``batched_weight_descriptor``), the box re-bound per
-    config after the config's own pre_hook."""
-
-    def stream(config, mode):
-        def pre_hook(nargs, own=config.pre_hook):
-            if own is not None:
-                own(nargs)
-            rebind_batched_weight_descriptor(nargs)
-
-        return clone_config(config, pre_hook=pre_hook, B_MEMORY_MODE=mode)
-
-    return [stream(config, mode) for config in configs for mode in ("pointer", "host_descriptor")]
 
 
 @triton.jit

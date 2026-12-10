@@ -70,14 +70,9 @@ def _pdl_capable() -> bool:
     return DECODE_PDL and is_nvidia() and torch.cuda.get_device_capability() >= (9, 0)
 
 
-_PDL_ON = {"PDL": True, "launch_pdl": True}
-_PDL_OFF = {"PDL": False}
-
-
 def pdl_launch_kwargs() -> dict:
-    """Only works on CUDA, and not under torch.compile (Dynamo cannot read the inline asm). The
-    returned dict is shared: callers splat it into the launch and never mutate it."""
-    return _PDL_ON if decode_pdl() else _PDL_OFF
+    """Only works on CUDA, and not under torch.compile (Dynamo cannot read the inline asm)."""
+    return {"PDL": True, "launch_pdl": True} if decode_pdl() else {"PDL": False}
 
 
 # The scaled_grouped_mm scaling enums the torch MoE baseline hands its scale operands. Older
@@ -239,19 +234,16 @@ def compile_time_only_triton_op(name, mutates_args=(), opaque=False):
     return decorator
 
 
-_NO_DEVICE_SWITCH = nullcontext()
-
-
 def device_context(device: torch.device):
     """Context manager that sets the active device for any backend (cuda, xpu, etc.). Every launch
     enters it, and eager decode is host-bound: on the device already current it is a shared no-op
     instead of a device exchange in and out (~2.5us per launch)."""
     if device.type == "cuda" and (device.index is None or device.index == torch.cuda.current_device()):
-        return _NO_DEVICE_SWITCH
+        return nullcontext()
     backend = getattr(torch, device.type, None)
     if backend is not None and hasattr(backend, "device"):
         return backend.device(device)
-    return _NO_DEVICE_SWITCH
+    return nullcontext()
 
 
 @functools.lru_cache(maxsize=8)
@@ -631,6 +623,12 @@ def is_nvidia() -> bool:
     gfx capability majors that collide with NVIDIA's), so this is the guard for PTX and every
     NVIDIA architecture check. Driverless-safe and cached like the checks below."""
     return torch.cuda.is_available() and torch.version.hip is None
+
+
+@triton.constexpr_function
+def nvidia_target() -> bool:
+    """``is_nvidia`` inside a kernel, resolved at compile time: the guard for ``ptx``'s inline asm."""
+    return is_nvidia()
 
 
 @functools.cache

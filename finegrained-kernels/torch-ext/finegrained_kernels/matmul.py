@@ -13,7 +13,6 @@
 # limitations under the License.
 
 
-import os
 import contextlib
 import functools
 from typing import List
@@ -69,6 +68,7 @@ from .formats import (
     weight_format,
 )
 from .autotune.timing import gemm_cold_banks
+from .scheduling import specialize_tile_loop
 from .swizzle import swizzle_mx_scales, swizzled_scale_descriptor
 from .quant import (
     MX_ACT_QUANT,
@@ -396,10 +396,10 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
         tile_end,
         tile_step,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-            M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, block_k, GATE=GATE, tile_id=tile_id, GROUP_SIZE_M=GROUP_SIZE_M
+            M, N, tile_id, BLOCK_SIZE_M, BLOCK_SIZE_N, block_k, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
         )
         # Scale pointers index off AFFINE row/col offsets + a bounds mask; the %-wrapped forms
         # (offs_am/offs_bn from swizzle_offsets) drive ONLY the pointer arm's operand tiles
@@ -698,10 +698,10 @@ def w8a8_tensor_dynamic_fp8_matmul_kernel(
         tile_end,
         tile_step,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-            M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, tile_id=tile_id, GROUP_SIZE_M=GROUP_SIZE_M
+            M, N, tile_id, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
         )
         a_descriptor = operand_tile_descriptor(
             ADescriptor, A, M, K, stride_a_m, stride_a_k, BLOCK_SIZE_M, BLOCK_SIZE_K, A_MEMORY_MODE
@@ -921,7 +921,7 @@ def w8a8_block_static_fp8_matmul_kernel(
     n_width: tl.constexpr = 2 * BLOCK_SIZE_N if GATE else BLOCK_SIZE_N
     n_rows = 2 * N if GATE else N
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-        M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, block_k, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
+        M, N, None, BLOCK_SIZE_M, BLOCK_SIZE_N, block_k, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
     )
     a_descriptor = operand_tile_descriptor(
         ADescriptor, A, M, K, stride_a_m, stride_a_k, BLOCK_SIZE_M, block_k, A_MEMORY_MODE
@@ -1297,6 +1297,7 @@ def mx_dynamic_matmul_kernel(
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
         M,
         N,
+        None,
         BLOCK_SIZE_M,
         BLOCK_SIZE_N,
         BLOCK_SIZE_K,
@@ -1590,7 +1591,15 @@ def mx_weight_only_matmul_2d_kernel(
     SCALE_COLS: tl.constexpr = BLOCK_SIZE_K // SCALE_GROUP_K
     offs_kb = tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE)
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-        M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WEIGHT_VALUES_PER_BYTE, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
+        M,
+        N,
+        None,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        BLOCK_SIZE_K,
+        WEIGHT_VALUES_PER_BYTE,
+        GATE=GATE,
+        GROUP_SIZE_M=GROUP_SIZE_M,
     )
     # Only the weight scale is needed (bf16 acts carry no scale). Build it N-clamped + UNMASKED
     # (bs_mask=None): valid columns (offs_bn_lin < N) read their real scale; the tail reads a clamped
@@ -1801,7 +1810,7 @@ def full_precision_matmul_2d_kernel(
         gdc_wait()
     n_width: tl.constexpr = 2 * BLOCK_SIZE_N if GATE else BLOCK_SIZE_N
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-        M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
+        M, N, None, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
     )
     a_ptrs = operand_tile_ptrs(A, offs_am, offs_k, stride_a_m, stride_a_k, A_MEMORY_MODE, True)
     b_ptrs = matmul_weight_ptrs(B, offs_bn, offs_k, stride_b_n, stride_b_k, B_MEMORY_MODE, SWAP_AB)
@@ -2565,7 +2574,7 @@ def full_precision_matmul_2d(
         and not simulate_unfused
         and output_dtype in (None, A.dtype)
         and (bias is None or bias.dtype == A.dtype)
-        and full_precision_matmul_2d.paths.choose((N, K, M.bit_length(), bias is None, str(A.dtype))) == "cublas"
+        and full_precision_matmul_2d.paths.choose((N, K, M.bit_length(), bias is None, A.dtype)) == "cublas"
     ):
         return _cublas_linear(A, B, bias)
     C = A.new_empty(A.shape[:-1] + (gate_out_cols(N, gate, act_fn),), dtype=output_dtype)
@@ -2798,12 +2807,6 @@ def _scaled_mm_2d(
     )
 
 
-def _smm_reject(reason):
-    if os.environ.get("FINEGRAINED_SCALED_MM_DEBUG"):
-        print(f"[scaled_mm route] rejected: {reason}", flush=True)
-    return None
-
-
 def _torch_scaled_mm_2d_tensor_wise(A, B, As, Bs, activation_format, out_dtype, paths):
     """The scaled_mm route for the K-constant FP8 scales, or ``None`` to take the Triton ops.
 
@@ -2811,33 +2814,23 @@ def _torch_scaled_mm_2d_tensor_wise(A, B, As, Bs, activation_format, out_dtype, 
     block-aligned K: per-tensor weights with a STATIC activation scale. Where it is valid, ``paths`` (the op's path
     tuner) decides between it and the Triton kernel.
     """
-    if os.environ.get("FINEGRAINED_DISABLE_SCALED_MM"):
-        return _smm_reject("env-disabled")
-    if not is_sm10x():
-        return _smm_reject("not-sm10x")
-    if not (hasattr(torch.nn.functional, "scaled_mm") and hasattr(torch.nn.functional, "ScalingType")):
-        return _smm_reject("no-F.scaled_mm")
-    if activation_format not in (None, "fp8"):
-        return _smm_reject("activation_format")
-    if out_dtype is not torch.bfloat16:
-        return _smm_reject("out-dtype")
+    if not is_sm10x() or activation_format not in (None, "fp8") or out_dtype is not torch.bfloat16:
+        return None
     K = A.shape[-1]
     M = A.numel() // K
     if As is None or As.numel() != 1:
-        return _smm_reject("not-static-per-tensor")
-    if (As is not None and As.dtype is not torch.float32) or Bs.dtype is not torch.float32:
-        # a UE8M0 container's scalar is an EXPONENT, which TensorWise would read as a multiplier
-        return _smm_reject("non-fp32 scale")
-    if K % 16 or B.shape[0] % 16:
-        return _smm_reject("shape")
-    if B.stride(-1) != 1 or (B.storage_offset() * B.element_size()) % 16:
-        return _smm_reject("weight-layout")
-    if paths.choose((B.shape[0], K, M.bit_length(), str(A.dtype))) != "cublas":
-        return _smm_reject("tuned to Triton")
+        return None
+    # a UE8M0 container's scalar is an exponent, which TensorWise would read as a multiplier
+    if As.dtype is not torch.float32 or Bs.dtype is not torch.float32:
+        return None
+    if K % 16 or B.shape[0] % 16 or B.stride(-1) != 1 or (B.storage_offset() * B.element_size()) % 16:
+        return None
+    if paths.choose((B.shape[0], K, M.bit_length(), A.dtype)) != "cublas":
+        return None
     As = As.reshape(-1).float()
     Aq = A.reshape(M, K) if A.dtype == FP8_DTYPE else quantize_rows_static(A.reshape(M, K), As)
     if (Aq.storage_offset() * Aq.element_size()) % 16:
-        return _smm_reject("activation-alignment")
+        return None
     out = _scaled_mm_2d(Aq, As.contiguous(), B, Bs.contiguous(), None, None, "fp8")
     return out.reshape(*A.shape[:-1], B.shape[0])
 
@@ -2853,41 +2846,17 @@ def _torch_scaled_mm_2d_block(A, B, Bs, block_size, out_dtype, paths):
       swizzled group-32 slots, the weight's ``128 x 128`` grid expands to one row per weight row), bit-identical;
       DeepSeek-V4 qkv prefill (B200, M=8192 N=12288 K=4096) GEMM 489 -> 288 us. Blackwell has no cuBLAS fp32-scale
       block GEMM."""
-
-    if os.environ.get("FINEGRAINED_DISABLE_SCALED_MM"):
-        return _smm_reject("env-disabled")
-
-    if not (is_sm10x() or is_sm90()):
-        return _smm_reject("arch")
-
-    if not (hasattr(torch.nn.functional, "scaled_mm") and hasattr(torch.nn.functional, "ScalingType")):
-        return _smm_reject("no-F.scaled_mm")
-
+    if not (is_sm10x() or is_sm90()) or list(block_size) != [128, 128] or out_dtype is not torch.bfloat16:
+        return None
     bs_u8 = ue8m0_as_uint8(Bs)
-
     if is_sm10x() and bs_u8.dtype != torch.uint8:
-        return _smm_reject("fp32 block scale")  # not a power of two: no MX form
-
-    if list(block_size) != [128, 128]:
-        return _smm_reject("block")
-
-    if out_dtype is not torch.bfloat16:
-        return _smm_reject("out-dtype")
-
+        return None  # not a power of two: no MX form
     N, K = B.shape
     M = A.numel() // K
-
-    if K % 128 or N % 128:
-        return _smm_reject("shape")
-
-    if B.stride(-1) != 1:
-        return _smm_reject("weight-layout")
-
-    if is_sm90() and M < 16:
-        return _smm_reject("rows")
-
-    if paths.choose((N, K, M.bit_length(), str(A.dtype))) != "cublas":
-        return _smm_reject("tuned to Triton")
+    if K % 128 or N % 128 or B.stride(-1) != 1 or (is_sm90() and M < 16):
+        return None
+    if paths.choose((N, K, M.bit_length(), A.dtype)) != "cublas":
+        return None
 
     if is_sm90():
         Aq, As = fp8_act_quant_block_dynamic(A.reshape(M, K), 128)
@@ -2917,40 +2886,36 @@ def _torch_scaled_mm_2d(A, B, As, Bs, activation_format, a_global_scale, b_globa
     where ``paths`` (the op's path tuner) measured it faster: plain ungated GEMM, quantized activations in
     the WEIGHT's fmt, SWIZZLE_32_4_4 weight scales (Blackwell scaled_mm rejects row-major
     outright), bf16 out, eager, no grad."""
-    if os.environ.get("FINEGRAINED_DISABLE_SCALED_MM"):
-        return _smm_reject("env-disabled")
     if not is_sm10x():
-        return _smm_reject("not-sm10x")
-    if not (hasattr(torch.nn.functional, "scaled_mm") and hasattr(torch.nn.functional, "ScalingType")):
-        return _smm_reject("no-F.scaled_mm")
+        return None
     fmt = weight_format(B, Bs)
     if fmt not in ("mxfp8", "nvfp4") or activation_format == "bf16":
-        return _smm_reject("format/activation_format")
+        return None
     if (a_global_scale is not None and a_global_scale.numel() > 1) or (
         b_global_scale is not None and b_global_scale.numel() > 1
     ):
         # scaled_mm's second level is one TensorWise value per operand, so a gate|up stack whose
         # halves carry their own global has no form here — the Triton kernels fold it by column
-        return _smm_reject("multi-valued global")
+        return None
     # None follows the weights; resolve it before comparing (the bench and the integrations pass it)
     if resolve_activation_format(activation_format, B, Bs) != fmt:
-        return _smm_reject("format-mismatch-after-resolve")
+        return None
     if Bs.ndim != 5:  # affine (row-major) scales: scaled_mm rejects them on Blackwell
-        return _smm_reject("affine-Bs")
+        return None
     if out_dtype is not torch.bfloat16:
-        return _smm_reject("out-dtype")
+        return None
     M = A.numel() // A.shape[-1]
     group = 32 if fmt == "mxfp8" else 16
     K = A.shape[-1] if As is None else (A.shape[-1] * (2 if fmt == "nvfp4" else 1))
     if K % group or B.shape[0] % 16:
-        return _smm_reject("shape")
+        return None
     if As is not None and As.ndim != 5:
-        return _smm_reject("affine-As")  # pre-quantized activations must arrive with swizzled scales too
+        return None  # pre-quantized activations must arrive with swizzled scales too
     if (
-        paths.choose((B.shape[0], K, M.bit_length(), fmt, As is None, str(A.dtype)), offered=("triton", "cublas"))
+        paths.choose((B.shape[0], K, M.bit_length(), fmt, As is None, A.dtype), offered=("triton", "cublas"))
         != "cublas"
     ):
-        return _smm_reject("tuned to Triton")
+        return None
     if fmt == "mxfp8":
         Aq = A.reshape(M, K) if As is not None else None
         if Aq is None:
