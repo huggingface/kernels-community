@@ -506,10 +506,10 @@ def moe_fused_grouped(
         num_experts,
         rows.bit_length(),
         tuple(gate_up_proj.shape[1:]),
-        str(gate_up_proj.dtype),
-        str(getattr(gate_up_proj_scale_inv, "dtype", None)),
+        gate_up_proj.dtype,
+        getattr(gate_up_proj_scale_inv, "dtype", None),
         activation_format,
-        str(hidden_states.dtype),
+        hidden_states.dtype,
     )
     path = moe_fused_grouped.paths.choose(key, offered)
     if path == "batched":
