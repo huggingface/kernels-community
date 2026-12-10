@@ -2593,7 +2593,7 @@ def mx_weight_only_matmul_grouped(
         and b_global_scale is None
         and a_global_scale is None
         and A.dtype != torch.float32
-        and _dequantizes_offline(mx_weight_only_matmul_grouped, S, num_experts, N, K, gate, str(A.dtype), str(B.dtype))
+        and _dequantizes_offline(mx_weight_only_matmul_grouped, S, num_experts, N, K, gate, A.dtype, B.dtype)
     ):
         weights = dequant_mx_weight(B, Bs, A.dtype, expert_start=expert_start)
         return full_precision_matmul_grouped(
