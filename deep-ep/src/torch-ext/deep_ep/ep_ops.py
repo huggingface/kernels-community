@@ -7,7 +7,8 @@ kernels-community: `EPBuffer.dispatch` and `combine` as Torch ops (`deep_ep.ops.
   gradient for `topk_weights`.
 - The handle is `psum_num_recv_tokens_per_scaleup_rank`, `psum_num_recv_tokens_per_expert`,
   `recv_src_metadata` and `dst_buffer_slot_idx`.
-- Expanded layout, one node only.
+- Expanded layout, single node only. Multi-node (hybrid mode) is not supported yet: its handle also
+  needs `token_metadata_at_forward` and `channel_linked_list`, which these ops do not carry.
 - They take the buffer by `register` id: Torch ops cannot take Python objects.
 """
 
@@ -27,7 +28,10 @@ _ids = itertools.count()
 def register(buffer: EPBuffer) -> int:
     """The id the `ep_*` ops take for `buffer`."""
     if buffer.num_scaleout_ranks > 1 or buffer.num_rdma_ranks > 1:
-        raise NotImplementedError("The ep_* ops only support EP buffers within one node.")
+        raise NotImplementedError(
+            "The ep_* ops are single-node only: multi-node (hybrid mode) buffers are not supported yet. "
+            "Use `EPBuffer.dispatch` / `combine` directly across nodes."
+        )
     buffer_id = next(_ids)
     _buffers[buffer_id] = buffer
     return buffer_id

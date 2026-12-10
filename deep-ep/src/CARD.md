@@ -69,7 +69,9 @@ capture in CUDA graphs.
   expanded layout.
 - `num_sms` as for `EPBuffer.dispatch` (`get_theoretical_num_sms`), the same for
   a dispatch and the ops along its handle.
-- One node and non-deterministic buffers only; no FP8 scale factors or biases.
+- Single node only: multi-node (hybrid mode) buffers raise `NotImplementedError`
+  for now; use `EPBuffer.dispatch` / `combine` directly across nodes.
+- Non-deterministic buffers only; no FP8 scale factors or biases.
 - With `do_cpu_sync=False` the outputs are sized for the worst case, zero past
   the received rows; otherwise their sizes are data-dependent.
 - Differentiable: a dispatch's backward is a combine and vice versa (no gradient
