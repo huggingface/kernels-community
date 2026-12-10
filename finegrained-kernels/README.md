@@ -214,9 +214,10 @@ Unknown modes or keys raise. Keys are the tuner's options:
 - `log_path`: append every measured config's timing as JSONL.
 - `compile_workers`: threads compiling a tune's configs ahead of timing (default `0`: compile on first
   launch).
-- `force`: restrict tuning to configs with these values, e.g. `{"num_ctas": 2}` for every kernel (axes a
-  kernel lacks are ignored), or `{"<kernel name>": {...}}` for one kernel; `{"<function name>": "<path>"}`
-  pins a path tuner choice (e.g. `{"mx_dynamic_matmul": "offline_quant"}`).
+- `force`: pin choices instead of tuning them:
+  - `{"num_ctas": 2}`: only configs with these values, for every kernel (axes a kernel lacks are ignored);
+  - `{"<kernel name>": {"num_ctas": 2}}`: the same for one kernel;
+  - `{"<function name>": "<path>"}`: a path tuner choice, e.g. `{"mx_dynamic_matmul": "offline_quant"}`.
 - `cache_dir`: where tuned results are stored (default: Triton's cache directory, `TRITON_CACHE_DIR` or
   `~/.triton/cache`, one hash-named directory per tuning key next to the compiled kernels).
 - Debugging: `key_log_path` (tune-cache key decisions), `call_count_path` (per-kernel host launch
