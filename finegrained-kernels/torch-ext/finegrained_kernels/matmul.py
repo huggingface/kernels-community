@@ -1784,6 +1784,7 @@ def int_weight_only_matmul_2d_kernel(
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
         M,
         N,
+        None,
         BLOCK_SIZE_M,
         BLOCK_SIZE_N,
         BLOCK_SIZE_K,
@@ -3298,7 +3299,7 @@ def int_weight_only_matmul_2d(
         and b_perm is None
         and a_pre_quant_scale is None
         and int_weight_only_matmul_2d.paths.choose(
-            (N, K, M.bit_length(), bits, str(A.dtype), smoothquant), offered=("inline_quant", "offline_quant")
+            (N, K, M.bit_length(), bits, A.dtype, smoothquant), offered=("inline_quant", "offline_quant")
         )
         == "inline_quant"
     )
@@ -3319,7 +3320,7 @@ def int_weight_only_matmul_2d(
         and not gate
         and bias is None
         and int_weight_only_matmul_2d.paths.choose(
-            (N, K, M.bit_length(), bits, str(A.dtype), a_scale is None), offered=("inline_dequant", "offline_dequant")
+            (N, K, M.bit_length(), bits, A.dtype, a_scale is None), offered=("inline_dequant", "offline_dequant")
         )
         == "offline_dequant"
     )

@@ -2824,7 +2824,7 @@ def int_weight_only_matmul_batched(
         or (
             b_perm is not None
             and int_weight_only_matmul_batched.paths.choose(
-                (N, K, num_experts, S.bit_length(), gate, str(A.dtype)), offered=("gather", "permute")
+                (N, K, num_experts, S.bit_length(), gate, A.dtype), offered=("gather", "permute")
             )
             == "permute"
         )

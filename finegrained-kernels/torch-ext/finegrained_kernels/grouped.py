@@ -1627,7 +1627,7 @@ def int_weight_only_matmul_grouped_kernel(
         total_m_tiles * num_n_tiles,
         NUM_PROGRAMS,
         flatten=PIPELINE == "flattened",
-        warp_specialize=WARP_SPEC and PIPELINE != "k_loop",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
     ):
         (pid_m, pid_n, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start, prefetched) = (
             grouped_schedule_tile(
@@ -3416,7 +3416,7 @@ def int_weight_only_matmul_grouped(
         and a_pre_quant_scale is None
         and a_scale is None
         and b_scale2 is None
-        and _dequantizes_offline(int_weight_only_matmul_grouped, S, num_experts, N, K, bits, gate, str(A.dtype))
+        and _dequantizes_offline(int_weight_only_matmul_grouped, S, num_experts, N, K, bits, gate, A.dtype)
     ):
         return full_precision_matmul_grouped(
             A,
