@@ -53,7 +53,7 @@ inline std::optional<std::vector<int>> to_optional_int_vector(const std::optiona
 template <typename buffer_t>
 struct BufferHolder: torch::CustomClassHolder {
     std::unique_ptr<buffer_t> buffer;
-    // Registry id (EP buffers only), see the functional EP ops
+    // EP buffers only: the id the `ep_*` ops take
     int64_t id = -1;
 
     explicit BufferHolder(std::unique_ptr<buffer_t> buffer): buffer(std::move(buffer)) {}
@@ -170,126 +170,84 @@ void register_buffer_base_methods(torch::class_<holder_t>& cls) {
        .def("destroy", &holder_t::destroy);
 }
 
-// ---------------------------------------------------------------------------
-// Functional EP ops
-// ---------------------------------------------------------------------------
-// `EPBuffer.dispatch` and `EPBuffer.combine` return events, deferred epilogues
-// and Python handles, which `torch.compile` cannot trace. These ops run the
-// same kernels synchronously on the current stream and return tensors only, so
-// they get fake implementations (`torch-ext/deep_ep/functional.py`). Absent
-// optional tensors are returned empty.
-//
-// The ops take the buffer by id rather than as a custom class object: Torch
-// orders ops taking custom class objects through effect tokens, which, as of
-// Torch 2.14, cannot save the object for a compiled backward.
+// `ep_*` ops: `EPBuffer.dispatch` and `combine` in the expanded layout, run on
+// the current stream and returning tensors only, so they trace under
+// `torch.compile` (fakes in `deep_ep/_C.py`).
+// - The buffer is passed by id: an op taking a custom class object cannot save
+//   it for a compiled backward (Torch 2.14).
+// - Single node only. The handle is `psum_num_recv_tokens_per_scaleup_rank`,
+//   `psum_num_recv_tokens_per_expert`, `recv_src_metadata`, `dst_buffer_slot_idx`.
 
-using EPBufferPtr = c10::intrusive_ptr<EPBufferHolder>;
+std::mutex ep_buffers_mutex;
+std::unordered_map<int64_t, c10::weak_intrusive_ptr<EPBufferHolder>> ep_buffers;
 
-class EPBufferRegistry {
-    std::mutex mutex;
-    int64_t next_id = 0;
-    std::unordered_map<int64_t, c10::weak_intrusive_ptr<EPBufferHolder>> buffers;
-
-public:
-    int64_t add(const EPBufferPtr& buffer) {
-        std::lock_guard<std::mutex> lock(mutex);
-        std::erase_if(buffers, [](const auto& item) { return item.second.expired(); });
-        buffers.emplace(next_id, c10::weak_intrusive_ptr<EPBufferHolder>(buffer));
-        return next_id++;
-    }
-
-    EPBufferPtr get(int64_t id) {
-        std::lock_guard<std::mutex> lock(mutex);
-        const auto it = buffers.find(id);
-        auto buffer = it == buffers.end() ? EPBufferPtr() : it->second.lock();
-        TORCH_CHECK(buffer, "No live EPBuffer has id ", id);
-        return buffer;
-    }
-};
-
-inline EPBufferRegistry& ep_buffers() {
-    static EPBufferRegistry registry;
-    return registry;
+int64_t add_ep_buffer(const c10::intrusive_ptr<EPBufferHolder>& buffer) {
+    static int64_t next_id = 0;
+    std::lock_guard<std::mutex> lock(ep_buffers_mutex);
+    // A weak pointer keeps its holder allocated: drop those of freed buffers
+    std::erase_if(ep_buffers, [](const auto& item) { return item.second.expired(); });
+    ep_buffers.emplace(next_id, buffer);
+    return next_id++;
 }
 
-inline at::Tensor value_or_empty(const c10::IValue& value, const at::TensorOptions& options) {
-    return value.isNone() ? at::empty({0}, options) : value.toTensor();
+c10::intrusive_ptr<EPBufferHolder> get_ep_buffer(int64_t id) {
+    std::lock_guard<std::mutex> lock(ep_buffers_mutex);
+    const auto it = ep_buffers.find(id);
+    auto holder = it == ep_buffers.end() ? c10::intrusive_ptr<EPBufferHolder>() : it->second.lock();
+    TORCH_CHECK(holder, "No live EPBuffer has id ", id);
+    const auto& context = holder->buffer->context;
+    TORCH_CHECK(context->num_scaleout_ranks == 1 and context->num_rdma_ranks == 1,
+                "The ep_* ops only support EP buffers within one node");
+    return holder;
 }
 
-inline at::TensorOptions cuda_int_options() {
-    return at::TensorOptions(at::kCUDA).dtype(at::kInt);
+// Upstream's default with hybrid mode allowed; no QP is used within a node
+int ep_num_qps(const c10::intrusive_ptr<EPBufferHolder>& holder, int64_t num_sms) {
+    return std::min<int>(num_sms * 16 + 1, holder->buffer->context->num_allocated_qps);
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
-           at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-ep_dispatch(int64_t buffer_id, const at::Tensor& x, const at::Tensor& topk_idx,
-            const std::optional<at::Tensor>& topk_weights,
-            int64_t num_experts, int64_t num_max_tokens_per_rank, int64_t expert_alignment,
-            int64_t num_sms, int64_t num_qps, bool do_cpu_sync, bool do_expand) {
-    const auto output = ep_buffers().get(buffer_id)->buffer->dispatch(
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+ep_dispatch(int64_t buffer_id, const at::Tensor& x, const at::Tensor& topk_idx, const at::Tensor& topk_weights,
+            int64_t num_experts, int64_t num_max_tokens_per_rank, int64_t num_sms, bool do_cpu_sync) {
+    const auto holder = get_ep_buffer(buffer_id);
+    const auto output = holder->buffer->dispatch(
         x, std::nullopt, topk_idx, topk_weights, std::nullopt,
         std::nullopt, std::nullopt, std::nullopt,
         std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
-        num_max_tokens_per_rank, num_experts, expert_alignment, num_sms, num_qps,
-        std::nullopt, false, false, do_cpu_sync, do_expand, false, false, false);
-    const auto result = output.toTupleRef().elements()[0].toTupleRef().elements();
-    return {
-        result[0].toTensor(),
-        value_or_empty(result[2], topk_idx.options()),
-        value_or_empty(result[3], x.options().dtype(at::kFloat)),
-        result[7].toTensor(),
-        // In the expanded layout this is a slice of a larger tensor: return a tensor of its own
-        result[8].toTensor().clone(),
-        result[9].toTensor(),
-        result[10].toTensor(),
-        result[11].toTensor(),
-        value_or_empty(result[12], cuda_int_options()),
-        value_or_empty(result[13], cuda_int_options()),
-    };
+        num_max_tokens_per_rank, num_experts, 1, num_sms, ep_num_qps(holder, num_sms),
+        std::nullopt, false, false, do_cpu_sync, true, false, false, false);
+    const auto r = output.toTupleRef().elements()[0].toTupleRef().elements();
+    // `psum_num_recv_tokens_per_expert` is a slice of a larger tensor: return a tensor of its own
+    return {r[0].toTensor(), r[3].toTensor(), r[7].toTensor(), r[8].toTensor().clone(), r[10].toTensor(),
+            r[11].toTensor()};
+}
+
+at::Tensor ep_cached_dispatch(int64_t buffer_id, const at::Tensor& x, const at::Tensor& topk_idx,
+                              at::TensorList handle, int64_t num_expanded_tokens, int64_t num_experts,
+                              int64_t num_max_tokens_per_rank, int64_t num_sms) {
+    const auto holder = get_ep_buffer(buffer_id);
+    // Scratch: the kernel writes the per-expert counts, only zero padding reads them
+    const auto num_unaligned_recv_tokens_per_expert = at::empty_like(handle[1]);
+    const auto output = holder->buffer->dispatch(
+        x, std::nullopt, topk_idx, std::nullopt, std::nullopt,
+        static_cast<int>(handle[2].size(0)), static_cast<int>(num_expanded_tokens), std::vector<int>(),
+        handle[0], handle[1], num_unaligned_recv_tokens_per_expert, handle[3], std::nullopt, handle[2], std::nullopt,
+        num_max_tokens_per_rank, num_experts, 1, num_sms, ep_num_qps(holder, num_sms),
+        std::nullopt, false, false, false, true, false, false, false);
+    return output.toTupleRef().elements()[0].toTupleRef().elements()[0].toTensor();
 }
 
 std::tuple<at::Tensor, at::Tensor>
-ep_cached_dispatch(int64_t buffer_id, const at::Tensor& x, const at::Tensor& topk_idx,
-                   const std::optional<at::Tensor>& topk_weights,
-                   const at::Tensor& psum_num_recv_tokens_per_scaleup_rank,
-                   const at::Tensor& psum_num_recv_tokens_per_expert,
-                   const at::Tensor& num_unaligned_recv_tokens_per_expert,
-                   const at::Tensor& recv_src_metadata, const at::Tensor& dst_buffer_slot_idx,
-                   const at::Tensor& token_metadata_at_forward, const at::Tensor& channel_linked_list,
-                   int64_t num_expanded_tokens, int64_t num_experts, int64_t num_max_tokens_per_rank,
-                   int64_t expert_alignment, int64_t num_sms, int64_t num_qps, bool do_expand) {
-    const auto optional = [](const at::Tensor& t) {
-        return t.numel() > 0 ? std::optional<at::Tensor>(t) : std::nullopt;
-    };
-    const auto output = ep_buffers().get(buffer_id)->buffer->dispatch(
-        x, std::nullopt, topk_idx, topk_weights, std::nullopt,
-        static_cast<int>(recv_src_metadata.size(0)), static_cast<int>(num_expanded_tokens), std::vector<int>(),
-        psum_num_recv_tokens_per_scaleup_rank, psum_num_recv_tokens_per_expert,
-        num_unaligned_recv_tokens_per_expert, dst_buffer_slot_idx,
-        optional(token_metadata_at_forward), recv_src_metadata, optional(channel_linked_list),
-        num_max_tokens_per_rank, num_experts, expert_alignment, num_sms, num_qps,
-        std::nullopt, false, false, false, do_expand, false, false, false);
-    const auto result = output.toTupleRef().elements()[0].toTupleRef().elements();
-    return {result[0].toTensor(), value_or_empty(result[3], x.options().dtype(at::kFloat))};
-}
-
-std::tuple<at::Tensor, at::Tensor>
-ep_combine(int64_t buffer_id, const at::Tensor& x, const std::optional<at::Tensor>& topk_weights,
-           const at::Tensor& recv_src_metadata, const at::Tensor& topk_idx,
-           const at::Tensor& psum_num_recv_tokens_per_scaleup_rank,
-           const at::Tensor& token_metadata_at_forward, const at::Tensor& channel_linked_list,
-           int64_t num_experts, int64_t num_max_tokens_per_rank, int64_t num_sms, int64_t num_qps,
-           bool use_expanded_layout) {
-    const auto optional = [](const at::Tensor& t) {
-        return t.numel() > 0 ? std::optional<at::Tensor>(t) : std::nullopt;
-    };
-    const auto output = ep_buffers().get(buffer_id)->buffer->combine(
-        x, topk_weights, std::nullopt, std::nullopt, recv_src_metadata, topk_idx,
-        psum_num_recv_tokens_per_scaleup_rank, optional(token_metadata_at_forward), optional(channel_linked_list),
-        num_experts, num_max_tokens_per_rank, num_sms, num_qps,
-        std::nullopt, false, false, use_expanded_layout, false);
-    const auto result = output.toTupleRef().elements()[0].toTupleRef().elements();
-    return {result[0].toTensor(), value_or_empty(result[1], x.options().dtype(at::kFloat))};
+ep_combine(int64_t buffer_id, const at::Tensor& x, const at::Tensor& topk_idx, at::TensorList handle,
+           const std::optional<at::Tensor>& topk_weights, int64_t num_experts, int64_t num_max_tokens_per_rank,
+           int64_t num_sms) {
+    const auto holder = get_ep_buffer(buffer_id);
+    const auto output = holder->buffer->combine(
+        x, topk_weights, std::nullopt, std::nullopt, handle[2], topk_idx, handle[0], std::nullopt, std::nullopt,
+        num_experts, num_max_tokens_per_rank, num_sms, ep_num_qps(holder, num_sms),
+        std::nullopt, false, false, true, false);
+    const auto r = output.toTupleRef().elements()[0].toTupleRef().elements();
+    return {r[0].toTensor(), r[1].isNone() ? at::empty({0}, x.options().dtype(at::kFloat)) : r[1].toTensor()};
 }
 
 }  // namespace deep_ep::kernels
@@ -373,20 +331,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
                 allow_hybrid_mode, allow_multiple_reduction, prefer_overlap_with_compute,
                 to_optional_int(sl_idx), num_allocated_qps, num_cpu_timeout_secs, num_gpu_timeout_secs,
                 explicitly_destroy));
-            holder->id = ep_buffers().add(holder);
+            holder->id = add_ep_buffer(holder);
             return holder;
         }))
         .def("context", [](const c10::intrusive_ptr<EPBufferHolder>& self) {
             return wrap_context(self->buffer->context);
         })
         .def("lb_storage", [](const c10::intrusive_ptr<EPBufferHolder>& self) { return self->buffer->lb_storage; })
-        // The id the functional EP ops take, and the rank layout their fakes need
         .def("id", [](const c10::intrusive_ptr<EPBufferHolder>& self) { return self->id; })
-        .def("layout", [](const c10::intrusive_ptr<EPBufferHolder>& self) -> std::tuple<int64_t, int64_t, int64_t> {
-            const auto& context = self->buffer->context;
-            EP_HOST_ASSERT(context != nullptr);
-            return {context->num_ranks, context->num_scaleout_ranks, context->num_scaleup_ranks};
-        })
         .def("dispatch", [](const c10::intrusive_ptr<EPBufferHolder>& self,
                             const at::Tensor& x,
                             const std::optional<at::Tensor>& sf,
@@ -470,25 +422,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
         });
     register_buffer_base_methods(ep_buffer);
 
-    // Functional EP ops
-    ops.def("ep_dispatch(int buffer_id, Tensor x, Tensor topk_idx, Tensor? topk_weights, "
-            "int num_experts, int num_max_tokens_per_rank, int expert_alignment, int num_sms, int num_qps, "
-            "bool do_cpu_sync, bool do_expand) -> (Tensor recv_x, Tensor recv_topk_idx, Tensor recv_topk_weights, "
-            "Tensor psum_num_recv_tokens_per_scaleup_rank, Tensor psum_num_recv_tokens_per_expert, "
-            "Tensor num_unaligned_recv_tokens_per_expert, Tensor recv_src_metadata, Tensor dst_buffer_slot_idx, "
-            "Tensor token_metadata_at_forward, Tensor channel_linked_list)");
+    ops.def("ep_dispatch(int buffer_id, Tensor x, Tensor topk_idx, Tensor topk_weights, int num_experts, "
+            "int num_max_tokens_per_rank, int num_sms, bool do_cpu_sync) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)");
+    ops.def("ep_cached_dispatch(int buffer_id, Tensor x, Tensor topk_idx, Tensor[] handle, SymInt num_expanded_tokens, "
+            "int num_experts, int num_max_tokens_per_rank, int num_sms) -> Tensor");
+    ops.def("ep_combine(int buffer_id, Tensor x, Tensor topk_idx, Tensor[] handle, Tensor? topk_weights, "
+            "int num_experts, int num_max_tokens_per_rank, int num_sms) -> (Tensor, Tensor)");
     ops.impl("ep_dispatch", c10::DispatchKey::CUDA, TORCH_FN(ep_dispatch));
-    ops.def("ep_cached_dispatch(int buffer_id, Tensor x, Tensor topk_idx, Tensor? topk_weights, "
-            "Tensor psum_num_recv_tokens_per_scaleup_rank, Tensor psum_num_recv_tokens_per_expert, "
-            "Tensor num_unaligned_recv_tokens_per_expert, Tensor recv_src_metadata, Tensor dst_buffer_slot_idx, "
-            "Tensor token_metadata_at_forward, Tensor channel_linked_list, SymInt num_expanded_tokens, "
-            "int num_experts, int num_max_tokens_per_rank, int expert_alignment, int num_sms, int num_qps, "
-            "bool do_expand) -> (Tensor recv_x, Tensor recv_topk_weights)");
     ops.impl("ep_cached_dispatch", c10::DispatchKey::CUDA, TORCH_FN(ep_cached_dispatch));
-    ops.def("ep_combine(int buffer_id, Tensor x, Tensor? topk_weights, Tensor recv_src_metadata, "
-            "Tensor topk_idx, Tensor psum_num_recv_tokens_per_scaleup_rank, Tensor token_metadata_at_forward, "
-            "Tensor channel_linked_list, int num_experts, int num_max_tokens_per_rank, int num_sms, int num_qps, "
-            "bool use_expanded_layout) -> (Tensor combined_x, Tensor combined_topk_weights)");
     ops.impl("ep_combine", c10::DispatchKey::CUDA, TORCH_FN(ep_combine));
 
     // Bucket buffer (experimental upstream)

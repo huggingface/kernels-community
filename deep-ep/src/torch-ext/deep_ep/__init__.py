@@ -33,9 +33,8 @@ from .buffers.bucket import BucketBuffer, BucketSession
 from .buffers.pp import PPBuffer
 # noinspection PyUnresolvedReferences
 from .utils.event import EventOverlap, EventHandle
-
-# kernels-community: dispatch and combine as functional ops, which trace under `torch.compile`
-from . import functional
+# kernels-community: the Torch ops, e.g. `ep_dispatch`, `ep_cached_dispatch` and `ep_combine`
+from ._ops import ops
 
 # noinspection PyUnresolvedReferences
 from ._C import (

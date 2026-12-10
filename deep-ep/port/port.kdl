@@ -278,14 +278,13 @@ from ._runtime import check_nccl as check_nccl_so, ensure_initialized as init_ji
 
 """#
 
-// Functional dispatch and combine ops, registered with their fakes at import time.
+// The Torch ops, e.g. the traceable `ep_dispatch`.
 replace in="torch-ext/deep_ep/__init__.py" count=1 \
     find="from .utils.event import EventOverlap, EventHandle\n" \
     with=#"""
 from .utils.event import EventOverlap, EventHandle
-
-# kernels-community: dispatch and combine as functional ops, which trace under `torch.compile`
-from . import functional
+# kernels-community: the Torch ops, e.g. `ep_dispatch`, `ep_cached_dispatch` and `ep_combine`
+from ._ops import ops
 """#
 
 // Tests reach submodules as attributes of the Hub kernel. Load the test-only
