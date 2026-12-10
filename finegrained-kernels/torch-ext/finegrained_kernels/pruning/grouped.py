@@ -1,0 +1,831 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tuning grids, pre-hooks and config pruners of the grouped GEMMs (``grouped``, ``backward``, ``gluon``)."""
+
+import itertools
+
+import torch
+import triton
+
+from ..compat import (
+    block_fp8_scale_mode_configs,
+    clone_config,
+    FP8_DTYPE,
+    get_accelerator_autotuning_configs,
+    get_active_device_type,
+    is_sm10x,
+    is_triton_greater_or_equal,
+    narrow_scalar_autotuning_configs,
+    pipeline_autotuning_configs,
+)
+from ..descriptors import rebind_grouped_descriptors, rebind_grouped_mx_descriptors
+from ..scheduling import fill_packed_schedule
+from .shared import (
+    accumulator_buffers,
+    affine_scales_stream,
+    config_dim,
+    config_filter,
+    FP4_STORAGE,
+    k_bytes,
+    tcgen05_dot,
+    tma_operands,
+    weight_rows,
+)
+
+
+def grouped_pre_hook(nargs):
+    """Per-config pre_hook of the grouped kernels: the operand descriptor boxes, and the packed schedule for the
+    configs that read it."""
+    rebind_grouped_descriptors(nargs)
+    fill_packed_schedule(nargs)
+
+
+def grouped_mx_pre_hook(nargs):
+    """``grouped_pre_hook`` plus the MX scale boxes."""
+    rebind_grouped_mx_descriptors(nargs)
+    fill_packed_schedule(nargs)
+
+
+# ``GROUP_SIZE_M`` depths the grouped tiles are tuned over (1 is the row-major tile id). ``tile_order_pruner`` keeps
+# only 1 where an expert averages fewer than two M-tiles. Fresh 100-trial tunes, B200, Mixtral gate|up at T=16384
+# (32 M-tiles per expert) crown 32: MXFP8 1.23x and row-wise FP8 1.06x the previous fixed order.
+GROUPED_GROUP_SIZES_M = (1, 4, 8, 32)
+
+
+def mx_grouped_configs():
+    configs = get_accelerator_autotuning_configs(
+        group_sizes_m=GROUPED_GROUP_SIZES_M,
+        packed_schedule=True,
+        mx=True,
+        tune_block_nk=True,
+        tune_block_m=True,
+        compute_modes=("dot_scaled", "dot"),
+        a_memory_modes=("descriptor", "pointer"),
+        b_memory_modes=("descriptor", "pointer"),
+        pre_hook=grouped_mx_pre_hook,
+        warp_spec=True,  # dot_scaled+WS+TMA compiles+wins on a clean context (was a num_warps=2 misread)
+    )  # prefill: no scalar branch; TMA descriptor vs pointer loads on both operands
+
+    for config in configs:
+        config.kwargs["PIPELINE"] = "k_loop"
+
+    seeds = (
+        [
+            c
+            for c in configs
+            if c.kwargs["WARP_SPEC"]
+            and c.kwargs["COMPUTE_MODE"] == "dot_scaled"
+            and c.kwargs["BLOCK_SIZE_M"] == 128
+            and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+            and c.kwargs["BLOCK_SIZE_N"] >= 128
+            and c.kwargs["BLOCK_SIZE_K"] in (128, 256)
+            and c.num_warps == 4
+        ]
+        if is_sm10x()
+        else []
+    )
+
+    for config in configs:
+        config.kwargs["SWAP_AB"] = False
+
+    # BK=512 halves the swapped tile's K steps: GLM-5.2 NVFP4 T=64 (E256 H6144 I2048) 762 -> 713 us at 2 stages.
+    # No warp-specialized swapped tile: they fail TritonGPU lowering (PassManager::run failed, Triton 3.9).
+    swapped = (
+        [
+            triton.Config(
+                dict(
+                    BLOCK_SIZE_M=bm,
+                    BLOCK_SIZE_N=bn,
+                    BLOCK_SIZE_K=bk,
+                    COMPUTE_MODE="dot_scaled",
+                    WARP_SPEC=False,
+                    GROUP_SIZE_M=1,
+                    PACKED_SCHEDULE=False,
+                    A_MEMORY_MODE=a_mode,
+                    B_MEMORY_MODE=b_mode,
+                    PIPELINE="k_loop",
+                    SWAP_AB=True,
+                ),
+                num_warps=4,
+                num_stages=stages,
+                pre_hook=grouped_mx_pre_hook,
+            )
+            for bm in (16, 32, 64)
+            for bn in (64, 128)
+            for bk in (128, 256, 512)
+            for stages in (2, 3, 4)
+            for a_mode in ("pointer", "host_descriptor")
+            for b_mode in ("pointer", "host_descriptor")
+        ]
+        if is_sm10x()
+        else []
+    )
+    return configs + pipeline_autotuning_configs(seeds, ("tile_loop", "flattened")) + swapped
+
+
+def grouped_dot_configs():
+    return get_accelerator_autotuning_configs(
+        group_sizes_m=GROUPED_GROUP_SIZES_M,
+        packed_schedule=True,
+        tune_block_nk=True,
+        warp_spec=True,
+        tune_block_m=True,
+        a_memory_modes=("descriptor", "pointer"),
+        b_memory_modes=("descriptor", "pointer"),
+        pre_hook=grouped_pre_hook,
+    )
+
+
+def block_fp8_grouped_configs():
+    """The block-FP8 grouped grid (quant-block N/K pinned at launch), plus warp-specialized host-TMA tiles over the
+    output-tile pipelines (sm10x)."""
+    configs = get_accelerator_autotuning_configs(
+        group_sizes_m=GROUPED_GROUP_SIZES_M,
+        packed_schedule=True,
+        warp_spec=True,
+        tune_block_m=True,
+        a_memory_modes=("descriptor", "pointer"),
+        b_memory_modes=("descriptor", "pointer"),
+        pre_hook=grouped_pre_hook,
+    )
+    for config in configs:
+        config.kwargs["PIPELINE"] = "k_loop"
+    if is_sm10x():
+        seeds = [
+            c
+            for c in configs
+            if c.kwargs["WARP_SPEC"]
+            and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+            and c.kwargs["BLOCK_SIZE_M"] == 128
+            and c.num_stages in (3, 4)
+            and c.num_warps in (4, 8)
+        ]
+        configs.extend(pipeline_autotuning_configs(seeds, ("tile_loop", "flattened")))
+    return configs
+
+
+def block_dynamic_fp8_grouped_configs():
+    """The block-FP8 grouped grid plus swapped token tiles (weight rows on the tcgen05 M side) for experts holding
+    16-64 rows, where an unswapped BM <= 32 tile runs on mma.sync."""
+    configs = block_fp8_grouped_configs()
+    for config in configs:
+        config.kwargs["SWAP_AB"] = False
+    if is_sm10x():
+        configs.extend(
+            clone_config(c, SWAP_AB=True)
+            for c in list(configs)
+            if c.kwargs["BLOCK_SIZE_M"] in (16, 32, 64) and c.kwargs["PIPELINE"] == "k_loop"
+        )
+    return configs
+
+
+def tensor_grouped_configs():
+    """The shared grouped dot grid, plus warp-specialized host-TMA tiles over the output-tile pipelines (sm10x)."""
+    configs = grouped_dot_configs()
+    for config in configs:
+        config.kwargs["PIPELINE"] = "k_loop"
+        config.kwargs["SWAP_AB"] = False
+    if is_sm10x():
+        seeds = [
+            c
+            for c in configs
+            if c.kwargs["WARP_SPEC"]
+            and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+            and c.kwargs["BLOCK_SIZE_M"] == 128
+            and c.kwargs["BLOCK_SIZE_K"] == 128
+            and c.num_stages in (3, 4)
+            and (c.kwargs["BLOCK_SIZE_N"], c.num_warps) in ((128, 8), (256, 4))
+        ]
+        configs.extend(pipeline_autotuning_configs(seeds, ("tile_loop", "flattened")))
+        # Swapped small-token tiles put the weight rows on the MMA M side, for experts averaging a few routed rows
+        # (grouped_swap_scope_pruner), as in the INT grid. Mistral-4 FP8 static MoE: T=512 737 -> 616 us, T=256
+        # 585 -> 561 us; the gate|up tile wants BK=256 (BN=128, 3 stages: a further 482 -> 473 us at T=64).
+        # No warp-specialized swapped tile: they fail TritonGPU lowering (PassManager::run failed, Triton 3.9).
+        configs += [
+            triton.Config(
+                dict(
+                    BLOCK_SIZE_M=bm,
+                    BLOCK_SIZE_N=bn,
+                    BLOCK_SIZE_K=bk,
+                    WARP_SPEC=False,
+                    GROUP_SIZE_M=1,
+                    A_MEMORY_MODE=a_mode,
+                    B_MEMORY_MODE="host_descriptor",
+                    PACKED_SCHEDULE=False,
+                    PIPELINE="k_loop",
+                    SWAP_AB=True,
+                ),
+                num_warps=4,
+                num_stages=stages,
+                pre_hook=grouped_pre_hook,
+            )
+            for bm, bn, (bk, stages), a_mode in itertools.product(
+                (16, 32), (64, 128), ((128, 3), (128, 4), (256, 2), (256, 3)), ("pointer", "host_descriptor")
+            )
+        ]
+    return configs
+
+
+def mx_weight_only_grouped_configs():
+    configs = get_accelerator_autotuning_configs(
+        group_sizes_m=GROUPED_GROUP_SIZES_M,
+        packed_schedule=True,
+        swap_ab_prefill=True,
+        tune_block_nk=True,
+        tune_block_m=True,
+        warp_spec=True,
+        compute_modes=("dot", "dot_scaled"),
+        a_memory_modes=("descriptor", "pointer"),
+        b_memory_modes=("descriptor", "pointer"),
+        pre_hook=grouped_pre_hook,
+    )
+    for config in configs:
+        config.kwargs["PIPELINE"] = "k_loop"
+    # Overlap consecutive output tiles behind the computed-lhs prefill seeds.
+    for config in [c for c in configs if c.kwargs["SWAP_AB"] and c.num_stages == 2]:
+        for packed in (False, True):
+            seed = triton.Config(
+                dict(config.kwargs, PACKED_SCHEDULE=packed),
+                num_warps=config.num_warps,
+                num_stages=config.num_stages,
+                pre_hook=config.pre_hook,
+            )
+            configs.extend(pipeline_autotuning_configs([seed], ("tile_loop", "flattened")))
+    # one-row tiles on the CUDA-core reduce (the batched kernel's decode arm), below half a routed row per expert
+    # (grouped_scalar_decode_pruner): a fine decode grid instead of a mostly empty MMA tile
+    scalar = narrow_scalar_autotuning_configs(
+        block_ms=(1,),
+        block_ns=(8, 16, 32),
+        WARP_SPEC=False,
+        PACKED_SCHEDULE=False,
+        SWAP_AB=True,
+        PIPELINE="k_loop",
+        GROUP_SIZE_M=1,
+        A_MEMORY_MODE="pointer",
+        B_MEMORY_MODE="pointer",
+    )
+    for config in scalar:
+        config.pre_hook = grouped_pre_hook
+    return configs + scalar
+
+
+def full_precision_grouped_configs():
+    """The grouped dot grid, plus on sm_100 the output-tile pipelines, 256-row tiles, and swapped token tiles: weight
+    rows on the tcgen05 M side and a 16-128-row token tile on N, for experts holding a few dozen rows
+    (``grouped_swap_scope_pruner``)."""
+    configs = grouped_dot_configs()
+
+    for config in configs:
+        config.kwargs["PIPELINE"] = "k_loop"
+        config.kwargs["SWAP_AB"] = False
+
+    if is_sm10x():
+        seeds = [
+            c
+            for c in configs
+            if c.kwargs["WARP_SPEC"]
+            and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+            and c.kwargs["BLOCK_SIZE_M"] == 128
+            and c.kwargs["BLOCK_SIZE_K"] == 64
+            and c.num_stages == 4
+            and (c.kwargs["BLOCK_SIZE_N"], c.num_warps) in ((128, 8), (256, 4))
+        ]
+        configs.extend(pipeline_autotuning_configs(seeds, ("tile_loop", "flattened")))
+        # 256-row tiles: two M=128 MMAs per CTA read each weight tile once for an expert's ~192-256 rows, where
+        # two 128-row tiles fetch it twice (DeepSeek-V4 gate|up + GLU, B200: 2238 vs 2460us). The packed schedule
+        # is built for BM=128 only.
+        configs.extend(
+            triton.Config(
+                dict(
+                    BLOCK_SIZE_M=256,
+                    BLOCK_SIZE_N=bn,
+                    BLOCK_SIZE_K=64,
+                    WARP_SPEC=True,
+                    GROUP_SIZE_M=g,
+                    PACKED_SCHEDULE=False,
+                    A_MEMORY_MODE="host_descriptor",
+                    B_MEMORY_MODE="host_descriptor",
+                    PIPELINE="k_loop",
+                    SWAP_AB=False,
+                ),
+                num_warps=w,
+                num_stages=st,
+                pre_hook=grouped_pre_hook,
+            )
+            for bn in (64, 128)
+            for g in (1, 8)
+            for w in (4, 8)
+            for st in (3, 4)
+        )
+        configs.extend(
+            clone_config(c, SWAP_AB=True)
+            for c in list(configs)
+            if c.kwargs["BLOCK_SIZE_M"] in (16, 32, 64, 128)
+            and c.kwargs["BLOCK_SIZE_N"] == 128
+            and c.kwargs["PIPELINE"] == "k_loop"
+            and not c.kwargs["SWAP_AB"]
+        )
+
+    return configs
+
+
+# Widest N tile the raw-activation (per-expert calibrated) arm survives; see
+# raw_activation_pointer_pruner for the bisect.
+RAW_ACT_MAX_BN = 128
+
+
+def grouped_scalar_decode_pruner():
+    """``early_config_prune`` admitting the grouped kernels' ``"scalar"`` CUDA-core arm only below half a routed
+    row per expert (``2 * S < num_experts``): there the one-row tiles give single-token decode a fine grid (B200,
+    Qwen3-30B-A3B INT4 gate|up T=1: 11.1 -> 7.0 us); from half a row up the MMA tile measured faster (T=8: 34.5 vs
+    37.1 us), and at four rows the extra path anchor spent the down projection's trials on the wrong tiles (T=64:
+    35.3 -> 60.6 us)."""
+
+    def ok(c, args):
+        return c.kwargs.get("COMPUTE_MODE") != "scalar" or 2 * args["S"] < args["num_experts"]
+
+    return config_filter(ok)
+
+
+def mxfp4_operand_warps_pruner():
+    """``early_config_prune`` for a Triton 3.6 trap in the grouped MX kernel when an E2M1 operand meets MX (32-group)
+    scales, either MXFP4 activations or the fused MXFP4 requant of the gate|up GLU: non-warp-specialized
+    ``dot_scaled`` configs with a TMA-descriptor A and a 128-row tile at 4 or 8 warps hit an illegal instruction,
+    which poisons the context for every later launch. Measured by running every admitted config in order on B200
+    (MXFP8 weights, N=128 K=256): with MXFP4 output, 32 of 200 trap with swizzled output scales and 116 of 1200 with
+    row-major ones; with MXFP4 activations every config outside this set runs. All traps are inside the set. Pointer
+    A, BM <= 64, warp specialization, 2 and 16 warps all run. Some 8-warp 5-6 stage configs also run, but which ones
+    moves with BN and the scale layout, so all of 8 warps is fenced. MXFP8 activations and output, and NVFP4, run the
+    same configs. Applies below Triton 3.7 only."""
+
+    def ok(c, args):
+        if c.kwargs.get("COMPUTE_MODE") != "dot_scaled" or c.kwargs.get("WARP_SPEC"):
+            return True
+        if c.kwargs.get("A_MEMORY_MODE", "pointer") == "pointer":
+            return True
+        return c.kwargs["BLOCK_SIZE_M"] < 128 or c.num_warps not in (4, 8)
+
+    def when(args):
+        e2m1 = args["A"].dtype == torch.uint8 or args.get("OUTPUT_FORMAT") == "mxfp4"
+        return args.get("SCALE_GROUP_K") == 32 and e2m1 and not is_triton_greater_or_equal("3.7")
+
+    return config_filter(ok, when=when)
+
+
+def dgrad_grouped_warps_pruner():
+    """``early_config_prune`` for a Triton 3.6 miscompile in the grouped dgrad kernel's top-k accumulate launch: one
+    config, 2 warps / 3 stages with a BM=128 BN=128 BK=256 pointer-dY / descriptor-W tile, returns WRONG values (B200,
+    MXFP8 W, relative error 1.39 in 3/3 processes). Every other admitted config is correct on 3.6, and this one at
+    4 warps or on 3.7.1 / 3.9 is too. Applies below Triton 3.7 only."""
+    bad = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 256,
+        "A_MEMORY_MODE": "pointer",
+        "B_MEMORY_MODE": "host_descriptor",
+        "num_warps": 2,
+        "num_stages": 3,
+    }
+
+    def ok(c, args):
+        kw = c.all_kwargs()
+        return not all(kw.get(k) == v for k, v in bad.items())
+
+    return config_filter(ok, when=lambda args: not is_triton_greater_or_equal("3.7"))
+
+
+def gated_pointer_weight_warp_spec_pruner():
+    """``early_config_prune`` dropping the ``warp_specialize`` configs that cannot lower on the
+    weight-only grouped MX kernel's GATE arm, where the stacked gate|up tile doubles the weight
+    extent to ``2 * BLOCK_SIZE_N``. With a pointer-mode weight (its masked load carries the
+    ``other=0.0`` constant the WS partitioner cannot tag) the automatic-warp-specialization pass
+    fails in ``TritonGPUOptimizePartitionWarps`` with ``RuntimeError: PassManager::run failed``,
+    but only where the partitioner also has to split a descriptor-mode A, 16 warps, or a
+    sub-128 M tile — plain pointer/pointer at BM=128 and w4/w8 compiles and is often the winner.
+
+    Region measured by tuning the GPT-OSS W4A16 problem (N=K=2880) with a fresh Triton cache and
+    an autotune ``log_path``: of 129 WS configs, the 12 that failed are exactly the ones this
+    predicate names, and it drops none of the 117 that compiled. Every failure sat in the GATE
+    shape — the ungated shape's 63 WS configs all compiled. Unfenced these are wasted compiles per
+    new shape (the tuner memoizes them only after paying once). The ``BM < 128`` clause rests on a
+    single observation, so it is the clause to revisit if a later probe contradicts it. CUDA-only;
+    a no-op for ungated launches.
+
+    NOT covered: the later ``dot_scaled`` arm adds 4 UNGATED failures (descriptor-A +
+    pointer-B at num_warps>=8), outside this predicate's GATE scope. Left unfenced on
+    purpose — the region separates only on a GATE x COMPUTE_MODE x A-mode x warps
+    interaction, and every predicate wide enough to catch it also dropped working configs
+    across the five probes. The tuner memoizes the 4 after paying once per shape, and this
+    fence was re-checked against the two-arm grid: 0/207 working configs dropped."""
+
+    def ok(c, args):
+        if not c.kwargs.get("WARP_SPEC"):
+            return True
+        if c.kwargs.get("B_MEMORY_MODE", "pointer") != "pointer":
+            return True
+        # Triton 3.9 lowers them (GPT-OSS 60/60 and Qwen3 59/60 forced drops correct, the 60th a clean OutOfResources)
+        return is_triton_greater_or_equal("3.9") or not (
+            c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
+            or c.num_warps >= 16
+            or config_dim(c, args, "BLOCK_SIZE_M") < 128
+        )
+
+    return config_filter(ok, when=lambda args: args.get("GATE", False) and get_active_device_type() == "cuda")
+
+
+def affine_scale_warp_spec_pruner():
+    """``early_config_prune`` dropping ``warp_specialize`` on the grouped MX AFFINE (row-major,
+    non-``SWIZZLED_SCALES``) scale path. Its per-(gathered-row, K-group) 2D pointer-gather scale
+    load carries an ``other=0.0`` constant the WS partitioner cannot tag — the automatic-warp-
+    specialization pass fails with ``'arith.constant' op does not have expected attribute
+    ttg.partition``. The swizzled arm (gate + non-gate) loads the scale through a TMA descriptor
+    (no such constant) and WS-compiles + wins, so the fused / deployment path keeps WS. CUDA-only;
+    a no-op where ``SWIZZLED_SCALES`` isn't a kernel arg (defaults to allowing WS)."""
+
+    def ok(c, args):
+        if not c.kwargs.get("WARP_SPEC"):
+            return True
+        return args.get("SWIZZLED_SCALES", True)
+
+    return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
+
+
+def packed_schedule_scope_pruner(min_bm: int = 128):
+    """``early_config_prune`` scoping ``PACKED_SCHEDULE`` rows to big-BM configs — the only
+    regime the packed resolve wins (register relief unlocking pressure-walled tiles: DSV3
+    bf16 forced pairs +10.7% at BM128 vs −12.5% at BM64/BN256 and a wash at BM32,
+    2026-08-06; both tuned crowns chose BM128). Everywhere else the inline resolve's free
+    ALU beats the packed arm's per-tile dependent loads, so those rows are tune-budget
+    dilution (the axis would double the grid; this keeps it +25%). Swapped tiles, whose BLOCK_SIZE_M is the token side,
+    do not lower with it in the MX, tensor and INT grouped kernels (Triton 3.9: every forced one a CompilationError)."""
+
+    def ok(c, args):
+        if not c.kwargs.get("PACKED_SCHEDULE"):
+            return True
+        return config_dim(c, args, "BLOCK_SIZE_M") >= min_bm
+
+    return config_filter(ok)
+
+
+def weight_only_dot_scaled_warps_pruner():
+    """``early_config_prune`` keeping the weight-only grouped kernel's non-warp-specialized
+    ``dot_scaled`` rows at ``num_warps=4``, the only count where that basin wins. On sm_10x the
+    basin is a sharp peak, and the tuner's anchor for it lands on 2 or 8 warps (the interior-anchor
+    rule ties 4 against 8, and 2 against 4), measures it 2-3x slow, and the TPE writes the whole
+    branch off. GPT-OSS-120B MXFP4 gate|up at T=2048 (B200, Triton 3.9), BM=32 BN=64 BK=128,
+    pointer A, TMA weight: 836 us at 4 warps, 1314 us at 2, 2097 us at 8; every tuned
+    ``dot_scaled`` crown on these shapes is at 4 warps. Real tunes with and without it::
+
+        gate|up MXFP4  T=512   982 -> 358 us     T=2048  1462 -> 924 us    T=8192 unchanged (dot)
+        down    MXFP4  T=2048  848 -> 461 us     gate|up MXFP8  T=2048  1089 -> 1039 us
+
+    Warp-specialized ``dot_scaled`` rows keep their counts: the partitioner sets their warps."""
+
+    def ok(c, args):
+        if c.kwargs.get("COMPUTE_MODE") != "dot_scaled" or c.kwargs.get("WARP_SPEC"):
+            return True
+        return c.num_warps == 4
+
+    return config_filter(ok, when=lambda args: is_sm10x())
+
+
+def tile_order_pruner(min_m_tiles_per_expert: int = 2):
+    """``early_config_prune`` on the grouped ``GROUP_SIZE_M`` tile order: where an expert averages fewer than two
+    M-tiles (``ceil(S / num_experts) < 2 * BLOCK_SIZE_M``, the quantity ``tokens_per_expert_bit_length`` buckets, so
+    one key never mixes regimes) no adjacent M-tiles share a weight tile, so only the row-major order (1) is kept and
+    the space is not widened (the remap is pure overhead there: DSV3 E256 block-FP8 down T2048, BM16: 1.016x).
+    Above that every depth is searched: the best one follows the expert size (fresh tunes, B200, Mixtral gate|up
+    T=16384 crowns 32, MXFP8 1.23x and row-wise FP8 1.06x the previous fixed order)."""
+
+    def ok(c, args):
+        bm = config_dim(c, args, "BLOCK_SIZE_M")
+        ordered = triton.cdiv(args["S"], args["num_experts"]) >= min_m_tiles_per_expert * bm
+        return ordered or c.kwargs.get("GROUP_SIZE_M", 1) == 1
+
+    return config_filter(ok)
+
+
+def warp_spec_scatter_epilogue_pruner(max_tile_bytes: int = 64 * 1024):
+    """``early_config_prune`` dropping warp-specialized K-loop configs whose scattered epilogue tile
+    exceeds ``max_tile_bytes``. The scattered store stages the tile through shared memory that reuses
+    the loop's operand ring, and a 128 KB tile (fp32 output, BM=128 by 256 columns: BN=256, or BN=128
+    gated with ``act_fn=None``) reads back corrupted rows (~2% of elements, up to 1e37) whenever the
+    K-iteration count is 1 modulo ``num_stages`` (B200, Triton 3.9: s=2 at 3/5 iterations, s=3 at
+    4/16, s=4 at 5). Descriptor stores, bf16 output, 64 KB tiles and non-warp-specialized loops
+    are correct. ``ACT_FN`` is not a tune key, so a gated tile counts as 2*BN wide."""
+
+    def ok(c, args):
+        if (
+            not c.kwargs.get("WARP_SPEC")
+            or c.kwargs.get("PIPELINE", "k_loop") != "k_loop"
+            or args.get("ScatterIdx") is None
+        ):
+            return True
+        knobs = {**args, **c.all_kwargs()}  # block-scaled kernels fix BLOCK_SIZE_N to the scale block as an argument
+        cols = (2 if knobs.get("GATE") else 1) * knobs["BLOCK_SIZE_N"]
+        return knobs["BLOCK_SIZE_M"] * cols * args["C"].element_size() <= max_tile_bytes
+
+    return config_filter(ok)
+
+
+def raw_activation_pointer_pruner():
+    """``early_config_prune`` scoping the RAW-activation arm to the pointer load and away from
+    warp specialization. A calibrated scale held per expert leaves ``A`` unquantized for the
+    kernel to quantize per tile (a gathered row serves several experts, so there is no single
+    pre-quantized form), which puts a quantize INSIDE the K-loop and changes its structure:
+
+    - the TMA gather cannot serve it at all (``async_tma_gather`` wants 4 contiguous elements
+      per thread and the lowering fails), which at a deployment shape left the tuner no config;
+    - ``BLOCK_SIZE_N`` above 128 traps the device at prefill scale — a sticky misaligned
+      address. Bisected on B200 / Triton 3.8 with a COLD tune cache (a warm one replays a safe
+      crown and hides it): holding BN <= 128 runs clean, while fencing warp specialization, the
+      packed schedule, or BK < 128 each still trap. So the tile width is the variable, not the
+      schedule, the memory mode or WS.
+
+    A pre-quantized ``A`` keeps the full grid, unchanged — which is what the grouped prefill
+    now hands it (``quantize_routed_rows_per_expert`` lays the routed rows out quantized once
+    the row count pays for the copy), so the raw arm is reached below that regime, or above it
+    when ``FINEGRAINED_FORCE_GATHER`` holds the gather. The BN fence is load-bearing there."""
+
+    def ok(c, args):
+        a = args.get("A")
+        if getattr(a, "dtype", None) == FP8_DTYPE or args.get("As") is None:
+            return True
+        return (
+            c.kwargs.get("A_MEMORY_MODE", "pointer") == "pointer"
+            and config_dim(c, args, "BLOCK_SIZE_N") <= RAW_ACT_MAX_BN
+        )
+
+    return config_filter(ok)
+
+
+def grouped_mx_swap_scope_pruner():
+    """``early_config_prune`` scoping the grouped MX kernel's ``SWAP_AB`` tiles (weight rows on the scaled MMA's M
+    operand, the token tile on N): ``dot_scaled`` only, the weight tile exactly the native 128 rows (``2 * BN`` under
+    GATE), ``BK >= 128`` (swapped scaled MMAs below it trap on UE8M0 scales, ``mx_config_pruner``), and affine scales:
+    the pre-swizzled activation-scale slab is laid out in 128-row expert tiles, which a BM < 128 token tile cannot
+    index yet. Non-swapped configs pass untouched."""
+
+    def ok(c, args):
+        if not c.kwargs.get("SWAP_AB"):
+            return True
+        rows = (2 if args.get("GATE") else 1) * config_dim(c, args, "BLOCK_SIZE_N")
+        if args.get("SWIZZLED_SCALES"):
+            # whole 128-row swizzled weight blocks: the gate|up tile is its two blocks (256 rows, two native MMAs)
+            rows_ok = config_dim(c, args, "BLOCK_SIZE_N") % 128 == 0 and rows <= 256
+        else:
+            rows_ok = rows == 128
+        return (
+            c.kwargs.get("COMPUTE_MODE") == "dot_scaled"
+            and rows_ok
+            and config_dim(c, args, "BLOCK_SIZE_K") >= 128
+            and not c.kwargs.get("PACKED_SCHEDULE")
+        )
+
+    return config_filter(ok)
+
+
+def grouped_swap_scope_pruner(max_rows_per_expert: int = 128):
+    """``early_config_prune`` admitting a grouped kernel's swapped token tiles (weight rows on the MMA M side) only
+    while experts average fewer than ``max_rows_per_expert`` routed rows: there a 16-64-row token tile beats the
+    mostly empty unswapped tile (BF16, B200: up to 6% per GEMM at T=64-1024), while from 128 rows the unswapped
+    tcgen05 tiles win every key and the swapped rows only spend the tune's trials. Non-swapped configs pass."""
+
+    def ok(c, args):
+        # tokens_per_expert_bucket: bit_length(ceil(S / E)) + 4 from one row per expert up
+        max_bucket = (max_rows_per_expert - 1).bit_length() + 4
+        return not c.kwargs.get("SWAP_AB") or args["tokens_per_expert_bit_length"] <= max_bucket
+
+    return config_filter(ok)
+
+
+def swizzled_scales_bm_pruner():
+    """``early_config_prune`` pinning the grouped MX pre-swizzled (``SWIZZLED_SCALES``) arm to
+    ``BLOCK_SIZE_M == 128`` and a whole-128-block ``BLOCK_SIZE_N``. BM: the offline act-quant lays each expert's scale
+    slab out 128-padded, and the kernel's per-tile scale-block index (``pid_m``) only lines up
+    when the M tile is exactly 128 (``build_tile_layout`` pads experts on the same granularity).
+    BN: the scale is read as whole 128-row SWIZZLE_32_4_4 blocks off the descriptor (under GATE,
+    the gate 128-block + the up 128-block stacked into the 2*BN tile); a sub-128 BN would need a
+    partial-block read the descriptor can't express, while any whole multiple is a multi-block bulk
+    load the pre_hook sizes per config — BN=256 wins the down GEMM (665 -> 576us at DSV4 prefill,
+    bit-identical; GATE at 256 is the scaled-MMA width cap's veto, ``mx_config_pruner``).
+
+    Both pins are swizzled-slab properties, so the un-swizzled (affine) arm keeps every BM and
+    BN: ``build_tile_layout`` tiles any BM with a row mask, and the affine act-scale read is
+    indexed by the gathered row, not ``pid_m``."""
+
+    def ok(c, args):
+        # a swapped token tile gathers its act scales by row (grouped_mx_swap_scope_pruner): only BN is pinned
+        return (c.kwargs.get("SWAP_AB") or config_dim(c, args, "BLOCK_SIZE_M") == 128) and config_dim(
+            c, args, "BLOCK_SIZE_N"
+        ) % 128 == 0
+
+    return config_filter(ok, when=lambda args: args.get("SWIZZLED_SCALES"))
+
+
+def block_static_grouped_matmul_pruner():
+    """``early_config_prune`` for the static block-FP8 grouped kernel's own dead cell, on top of the
+    inherited block-dynamic map: a warp-specialized ``BLOCK_SIZE_M = 128`` gate|up tile with a
+    pointer A and a descriptor B overflows tensor memory (576 > 512 columns) at every stage count,
+    while pointer/pointer at the same tile compiles (B200, Triton 3.8, BN = 128 stacked)."""
+
+    def ok(c, args):
+        return not (
+            args.get("GATE")
+            and c.kwargs.get("WARP_SPEC")
+            and config_dim(c, args, "BLOCK_SIZE_M") == 128
+            and c.kwargs.get("A_MEMORY_MODE", "pointer") == "pointer"
+            and c.kwargs.get("B_MEMORY_MODE", "pointer") != "pointer"
+        )
+
+    return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
+
+
+def block_dynamic_grouped_matmul_pruner():
+    """``early_config_prune`` for the block-dynamic grouped kernel: the Triton 3.7.1
+    pipeliner-race guard, sized to its four-load-stream single-dot K-loop. The GATE arm
+    shares the guard: post-activation-prequant it dots the stacked gate|up as the same
+    single-dot loop (one wider weight tile, not a second dot/load stream) and was
+    flake-verified race-free cross-process. Measured on sm_100, 15-fresh-process flake
+    runs per cell, big and tiny shapes:
+
+    - ``warp_specialize`` compiles iff ``num_warps % 4 == 0`` (its async partitions) and
+      ``BLOCK_SIZE_M >= 64``, and is race-free everywhere it compiles — but on the POINTER
+      arm it hits a lowering wall: "'arith.constant' op does not have expected attribute
+      ttg.partition" -> PassManager::run failed (TritonGPUPipeline). The descriptor arm
+      always compiles. The obvious suspect — the masked activation load's ``other=0.0``,
+      which is the known cause of the analogous mx-grouped fence — was PROBED and is NOT
+      it: dropping the mask entirely leaves every pointer cell below still failing, so the
+      trigger is structural to the pointer arm, not that constant. Do not re-try the
+      clamp-not-mask rewrite on this basis. Two INDEPENDENT legs, forced-config matrices,
+      2026-08-21 B200:
+        * ``num_warps >= 16`` fails at BM 64 AND 128, with fp32 scales as well as UE8M0 —
+          a property of this loop under WS, not of the scaled MMA.
+        * uint8/UE8M0 ``As`` on a native-M ``BLOCK_SIZE_M >= 128`` tile (the implicit
+          ``dot_scaled`` arm) fails at every warps/stages cell: pointer 0/6, descriptor
+          4/6 + 2 smem.
+      Combined with the race guard below, the descriptor arm is the only BM=128 route for
+      UE8M0 grouped — which is what makes the native tcgen05 tile reachable at all here.
+    - The default pipeliner RACES at ``BLOCK_SIZE_M >= 64`` (3/15 wrong at BM64/w8) and is
+      clean at BM16/32.
+
+    The regions are disjoint, so per ``BLOCK_SIZE_M``: BM >= 64 keeps only the compilable
+    WS configs, BM < 64 keeps only non-WS. CUDA-only — the race is a CUDA pipeliner
+    artifact and the WS axis isn't emitted elsewhere.
+
+    Also attached to the STATIC grouped kernel as an INHERITED guard: its three-load-stream
+    K-loop (scalar act scale preloaded, no per-row ``as`` stream) was never flake-mapped —
+    race soundness is per-loop-structure, so this map may over-fence it (perf cost) or, if
+    the 3-stream loop races elsewhere, under-fence it. Re-map with multi-process flake runs
+    before trusting the static attachment."""
+
+    def ok(c, args):
+        bm = config_dim(c, args, "BLOCK_SIZE_M")
+        if bm < 64:
+            return not c.kwargs.get("WARP_SPEC")
+        if not (c.kwargs.get("WARP_SPEC") and c.num_warps % 4 == 0):
+            return False
+        if c.kwargs.get("A_MEMORY_MODE") == "pointer":
+            if c.num_warps >= 16:
+                return False
+            if getattr(args.get("As"), "dtype", None) == torch.uint8 and bm >= 128:
+                return False
+        return True
+
+    return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
+
+
+def mx_grouped_smem(c, args) -> int:
+    """``mx_dynamic_matmul_grouped_kernel``'s ``dot_scaled`` K loop. One buffered set is the A and weight tiles (FP4
+    packed, but byte-padded for a mixed FP8 x FP4 tcgen05 MMA) plus the scale tiles that stream with them:
+    TMA-loaded (``SWIZZLED_SCALES``) ones always, row-major ones under ``affine_scales_stream``. The native scaled
+    MMA (unswapped, BM >= 128, tcgen05) with TMA scales keeps ``num_stages`` sets, everything else
+    ``num_stages - 1``. At BM=64 Triton upcasts to a plain bf16 tcgen05 dot and
+    adds the decoded weight tile. Unmodeled: the ``mma.sync`` upcast tiles of a 16-warp loop, which reuse the
+    pipeline buffers and only show (<= 64 KB) when those are smaller. Measured fit verdicts: 31912 compiled configs
+    over 14 launches (MXFP8/MXFP4/NVFP4/W4A8, swizzled and affine scales), none mispredicted."""
+    k = c.kwargs
+    rows = weight_rows(args, k["BLOCK_SIZE_N"])
+    bm, bk, stages, warps = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
+    per_set = bm * k_bytes(args["A"], bk) + rows * k_bytes(args["B"], bk)
+
+    if k.get("COMPUTE_MODE") != "dot_scaled":
+        return (stages - 1) * per_set
+
+    group = 16 if args["Bs"].dtype == torch.float8_e4m3fn else 32
+    sb = bk // group
+    swap, swizzled = k.get("SWAP_AB"), args.get("SWIZZLED_SCALES")
+    tc = tcgen05_dot(64, warps)
+    native = tc and not swap and bm >= 128
+
+    if (native or (tc and swap)) and args["B"].dtype in FP4_STORAGE and args["A"].dtype not in FP4_STORAGE:
+        # a mixed FP8 x FP4 tcgen05 MMA (kind::f8f6f4) reads FP4 padded to a byte per value
+        per_set += rows * bk // 2
+
+    if swizzled:
+        per_set += (bm + rows) * sb
+    else:
+        affine = ((args.get("As"), bm), (args["Bs"], rows))
+        per_set += sum(n * sb for t, n in affine if affine_scales_stream(t, n, sb, warps))
+
+    sets = stages if native and swizzled else stages - 1
+    # its decoded weight tile and the scale-broadcast scratch (<= 8 B a thread, measured)
+    upcast = 2 * bk * rows + 256 * warps if tc and not swap and bm == 64 else 0
+    return sets * per_set + upcast
+
+
+def mx_weight_only_grouped_smem(c, args) -> int:
+    """``mx_weight_only_matmul_grouped_kernel``: bf16/fp16 A tiles and raw MX weight tiles (FP4 packed), each
+    ``num_stages`` deep under warp specialization with a TMA load, else ``num_stages - 1``, plus the arm's restaged
+    tile: the ``dot_scaled`` upcast MMA reads a bf16 copy of A (a TMA-fed warp-specialized loop also stages its
+    fp32 accumulator); a tcgen05 ``dot`` stages the decoded weight tile (its A copy goes to tensor memory), an
+    ``mma.sync`` ``dot`` restages A in its operand layout, and either ``dot`` may restage the UE8M0 scale tile outside
+    warp specialization. The CUDA-core ``scalar`` arm stages nothing. Measured fit verdicts: 48792 compiled configs
+    over 6 launches (GPT-OSS MXFP4 and MXFP8, decode to prefill), none mispredicted."""
+    k = c.kwargs
+    if k.get("COMPUTE_MODE") == "scalar":
+        return 0
+    rows = weight_rows(args, k["BLOCK_SIZE_N"])
+    bm, bk, stages = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages
+    a = args["A"]
+    ws = k.get("WARP_SPEC")
+    tma_a, tma_b = tma_operands(c)
+    a_tile = bm * bk * a.element_size()
+    scaled = k.get("COMPUTE_MODE") == "dot_scaled"
+    tc = tcgen05_dot(rows if scaled else bm, c.num_warps)
+    if scaled:
+        extra = a_tile + (4 * rows * bm if ws and (tma_a or tma_b) else 0)
+    else:
+        extra = rows * bk * a.element_size() if tc else a_tile
+        # the UE8M0 scale tile is restaged for the decode, except beside a TMA-loaded FP4 weight (measured)
+        if not ws and not (tma_b and args["B"].dtype in FP4_STORAGE):
+            # twice and at most 16 B a thread for tcgen05; one copy of at most a weight row a thread for mma.sync
+            sb = bk // 32
+            extra += min(2 * rows * sb, 512 * c.num_warps) if tc else min(rows, 32 * c.num_warps) * sb
+    a_sets = stages if ws and tma_a else stages - 1
+    b_sets = stages if ws and tma_b else stages - 1
+    return a_sets * a_tile + b_sets * rows * k_bytes(args["B"], bk) + extra
+
+
+def mx_weight_only_grouped_tmem(c, args) -> int:
+    """``weight_only_grouped_tmem`` for the MX weight-only kernel, whose tcgen05 ``dot`` also keeps its bf16 A tile
+    in tensor memory and whose ``dot_scaled`` arm puts the weight rows on the MMA M side with the upcast weights as
+    the tensor-memory operand. GPT-OSS gate|up (BN=256, BK=128): 512 + 64 = 576."""
+    k = c.kwargs
+    rows = weight_rows(args, k["BLOCK_SIZE_N"])
+    bm, bk = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"]
+    if k.get("COMPUTE_MODE") == "dot_scaled":
+        if not tcgen05_dot(rows, c.num_warps):
+            return 0
+        return (accumulator_buffers(c) * bm + bk // 2) * triton.cdiv(rows, 128)
+    if k.get("COMPUTE_MODE") == "scalar" or not tcgen05_dot(bm, c.num_warps):
+        return 0
+    return accumulator_buffers(c) * rows + bk // 2
+
+
+def block_fp8_weight_only_grouped_configs():
+    configs = grouped_dot_configs()
+    for config in configs:
+        config.kwargs.update(SWAP_AB=False, PIPELINE="k_loop")
+    # Decode tiles with the weight rows on the MMA's M side: an expert holding a row or two leaves most of a
+    # 16-row token tile empty (B200, E128 H=I=6144 top-4 gate|up T=64: 1477 -> 1360 us; Qwen3-30B-A3B T=8
+    # 37.1 -> 34.9 us). The INT grouped kernel measured slower swapped (its rows-major decode costs more).
+    configs.extend(
+        clone_config(c, SWAP_AB=True)
+        for c in list(configs)
+        if c.kwargs["BLOCK_SIZE_M"] <= 32
+        and c.kwargs["BLOCK_SIZE_N"] in (64, 128)
+        and c.kwargs["BLOCK_SIZE_K"] in (128, 256)
+    )
+    # Stage decoded weights on the MMA lhs and overlap consecutive output tiles.
+    if is_sm10x():
+        for packed in (False, True):
+            seed = triton.Config(
+                dict(
+                    BLOCK_SIZE_M=128,
+                    BLOCK_SIZE_N=64,
+                    BLOCK_SIZE_K=256,
+                    WARP_SPEC=True,
+                    PACKED_SCHEDULE=packed,
+                    SWAP_AB=True,
+                    A_MEMORY_MODE="host_descriptor",
+                    B_MEMORY_MODE="host_descriptor",
+                ),
+                num_warps=8,
+                num_stages=2,
+                pre_hook=grouped_pre_hook,
+            )
+            configs.extend(pipeline_autotuning_configs([seed], ("tile_loop", "flattened")))
+    return block_fp8_scale_mode_configs(configs)

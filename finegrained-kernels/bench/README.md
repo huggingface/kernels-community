@@ -20,18 +20,25 @@ FP8 weight-only cases. Its five rows are **decode | prefill** subplot pairs:
 - **unquantized (BF16)** — fused vs transformers `grouped_mm`/`batched_mm`, SonicMoE, vLLM,
   DeepGEMM BF16 and megablocks
 
-Baselines (the arms in `IMPL_COLORS`; each runs only on the formats it supports):
+Baselines, one module per library under `arms/` (each runs only on the formats it supports):
 
-| Stack | Arms |
-| --- | --- |
-| transformers | `transformers@main` (quantized experts through the `finegrained-fp8` hub kernel), `grouped_mm` / `batched_mm` (BF16) |
-| DeepGEMM | FP8, FP4, BF16 |
-| vLLM | `fused_moe`, CUTLASS FP8/FP4 GEMMs, Marlin (FP8 W8A16, MXFP4), humming |
-| FlashInfer | TRT-LLM routed MoE (block / per-tensor FP8, FP4), CUTLASS fused MoE, `mm_fp4` / `mm_mxfp8` |
-| torch / cuBLAS | `scaled_grouped_mm`, `scaled_mm` (linear rows, and per expert for row-wise MoE), runtime dequant + BF16 GEMM |
-| other | FBGEMM / MSLK, SonicMoE, OpenAI `triton_kernels` (MXFP4), megablocks (BF16 dMoE), nvfp4-gemm (transformers' `NVFP4Linear`) |
+| Library | Module | Arms |
+| --- | --- | --- |
+| transformers | `arms/hf_transformers.py` | `transformers@main` (quantized experts through the `finegrained-fp8` hub kernel), `grouped_mm` / `batched_mm` (BF16) |
+| DeepGEMM | `arms/deepgemm.py` | FP8, FP4, BF16 (through transformers' DeepGEMM integration) |
+| vLLM | `arms/vllm.py` | `fused_moe`, CUTLASS FP8/FP4 GEMMs, Marlin (FP8 W8A16, MXFP4) |
+| humming | `arms/humming.py` | vLLM's Humming linear and MoE backends |
+| FlashInfer | `arms/flashinfer.py` | TRT-LLM routed MoE (block / per-tensor FP8, FP4), CUTLASS fused MoE, `mm_fp4` / `mm_mxfp8` |
+| torch / cuBLAS | `arms/pytorch.py` | `scaled_grouped_mm`, `scaled_mm` (linear rows, and per expert for row-wise MoE), runtime dequant + BF16 GEMM (`torch_weight_only`) |
+| FBGEMM / MSLK | `arms/fbgemm.py` | rowwise FP8 grouped GEMM |
+| OpenAI triton_kernels | `arms/triton_kernels.py` | MXFP4 experts (transformers' GPT-OSS path) |
+| SonicMoE / megablocks | `arms/sonicmoe.py`, `arms/megablocks.py` | BF16 MoE (megablocks' dMoE) |
+| nvfp4-gemm | `bench_moe.py` (linear rows) | transformers' `NVFP4Linear` kernel |
+| finegrained-kernels | `arms/finegrained.py` | ours, plus the reference arms: runtime and load-time dequantize + our BF16 GEMM |
 
-Each is import-guarded: a missing dependency skips that baseline instead of failing the run.
+Each is import-guarded: a missing dependency skips that baseline instead of failing the run. `bench_moe.py` holds
+the problems, the `ARMS` registry, timing, CSV and plotting; `common.py` the CLI, device state and the helpers
+several libraries share.
 
 Every cell runs in three modes: `eager`, `cudagraph` (decode's deployment mode), and
 `compile` (`torch.compile(max-autotune, fullgraph)`). Failures stay in the CSV; the other modes

@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -163,7 +161,7 @@ def _route_one_block_kernel(
     counts = tl.histogram(key, NUM_EXPERTS, mask=key < NUM_EXPERTS)
     tl.store(ExpertStart, 0)
     tl.store(ExpertStart + 1 + tl.arange(0, NUM_EXPERTS), tl.cumsum(counts, 0))
-    src = tl.sort((key.to(tl.uint64) << 32) | offs.to(tl.uint64)).to(tl.uint32).to(tl.int32)
+    src = tl.sort((key.to(tl.uint64) << 32) | offs.to(tl.uint64)).to(tl.int32)  # the low word: the source row
     tl.store(Perm + offs, src, mask=in_range)
     tl.store(PermToken + offs, src // NUM_TOP_K, mask=in_range)
 
@@ -509,6 +507,26 @@ def resolve_grouped_tile(
     return pid_n, expert_id, expert_id64, in_row, out_row, row_mask, offs_bn, row0, n_off, m_start
 
 
+# ``PIPELINE`` names the loop the compiler software-pipelines, and warp-specializes under ``WARP_SPEC``:
+# - ``"k_loop"``: each output tile's K loop;
+# - ``"tile_loop"``: a persistent kernel's loop over output tiles, so the next tile's loads stream while this one's
+#   MMAs run;
+# - ``"flattened"``: the tile loop with the K loop flattened into it (``tl.range(flatten=True)``).
+
+
+@triton.constexpr_function
+def specialize_tile_loop(pipeline, warp_spec):
+    """Whether the persistent tile loop is warp-specialized: ``WARP_SPEC`` under a tile-loop ``PIPELINE``."""
+    return warp_spec and pipeline != "k_loop"
+
+
+@triton.constexpr_function
+def single_buffered_acc(pipeline, acc_cols):
+    """Whether a pipelined tile loop keeps a single accumulator: double-buffered, a 256-column one (a stacked gate|up
+    tile) plus its scales would need 576 of the 512 tensor-memory columns, so the epilogue waits instead."""
+    return pipeline != "k_loop" and acc_cols > 128
+
+
 @triton.jit
 def grouped_tile_schedule(
     Schedule,
@@ -695,7 +713,5 @@ def expand_regime(S_rows: int, num_experts: int) -> bool:
     bit-identical; Triton 3.9): DeepSeek-V3 FP8 block-dynamic 6533 -> 5713us, GLM-5.2 bf16
     7474 -> 6170, DeepSeek-V4 bf16 3854 -> 3644. The swizzled MX arm takes the routed-rows quant
     instead of a copy (``mx_dynamic_matmul_grouped``): DeepSeek-V4 W4A8 gate|up T=2048 605 -> 538us,
-    T=8192 1085 -> 967. ``FINEGRAINED_FORCE_GATHER=1`` is the A/B knob (never expand)."""
-    if os.environ.get("FINEGRAINED_FORCE_GATHER"):
-        return False
+    T=8192 1085 -> 967."""
     return S_rows >= 4096 and (not is_sm10x() or S_rows < 1024 * num_experts)
