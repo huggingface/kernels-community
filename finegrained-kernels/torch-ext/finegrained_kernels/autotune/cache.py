@@ -75,11 +75,7 @@ def tune_once(cache, file_name: str, load, tune):
     - ``load()``: the stored result, or None when there is none (or it is stale);
     - ``tune()``: ``(result, payload)``, ``payload`` the JSON-able record to store (None: do not store).
 
-    A stored result is used as is. Otherwise the key is tuned under ``tuning_lock``, loading again first: another
-    rank may have tuned it while this one waited."""
-    result = load()
-    if result is not None:
-        return result
+    Loads and tunes under ``tuning_lock``: a rank that waited on another loads its result instead of re-tuning."""
     with tuning_lock(cache, file_name):
         result = load()
         if result is not None:
@@ -95,14 +91,11 @@ def tune_once(cache, file_name: str, load, tune):
 
 @contextmanager
 def tuning_lock(cache, file_name: str):
-    """Serialize tuning of ONE key across every process sharing the Triton cache directory.
+    """Serialize tuning of one key across every process sharing the cache directory, so concurrent TP/EP ranks
+    store one config instead of each its own.
 
-    Held while a key is tuned and its crown published, so concurrent TP/EP ranks converge on the
-    same config instead of each crowning its own (see ``tune_once``). Advisory ``flock`` on
-    a sidecar file next to the crown; entirely best-effort — no cache dir, no ``fcntl``, or a lock
-    that cannot be taken within ``lock_timeout`` seconds (FINEGRAINED_AUTOTUNE_CONFIG; default 30 min, since the holder
-    is doing a real tune) all fall through to tuning locally. Losing the lock costs redundant work,
-    never correctness."""
+    An advisory ``flock`` on a ``.lock`` file beside the result, best-effort: no cache dir, no ``fcntl`` or a lock
+    held longer than ``lock_timeout`` falls through to tuning locally (redundant work, never wrong results)."""
     lock_file = None
     try:
         import fcntl
@@ -110,7 +103,8 @@ def tuning_lock(cache, file_name: str):
         cache_dir = getattr(cache, "cache_dir", None)
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
-            deadline = time.time() + load_autotune_config().get("lock_timeout", 1800.0)
+            timeout = load_autotune_config()["lock_timeout"]
+            deadline = time.time() + timeout
             lock_file = open(os.path.join(cache_dir, f"{file_name}.lock"), "w")
             while True:
                 try:
@@ -119,9 +113,7 @@ def tuning_lock(cache, file_name: str):
                 except BlockingIOError:
                     if time.time() > deadline:
                         logger.warning(
-                            "[autotune] %s: tuning lock held elsewhere for >%.0fs — tuning locally",
-                            file_name,
-                            time.time() - (deadline - 1800),
+                            "[autotune] %s: tuning lock held elsewhere for >%.0fs, tuning locally", file_name, timeout
                         )
                         lock_file.close()
                         lock_file = None

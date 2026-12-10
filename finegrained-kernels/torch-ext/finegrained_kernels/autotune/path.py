@@ -51,7 +51,7 @@ class PathAutotuner:
         self.name = fn.__name__
         self.paths = tuple(paths)
         self.cache: dict = {}
-        self.forced = load_autotune_config().get("force", {}).get(self.name)
+        self.forced = load_autotune_config()["force"].get(self.name)
         assert self.forced is None or self.forced in self.paths, (
             f"force {self.name}={self.forced!r}: not one of {self.paths}"
         )
@@ -79,8 +79,9 @@ class PathAutotuner:
     def choose(self, key: tuple, offered: tuple | None = None) -> str:
         """The path the running call takes for ``key``, among ``offered`` (default: every path), the paths valid for
         it. A function with several decisions (e.g. a cuBLAS route, then the activation quantization) offers each its
-        own paths. A single one needs no decision; where nothing can be timed (CUDA-graph capture, the fake-tensor
-        pass of a compiled caller, another decision's timing run) an undecided key takes the first offered."""
+        own paths. A single one needs no decision; where nothing can be timed (no CUDA or ROCm device, CUDA-graph
+        capture, the fake-tensor pass of a compiled caller, another decision's timing run) an undecided key takes the
+        first offered."""
         offered = self.paths if offered is None else tuple(offered)
         if len(offered) == 1:
             return offered[0]
@@ -99,7 +100,9 @@ class PathAutotuner:
 
         path = self.cache.get(key)
         if path is None:
-            if launches_skipped() or torch.cuda.is_current_stream_capturing() or self._tuning.get():
+            # timing replays CUDA graphs: ``torch.cuda`` covers ROCm (HIP), not XPU
+            untimeable = not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing()
+            if launches_skipped() or untimeable or self._tuning.get():
                 return offered[0]
             path = self.cache[key] = self._tune(key, offered)
         return path

@@ -44,8 +44,8 @@ from .scheduling import build_tile_layout, resolve_tile_inline
 def quantize_calibrated_act(vals, scale, OUT_DTYPE: tl.constexpr):
     """Static per-tensor activation quantization against a calibrated ``scale``, bit for bit with ModelOpt's input
     quantizer: ``vals / scale`` (a true divide; a reciprocal multiply rounds differently), clamped to the target's
-    range,
-    then INT8 rounded half-to-even (negative half-way values included; a cast would truncate) or saturating E4M3."""
+    range, then INT8 rounded half-to-even (negative half-way values included; a cast would truncate) or saturating
+    E4M3."""
     value = vals.to(tl.float32) / scale
     if OUT_DTYPE == tl.int8:
         value = tl.clamp(value, -128.0, 127.0)
@@ -56,6 +56,14 @@ def quantize_calibrated_act(vals, scale, OUT_DTYPE: tl.constexpr):
     else:
         value = tl.clamp(value, -448.0, 448.0)
     return value.to(tl.int8 if OUT_DTYPE == tl.int8 else tl.float8e4nv)
+
+
+@triton.jit
+def zero_fill(Out, numel, BLOCK: tl.constexpr = 1024):
+    """Zero ``numel`` int32s from one program, e.g. the consuming GEMM's split-K counters, saving it a launch."""
+    for start in range(0, numel, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        tl.store(Out + offs, tl.zeros((BLOCK,), tl.int32), mask=offs < numel)
 
 
 @triton.jit
@@ -1246,9 +1254,7 @@ def _fp8_act_quant_block_dynamic_kernel(
     kb = tl.program_id(1)
     if Zero is not None:
         if (pid_t == 0) & (kb == 0):
-            for i in range(0, zero_numel, 1024):
-                offs_z = i + tl.arange(0, 1024)
-                tl.store(Zero + offs_z, tl.zeros((1024,), tl.int32), mask=offs_z < zero_numel)
+            zero_fill(Zero, zero_numel)
     rows = (pid_t * BLOCK_T + tl.arange(0, BLOCK_T)).to(tl.int64)
     offs = kb * BLOCK_K + tl.arange(0, BLOCK_K)
     row_mask = rows < T
