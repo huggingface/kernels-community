@@ -2094,7 +2094,7 @@ def w8a8_block_static_fp8_matmul(
     A_q, _ = maybe_act_quant(
         A.view(M, K),
         lambda x: ((x.to(torch.float32) / As).clamp(-FP8_MAX, FP8_MAX).to(FP8_DTYPE), As),
-        w8a8_block_static_fp8_matmul.paths.choose((N, K, M.bit_length(), gate, str(A.dtype))) == "offline_quant",
+        w8a8_block_static_fp8_matmul.paths.choose((N, K, M.bit_length(), gate, A.dtype)) == "offline_quant",
     )
     # Host-TMA descriptors over (M, K)/(N, K); placeholder boxes re-bound per config by
     # rebind_bd_descriptors. Read only by the descriptor configs the tuner picks for wide-N
@@ -2387,7 +2387,7 @@ def mx_dynamic_matmul(
     else:
         offline = (
             mx_dynamic_matmul.paths.choose(
-                (N, K, M.bit_length(), activation_format, str(B.dtype), str(Bs.dtype), gate, str(A.dtype)),
+                (N, K, M.bit_length(), activation_format, B.dtype, Bs.dtype, gate, A.dtype),
                 offered=("inline_quant", "offline_quant"),
             )
             == "offline_quant"

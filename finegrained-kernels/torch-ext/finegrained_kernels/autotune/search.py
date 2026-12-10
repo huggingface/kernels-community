@@ -40,19 +40,23 @@ class ConfigSearch:
     """Mixin of ``BayesianAutotuner``: the search over one key's pruned configs."""
 
     def _search_signatures(self, configs: List[Config]):
-        signatures = []
+        """Each config's ``(dimension, value)`` pairs (a coupled group is one dimension), and every dimension's
+        distinct values."""
+        signatures, dim_vals = [], defaultdict(set)
         for config in configs:
             values = config.all_kwargs()
             signature = {(name,): value for name, value in values.items() if name not in self._coupled_names}
             for group in self.coupled_axes:
                 # a field some grid families leave at the kernel default (e.g. SWAP_AB) couples as None there
                 signature[group] = tuple(values.get(name) for name in group)
+            for dim, value in signature.items():
+                dim_vals[dim].add(value)
             signatures.append(tuple(sorted(signature.items())))
-        return signatures
+        return signatures, dim_vals
 
     def _bayesian_search(self, configs: List[Config], args, kwargs, key) -> Config:
         timings: Dict[int, float] = {}
-        sigs = self._search_signatures(configs)
+        sigs, dim_vals = self._search_signatures(configs)
 
         def bench_idx(idx: int) -> float:
             if idx in timings:
@@ -67,18 +71,8 @@ class ConfigSearch:
             self._log_result(key, configs[idx], timings[idx])
             return timings[idx]
 
-        # Distinct values per config dimension, for the TPE's Laplace smoothing.
-        dim_vals: Dict = defaultdict(set)
-        for sig in sigs:
-            for d, v in sig:
-                dim_vals[d].add(v)
-
-        # Seed phase: one BASIN ANCHOR per (COMPUTE_MODE, SWAP_AB) group, the most recent
-        # cached key's best (warm start), then seeded-random fill. The anchors guarantee every
-        # categorical basin gets at least one real measurement — without them the TPE's
-        # per-dimension model can write off a whole axis it never saw succeed (two dsv4 tunes
-        # shipped 25-60% slow winners because their random seeds only sampled a basin's dead
-        # configs), and coordinate descent can't recover a winner two coupled flips away.
+        # Seed: one anchor per basin, the closest tuned key's winner, then seeded-random configs. Without the anchors
+        # the TPE can write off a basin it never saw succeed (two DeepSeek-V4 tunes shipped 25-60% slow winners).
         n_startup = min(self.n_trials, max(2, self.n_startup_trials))
         anchors = self._basin_anchor_indices(configs) if self.basin_probes else []
         order = list(range(len(configs)))
@@ -89,43 +83,26 @@ class ConfigSearch:
         for idx in order[: max(n_startup, len(head))]:
             bench_idx(idx)
 
-        # TPE: split measured configs into good (top-gamma) / bad, build per-dimension value
-        # densities for each, and bench the unmeasured config maximizing log l(x) - log g(x)
-        # (Expected-Improvement proxy), updating the model after each measurement.
-        # inf (failed-to-compile) configs are EXCLUDED from the densities: a compile failure is
-        # evidence about that one joint shape (usually shared memory), not about its dimension
-        # values — counting them as "bad" buried SWAP_AB under a wall of BN=256 smem failures
-        # and made the tuner ship a 53µs winner while the 41µs swap config sat unbenched.
-        # They don't consume the trial budget either (n_trials = MEASURED configs; a failure
-        # stays in ``timings`` only as a skip-list entry) — the compile it burned is the one
-        # cost that can't be refunded here, which is what the smem/compile-guard pruners avoid.
+        # TPE (Tree-structured Parzen Estimator): split the measured configs into good (top ``gamma``) and bad, and
+        # bench the unmeasured config maximizing the per-dimension log l(x) - log g(x).
+        # - Failed configs stay out of the densities: a failure says something about one joint shape (usually shared
+        #   memory), not its values (counting them buried SWAP_AB under BN=256 failures: a 53 us winner over 41 us).
+        # - They do not use up ``n_trials`` either, so past ``max_failures`` of them the tuner warns, once: aborting
+        #   would break tunes that do find a winner after many rejects (MXFP4 W4A4 at a non-128 N).
         warned_failures = False
         while sum(1 for t in timings.values() if t != float("inf")) < self.n_trials:
-            # Failures don't consume the trial budget (above), which is right for a handful of
-            # smem/regs rejects but unbounded if a launch is broadly broken: the loop keeps
-            # picking, each pick costs an O(configs) TPE rescan, and the tune degenerates into a
-            # silent multi-hour spin instead of a diagnosable error. Cap the failures at the same
-            # budget as the measurements and fail loudly.
             if not warned_failures and sum(1 for t in timings.values() if t == float("inf")) >= self.max_failures:
-                # Loud, once, and non-fatal. Aborting here would break tunes that DO find a winner
-                # after many rejects (mxfp4 W4A4 at a non-128 N burns >100), trading a silent
-                # inefficiency for a hard failure. Warning keeps the waste visible — this is how
-                # ~100 dead compiles per mx tune (an IndexError in load_act_mx's inline-quant arm)
-                # were found at all — without gating the kernel on a diagnostic.
                 warned_failures = True
                 self._report_bench_failures()
                 logger.warning(
-                    "[autotune] %s: %d config(s) scored inf before the trial budget was met "
-                    "(%d of them UNEXPECTED failures — the rest are deliberate guard rejections: "
-                    "OutOfResources and tl.static_assert fences, which stock inf's internally). "
-                    "The unexpected ones are dead compile time every tune, and a pruner gap "
-                    "worth closing.",
+                    "[autotune] %s: %d config(s) failed before the trial budget was met, %d of them unexpectedly "
+                    "(the rest are OutOfResources and tl.static_assert fences): a pruner gap worth closing.",
                     self.fn_name,
                     sum(1 for t in timings.values() if t == float("inf")),
                     len(self._failures),
                 )
             ranked = sorted((i for i, t in timings.items() if t != float("inf")), key=timings.get)
-            if not ranked:  # nothing compiled yet — keep seeding in shuffled order
+            if not ranked:  # nothing compiled yet: keep seeding in shuffled order
                 nxt = next((i for i in order if i not in timings), None)
                 if nxt is None:
                     break
@@ -155,14 +132,12 @@ class ConfigSearch:
                 break
             bench_idx(best_i)
 
-        # Coordinate descent from the best config (of ``within``, the whole grid by default) until no neighbor
-        # improves. Where the pruners dropped a one-axis neighbor, the step lands on the nearest admitted config with
-        # the new value (fewest other axes changed, then nearest stage count): e.g. BK512 admits fewer stages than
-        # BK128, so a strict one-axis step stalled one move from a BK512 s3 winner (Qwen2.5 AWQ qkv M=64, 11.1
-        # vs 9.9 us).
         stage_dim = next((d for d, _ in sigs[0] if d == ("num_stages",)), None) if sigs else None
 
         def refine(within=None):
+            """Coordinate descent from the best config of ``within`` (default: every config) until no neighbor
+            improves. A one-axis neighbor the pruners dropped is replaced by the nearest admitted config with the new
+            value (fewest other axes changed, then nearest stage count): BK512 admits fewer stages than BK128."""
             for _ in range(self.max_refine_iters):
                 best_idx = min((i for i in timings if within is None or i in within), key=timings.get)
                 best_sig = sigs[best_idx]
@@ -190,8 +165,7 @@ class ConfigSearch:
                     break
 
         refine()
-        # Pair step: descent stops where the winner is two coupled flips away and each flip alone is slower (Qwen3
-        # INT4 gate|up T=64 crowned BN=256 / 8 warps at 83 us over BN=128 / 4 warps at 67 us). Bench the two-axis
+        # Pair step: descent stops where the winner is two flips away and each flip alone is slower. Bench the two-axis
         # neighbors whose new values both won somewhere, best first, then descend again from any winner.
         if self.max_pair_trials:
             best_by_value: Dict = defaultdict(lambda: float("inf"))
@@ -215,20 +189,16 @@ class ConfigSearch:
             if improved:
                 refine()
 
-        # Branch refinement: descend inside every other declared path branch from its own best, since the search
-        # judges a branch by its few configs (Qwen2.5 AWQ qkv M=64: a 2.7 ms swapped anchor got SWAP_AB written off
-        # for a 12.0 us tile while a swapped 9.85 us tile sat one step from the branch's best).
+        # Branch refinement: descend inside every other declared path branch too, since the search judges a branch by
+        # its few configs (a slow swapped anchor can write SWAP_AB off while a winning swapped tile is one step away).
         if self.path_anchor_axes and self.max_refine_iters:
             branch_of = [tuple(c.all_kwargs().get(k) for k in self.path_anchor_axes) for c in configs]
             winner = branch_of[min(timings, key=timings.get)]
             for branch in sorted({branch_of[i] for i, t in timings.items() if t != float("inf")} - {winner}, key=str):
                 refine({i for i, b in enumerate(branch_of) if b == branch})
 
-        # Crown RUNOFF: the search's single-shot timings carry enough noise to flip crowns
-        # between same-code tune rolls (gpt-oss prefill grouped rolled 1727-2150us on identical
-        # grids; the tuner's one RNG site is seeded, so noise is the only roll source). Re-time
-        # the top candidates back-to-back — same warmed process, adjacent in time, so they see
-        # the same clocks — and crown the winner of THAT comparison. Costs ~3 extra benches.
+        # Runoff: single-shot timings are noisy enough to flip winners between runs, so re-time the top 3 back to back
+        # (same clocks) and crown the winner of that comparison.
         finite = sorted((t, i) for i, t in timings.items() if t != float("inf"))
         finalists = list(timings)
         if self.runoff and len(finite) > 1:
@@ -240,23 +210,17 @@ class ConfigSearch:
         self.configs_timings = {configs[i]: t for i, t in timings.items()}
         # Other candidates still carry search-time samples, not comparable runoff measurements.
         best = min(finalists, key=timings.get)
-        if timings[best] == float("inf"):
-            # crowning an arbitrary broken config would persist it as `best` on disk and
-            # every later healthy process would replay it without re-tuning — the exact
-            # sticky-contaminated-context scenario inf-forgiveness exists to survive
+        if timings[best] == float("inf"):  # never store a broken config: later processes would replay it
             self._report_bench_failures()
             raise RuntimeError(
-                f"[bayesian-autotune] {self.fn_name}: every final candidate failed "
-                "— nothing correct to crown or persist; the context may "
-                "be trap-contaminated (retry in a fresh process) or the grid is broken "
-                "for this launch (see the failure report above)."
+                f"[bayesian-autotune] {self.fn_name}: every final candidate failed; the context may be "
+                "trap-contaminated (retry in a fresh process) or the grid is broken for this launch (see the failure "
+                "report above)."
             )
         return configs[best]
 
     def _log_result(self, key, config: Config, ms: float):
-        """Append one ``(key, config, ms)`` record as JSONL for offline analysis —
-        e.g. pruning configs that are consistently far off the per-key best. ``inf`` ms
-        marks a config that failed to compile/run (out of resources, etc.)."""
+        """Append one ``(key, config, ms)`` JSONL record (``inf``: failed to compile or run)."""
         if not self.log_path:
             return
         try:
@@ -275,18 +239,14 @@ class ConfigSearch:
             pass
 
     def _basin_anchor_indices(self, configs: List[Config]) -> List[int]:
-        """Interior representatives of categorical basins, plus a wide output tile
-        per declared compute path. All anchors come from the pruned grid."""
-        # Basin axes are DERIVED, not declared: a config kwarg with string or boolean
-        # values is a branch axis (different code path — compute mode, operand swap,
-        # warp specialization), which partitions the grid into disjoint performance
-        # basins. Numeric kwargs (tiles/warps/stages) are ordinal — the TPE's densities
-        # and coordinate descent handle those.
+        """One interior config per basin, plus a wide output tile per declared path branch.
+
+        A basin is one combination of the string and boolean kwargs (compute mode, operand swap, warp
+        specialization): different compiled code. Numeric kwargs are left to the TPE and the descent."""
         basin_axes = sorted({k for c in configs for k, v in c.kwargs.items() if isinstance(v, (bool, str))})
         if not basin_axes:
             return []
 
-        # A basin = the compute-path axes (constexprs selecting different compiled code).
         groups: Dict = {}
         for i, c in enumerate(configs):
             basin = tuple(c.kwargs.get(k) for k in basin_axes)
@@ -299,11 +259,8 @@ class ConfigSearch:
         coarse_seen = set()
         coarse_axes = [k for k in self.path_anchor_axes if k in basin_axes]
         for basin, idxs in groups.items():
-            # Choose the middle of every ordinal axis together. Lexicographic sorting
-            # ignores M and can put the "median" at extreme K/warps/stages. Each axis is
-            # scored by its value's rank normalized to [0, 1], so axes with many values
-            # do not outweigh axes with few; the anchor is the config closest to 0.5 on
-            # all of them (smallest squared distance), i.e. the basin's interior.
+            # The interior: the config closest to the middle of every numeric axis, each scored by its value's rank
+            # normalized to [0, 1] so axes with many values do not outweigh the others.
             values = [configs[i].all_kwargs() for i in idxs]
             # only the axes every config of the basin carries: a grid concatenated from several
             # generators can leave an axis (e.g. K_SLICES) off the configs of the others
@@ -326,8 +283,6 @@ class ConfigSearch:
             coarse = tuple(basin[basin_axes.index(k)] for k in coarse_axes)
             if coarse not in coarse_seen:
                 coarse_seen.add(coarse)
-                # The existing wide-tile anchor protects coupled output-tile ridges,
-                # with interior contraction/warps/stages rather than their largest corner.
 
                 def wide_order(i):
                     # largest output tile first; interior on the other axes breaks ties

@@ -43,6 +43,9 @@ KEYS = {
     "cache_dir": str,
 }
 
+# keys with no per-decorator default (the others default in the tuners' arguments)
+DEFAULTS = {"tracebacks": False, "lock_timeout": 1800.0, "compile_workers": 0, "force": {}}
+
 MODES = {
     # one measured config, no search phases: correctness runs, not performance
     "fast": {"n_trials": 1, "runoff": False, "basin_probes": False, "max_refine_iters": 0},
@@ -73,4 +76,4 @@ def load_autotune_config() -> dict:
     unknown = set(config) - set(KEYS)
     if unknown:
         raise ValueError(f'{ENV_VAR} has unknown keys {sorted(unknown)}; expected a subset of {sorted(KEYS)} or "mode"')
-    return {key: KEYS[key](value) for key, value in config.items()}
+    return {**DEFAULTS, **{key: KEYS[key](value) for key, value in config.items()}}
