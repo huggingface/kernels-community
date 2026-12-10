@@ -203,6 +203,24 @@ def weighted_reduce(
     return reduced
 
 
+def _validate_int_moe(
+    gate_up_proj, gate_up_proj_scale, down_proj, down_proj_scale, gate_up_zero, down_zero, hidden, intermediate
+):
+    """Both integer projections share a bit width, scale group size and zero-point recipe."""
+    error = "gate_up_proj and down_proj must use the same integer quantization recipe"
+    gate_up_int = gate_up_proj.dtype in INT_WEIGHT_DTYPES
+    down_int = down_proj.dtype in INT_WEIGHT_DTYPES
+    if not (gate_up_int and down_int) or gate_up_proj_scale is None or down_proj_scale is None:
+        raise ValueError(error)
+    gate_up_bits = int_weight_bits(hidden, gate_up_proj)
+    down_bits = int_weight_bits(intermediate, down_proj)
+    gate_up_groups, down_groups = gate_up_proj_scale.shape[-1], down_proj_scale.shape[-1]
+    # Per-channel recipes span each projection's own K; H and I need not match.
+    same_groups = gate_up_groups == down_groups == 1 or hidden // gate_up_groups == intermediate // down_groups
+    if gate_up_bits != down_bits or not same_groups or (gate_up_zero is None) != (down_zero is None):
+        raise ValueError(error)
+
+
 def _validate_moe(
     gate_up_proj,
     gate_up_proj_scale,
@@ -213,21 +231,12 @@ def _validate_moe(
     down_zero,
 ):
     """Both projections share a weight format, scale grouping and integer zero-point recipe."""
-    gate_up_int = gate_up_proj.dtype in INT_WEIGHT_DTYPES
-    down_int = down_proj.dtype in INT_WEIGHT_DTYPES
     hidden = down_proj.shape[-2]
     intermediate = gate_up_proj.shape[-2] // (2 if gate else 1)
-    if gate_up_int or down_int:
-        error = "gate_up_proj and down_proj must use the same integer quantization recipe"
-        if not (gate_up_int and down_int) or gate_up_proj_scale is None or down_proj_scale is None:
-            raise ValueError(error)
-        gate_up_bits = int_weight_bits(hidden, gate_up_proj)
-        down_bits = int_weight_bits(intermediate, down_proj)
-        gate_up_groups, down_groups = gate_up_proj_scale.shape[-1], down_proj_scale.shape[-1]
-        # Per-channel recipes span each projection's own K; H and I need not match.
-        same_groups = gate_up_groups == down_groups == 1 or hidden // gate_up_groups == intermediate // down_groups
-        if gate_up_bits != down_bits or not same_groups or (gate_up_zero is None) != (down_zero is None):
-            raise ValueError(error)
+    if gate_up_proj.dtype in INT_WEIGHT_DTYPES or down_proj.dtype in INT_WEIGHT_DTYPES:
+        _validate_int_moe(
+            gate_up_proj, gate_up_proj_scale, down_proj, down_proj_scale, gate_up_zero, down_zero, hidden, intermediate
+        )
         return
     gate_up_is_mx = is_mx(gate_up_proj, gate_up_proj_scale)
     if gate_up_proj_scale is None or down_proj_scale is None:

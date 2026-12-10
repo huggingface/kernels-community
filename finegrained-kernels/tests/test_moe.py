@@ -420,7 +420,9 @@ def _biases(problem: MoEProblem):
 
 def _zero_points(problem: MoEProblem):
     """The integer weights' zero points, one per scale group: ``(E, 2I, H // group)`` on gate_up and
-    ``(E, H, I // group)`` on down; ``None`` on a problem without them."""
+    ``(E, H, I // group)`` on down; ``None`` on a problem without them. Asymmetric recipes (GPTQ ``sym=False``, AWQ)
+    store an integer zero point ``z`` per group and decode ``(q - z) * scale``; symmetric ones use the fixed
+    midpoint ``2 ** (bits - 1)``."""
     if not problem.zero_points:
         return None, None
     E, H, inter = problem.num_experts, problem.hidden_dim, problem.intermediate_dim
