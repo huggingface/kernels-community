@@ -96,7 +96,7 @@ jobs:
       config: ${{ steps.validate.outputs.config }}
       matrix: ${{ steps.matrix.outputs.matrix }}
       tpu-kernel: ${{ steps.matrix.outputs.tpu-kernel }}
-      test-xpu: ${{ steps.xpu.outputs.enabled }}
+      xpu-build: ${{ steps.xpu.outputs.build }}
       skip-default-test: ${{ steps.matrix.outputs.skip-default-test }}
     steps:
       # Reject kernel names outside the safe charset before any step uses them.
@@ -250,8 +250,9 @@ jobs:
           MATRIX: ${{ steps.matrix.outputs.matrix }}
           CONFIG: ${{ steps.validate.outputs.config }}
         run: |
-          if [ -d "$CONFIG/tests" ] && jq -e 'any(.include[]; .backend == "xpu" and .arch == "x86_64-linux")' <<< "$MATRIX"; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          if [ -d "$CONFIG/tests" ]; then
+            build=$(jq -c '.include[] | select(.backend == "xpu" and .arch == "x86_64-linux")' <<< "$MATRIX")
+            echo "build=$build" >> "$GITHUB_OUTPUT"
           fi
 
   # Compile the kernel for each (backend, arch) pair; release mode also uploads to the Hub.
@@ -407,58 +408,6 @@ jobs:
           name: hub-upload-${{ matrix.backend }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/upload*.json
           retention-days: 1
-
-      - name: Build and export the XPU ci-test closure
-        if: needs.setup.outputs.test-xpu == 'true' && matrix.backend == 'xpu' && matrix.arch == 'x86_64-linux'
-        env:
-          KERNEL: ${{ needs.setup.outputs.kernel }}
-          TORCH: ${{ inputs.torch }}
-        run: |
-          variant=$(python3 .github/scripts/xpu_ci.py "$KERNEL" --torch "$TORCH")
-          artifact="$RUNNER_TEMP/xpu-ci"
-          mkdir -p "$artifact"
-          nix build -L --impure --file .github/scripts/xpu-ci.nix \
-            --argstr kernel "git+file://$PWD?dir=$KERNEL" --argstr variant "$variant" \
-            --out-link "$RUNNER_TEMP/xpu-test" --print-out-paths > "$artifact/test-path"
-          nix-store -qR "$RUNNER_TEMP/xpu-test" > "$RUNNER_TEMP/xpu-paths"
-          mapfile -t closure < "$RUNNER_TEMP/xpu-paths"
-          nix-store --export "${closure[@]}" | nix run nixpkgs#zstd -- -T0 > "$artifact/closure.nar.zst"
-
-      - name: Upload XPU ci-test closure
-        if: needs.setup.outputs.test-xpu == 'true' && matrix.backend == 'xpu' && matrix.arch == 'x86_64-linux'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: xpu-ci-test-closure
-          path: ${{ runner.temp }}/xpu-ci/
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 1
-
-  test-kernel-xpu:
-    permissions: {}
-    needs: [setup, build-kernel]
-    if: needs.setup.outputs.test-xpu == 'true'
-    runs-on:
-      group: hfc-intel-b60-1gpu
-    container:
-      image: ubuntu:24.04
-      options: --device=/dev/dri
-    timeout-minutes: 120
-    steps:
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: xpu-ci-test-closure
-
-      - name: Import the closure and run the XPU tests
-        shell: bash
-        env:
-          NIX_REMOTE: local
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends nix-bin zstd
-          nix-store --init
-          zstd -dc closure.nar.zst | nix-store --import > /dev/null
-          "$(cat test-path)/bin/ci-test-xpu"
 
   # Build the ci-test derivation and export its Nix closure as an artifact
   # so the GPU test job can import it on a GPU-enabled runner.
@@ -725,6 +674,125 @@ jobs:
         run: |
           "$CI_TEST_PATH/bin/ci-test"
 
+  plan-xpu-test:
+    permissions:
+      contents: read
+    needs: setup
+    if: needs.setup.outputs.xpu-build != ''
+    runs-on: ubuntu-latest
+    outputs:
+      variant: ${{ steps.plan.outputs.variant }}
+      revision: ${{ steps.checkout.outputs.commit }}
+    steps:
+      - name: Checkout kernel
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
+
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        with:
+          extra-conf: |
+            max-jobs = 2
+            cores = 4
+            sandbox-fallback = false
+      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        with:
+          name: huggingface
+        env:
+          USER: runner
+
+      - name: Select the XPU ci-test
+        id: plan
+        env:
+          KERNEL: ${{ needs.setup.outputs.kernel }}
+          TORCH: ${{ inputs.torch }}
+        run: |
+          variant=$(python3 .github/scripts/xpu_ci.py "$KERNEL" --torch "$TORCH")
+          echo "variant=$variant" >> "$GITHUB_OUTPUT"
+          echo "XPU test on Intel B60: ciTests.$variant" >> "$GITHUB_STEP_SUMMARY"
+
+  build-xpu-ci-test:
+    permissions:
+      contents: read
+    needs: [setup, plan-xpu-test]
+    if: needs.setup.outputs.xpu-build != ''
+    runs-on:
+      group: ${{ fromJSON(needs.setup.outputs.xpu-build).runner }}
+    timeout-minutes: 600 # 10h
+    outputs:
+      ci-test-path: ${{ steps.export-closure.outputs.ci-test-path }}
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan-xpu-test.outputs.revision }}
+
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        with:
+          extra-conf: |
+            max-jobs = ${{ fromJSON(needs.setup.outputs.xpu-build).max_jobs }}
+            cores = ${{ fromJSON(needs.setup.outputs.xpu-build).cores }}
+            sandbox-fallback = false
+      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        with:
+          name: huggingface
+        env:
+          USER: runner
+
+      - name: Build and export the XPU ci-test closure
+        id: export-closure
+        env:
+          KERNEL: ${{ needs.setup.outputs.kernel }}
+          VARIANT: ${{ needs.plan-xpu-test.outputs.variant }}
+        run: |
+          ci_test=$(nix build -L --impure --file .github/scripts/xpu-ci.nix \
+            --argstr kernel "git+file://$PWD?dir=$KERNEL" --argstr variant "$VARIANT" \
+            --out-link "$RUNNER_TEMP/xpu-test" --print-out-paths)
+          echo "ci-test-path=$ci_test" >> "$GITHUB_OUTPUT"
+          nix-store -qR "$ci_test" > "$RUNNER_TEMP/xpu-paths"
+          mapfile -t closure < "$RUNNER_TEMP/xpu-paths"
+          nix-store --export "${closure[@]}" | nix run nixpkgs#zstd -- -T0 > xpu-ci-test-closure.nar.zst
+
+      - name: Upload XPU ci-test closure
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: xpu-ci-test-closure
+          path: xpu-ci-test-closure.nar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  test-kernel-xpu:
+    permissions: {}
+    needs: build-xpu-ci-test
+    runs-on:
+      group: hfc-intel-b60-1gpu
+    container:
+      image: ubuntu:24.04
+      options: --device=/dev/dri
+    timeout-minutes: 120
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: xpu-ci-test-closure
+
+      - name: Import XPU ci-test closure
+        shell: bash
+        env:
+          NIX_REMOTE: local
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends nix-bin zstd
+          nix-store --init
+          zstd -dc xpu-ci-test-closure.nar.zst | nix-store --import > /dev/null
+
+      - name: Run XPU tests on the Intel B60
+        env:
+          CI_TEST_PATH: ${{ needs.build-xpu-ci-test.outputs.ci-test-path }}
+        run: |
+          "$CI_TEST_PATH/bin/ci-test-xpu"
+
   # Stable-ABI planning and builds have their own jobs so their failures cannot
   # prevent the normal build matrix or current-Torch tests from running.
   plan-minimum-torch-test-stable-abi:
@@ -897,6 +965,8 @@ jobs:
       - build-kernel
       - build-ci-test
       - test-kernel-gpu
+      - plan-xpu-test
+      - build-xpu-ci-test
       - test-kernel-xpu
       - plan-minimum-torch-test-stable-abi
       - build-minimum-torch-test
@@ -973,7 +1043,7 @@ jobs:
   # flake.lock), never executed, because this job holds a Hub write token.
   emit-status-event:
     if: always() && inputs.skip_build != true && needs.setup.outputs.skip != 'true'
-    needs: [setup, build-kernel, build-ci-test, test-kernel-gpu, test-kernel-rocm, test-kernel-xpu]
+    needs: [setup, build-kernel, build-ci-test, test-kernel-gpu, test-kernel-rocm, plan-xpu-test, build-xpu-ci-test, test-kernel-xpu]
     continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
