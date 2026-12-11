@@ -51,15 +51,12 @@ def _env_flag(name: str) -> bool:
 
 
 def get_loaded_nccl_libraries() -> Tuple[str, ...]:
-    """Paths of the NCCL libraries mapped into this process, in load order.
-
-    Only `libnccl.so*` counts: the net, tuner, profiler and RMA plugins (e.g. aws-ofi-nccl's
-    `libnccl-net-ofi.so` on EFA) are loaded by NCCL itself and are not a second NCCL.
-    """
+    """Paths of the NCCL libraries mapped into this process, in load order."""
     libraries = []
     with open('/proc/self/maps', 'r') as f:
         for line in f:
             path = line.strip().split(' ')[-1]
+            # NCCL plugins (`libnccl-net-*.so`, e.g. aws-ofi-nccl on EFA, `libnccl-tuner-*.so`, ...) are not NCCL
             if os.path.basename(path).startswith('libnccl.so') and path not in libraries:
                 libraries.append(path)
     return tuple(libraries)

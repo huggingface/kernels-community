@@ -1,6 +1,6 @@
 """
-kernels-community: `EPBuffer.dispatch` and `combine` as Torch ops (`deep_ep.ops.ep_*`), which trace under
-`torch.compile` and capture in CUDA graphs.
+`EPBuffer.dispatch` and `combine` as Torch ops (`deep_ep.ops.ep_*`), which trace under `torch.compile` and
+capture in CUDA graphs.
 
 - They run on the current stream and return tensors only. Rows past the received ones are zero.
 - They are differentiable: the backward of a dispatch is a combine and vice versa. `ep_combine` has no
@@ -8,8 +8,8 @@ kernels-community: `EPBuffer.dispatch` and `combine` as Torch ops (`deep_ep.ops.
 - The handle is `psum_num_recv_tokens_per_scaleup_rank`, `psum_num_recv_tokens_per_expert`,
   `recv_src_metadata`, `dst_buffer_slot_idx`, `token_metadata_at_forward` and `channel_linked_list`.
   The last two are the per-channel forwarding metadata of multi-node (hybrid mode) buffers, empty otherwise.
-- Expanded layout.
-- They take the buffer by `register` id: Torch ops cannot take Python objects.
+- They take the buffer by `register` id: Torch ops cannot take Python objects. Under `torch.compile` they
+  specialize on the id (`int(buffer_id)`), so each buffer gets its own graph.
 """
 
 import itertools
@@ -34,27 +34,35 @@ def register(buffer: EPBuffer) -> int:
     return buffer_id
 
 
-def _buffer(buffer_id) -> EPBuffer:
-    # Under torch.compile, an id seen with a second value becomes a SymInt: specialize on it, one graph per buffer
-    return _buffers[int(buffer_id)]
-
-
 def _zero_padding(rows: torch.Tensor, psum_per_expert: torch.Tensor) -> torch.Tensor:
     # Sync-free outputs are sized for the worst case
     return rows.masked_fill_((torch.arange(rows.size(0), device=rows.device) >= psum_per_expert[-1]).view(-1, 1), 0)
 
 
-def _ep_handle(buffer, topk_idx, handle, num_expanded_tokens, num_experts, num_max_tokens_per_rank,
-               num_sms) -> EPHandle:
+def _ep_handle(buffer, topk_idx, handle, num_expanded_tokens, num_experts, num_max_tokens_per_rank, num_sms):
     (psum_per_scaleup_rank, psum_per_expert, recv_src_metadata, dst_buffer_slot_idx,
      token_metadata_at_forward, channel_linked_list) = handle
     if buffer.num_scaleout_ranks == 1:
         token_metadata_at_forward = channel_linked_list = None
     # The unaligned per-expert counts are only read for zero padding: pass scratch
-    return EPHandle(True, num_experts, 1, num_max_tokens_per_rank, num_sms, topk_idx,
-                    recv_src_metadata.size(0), num_expanded_tokens, [], psum_per_scaleup_rank, psum_per_expert,
-                    torch.empty_like(psum_per_expert), recv_src_metadata, dst_buffer_slot_idx,
-                    token_metadata_at_forward, channel_linked_list)
+    return EPHandle(
+        do_expand=True,
+        num_experts=num_experts,
+        expert_alignment=1,
+        num_max_tokens_per_rank=num_max_tokens_per_rank,
+        num_sms=num_sms,
+        topk_idx=topk_idx,
+        num_recv_tokens=recv_src_metadata.size(0),
+        num_expanded_tokens=num_expanded_tokens,
+        num_recv_tokens_per_expert_list=[],
+        psum_num_recv_tokens_per_scaleup_rank=psum_per_scaleup_rank,
+        psum_num_recv_tokens_per_expert=psum_per_expert,
+        num_unaligned_recv_tokens_per_expert=torch.empty_like(psum_per_expert),
+        recv_src_metadata=recv_src_metadata,
+        dst_buffer_slot_idx=dst_buffer_slot_idx,
+        token_metadata_at_forward=token_metadata_at_forward,
+        channel_linked_list=channel_linked_list,
+    )
 
 
 def _num_channels(buffer, x, num_topk, num_experts, num_sms) -> int:
@@ -79,7 +87,7 @@ def _num_channels(buffer, x, num_topk, num_experts, num_sms) -> int:
 @torch.library.custom_op(add_op_namespace_prefix("ep_dispatch"), mutates_args=())
 def ep_dispatch(buffer_id: int, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor,
                 num_experts: int, num_max_tokens_per_rank: int, num_sms: int, do_cpu_sync: bool) -> List[torch.Tensor]:
-    recv_x, _, recv_topk_weights, handle, _ = _buffer(buffer_id).dispatch(
+    recv_x, _, recv_topk_weights, handle, _ = _buffers[int(buffer_id)].dispatch(
         x, topk_idx, topk_weights, num_experts=num_experts, num_max_tokens_per_rank=num_max_tokens_per_rank,
         num_sms=num_sms, do_cpu_sync=do_cpu_sync, do_expand=True)
     if not do_cpu_sync:
@@ -93,8 +101,8 @@ def ep_dispatch(buffer_id: int, x: torch.Tensor, topk_idx: torch.Tensor, topk_we
 
 
 @ep_dispatch.register_fake
-def _(buffer_id, x, topk_idx, topk_weights, num_experts, num_max_tokens_per_rank, num_sms, do_cpu_sync):
-    buffer = _buffer(buffer_id)
+def _ep_dispatch_fake(buffer_id, x, topk_idx, topk_weights, num_experts, num_max_tokens_per_rank, num_sms, do_cpu_sync):
+    buffer = _buffers[int(buffer_id)]
     # Specialize like the id: the worst-case sizes stay static
     num_experts, num_max_tokens_per_rank, num_sms = int(num_experts), int(num_max_tokens_per_rank), int(num_sms)
     num_tokens, num_topk = topk_idx.shape
@@ -131,7 +139,7 @@ def _(buffer_id, x, topk_idx, topk_weights, num_experts, num_max_tokens_per_rank
 def ep_cached_dispatch(buffer_id: int, x: torch.Tensor, topk_idx: torch.Tensor, handle: List[torch.Tensor],
                        num_expanded_tokens: int, num_experts: int, num_max_tokens_per_rank: int,
                        num_sms: int) -> torch.Tensor:
-    buffer = _buffer(buffer_id)
+    buffer = _buffers[int(buffer_id)]
     ep_handle = _ep_handle(buffer, topk_idx, handle, num_expanded_tokens, num_experts, num_max_tokens_per_rank,
                            num_sms)
     recv_x = buffer.dispatch(x, handle=ep_handle, num_sms=num_sms, do_expand=True)[0]
@@ -139,7 +147,8 @@ def ep_cached_dispatch(buffer_id: int, x: torch.Tensor, topk_idx: torch.Tensor, 
 
 
 @ep_cached_dispatch.register_fake
-def _(buffer_id, x, topk_idx, handle, num_expanded_tokens, num_experts, num_max_tokens_per_rank, num_sms):
+def _ep_cached_dispatch_fake(buffer_id, x, topk_idx, handle, num_expanded_tokens, num_experts,
+                             num_max_tokens_per_rank, num_sms):
     return x.new_empty(num_expanded_tokens, x.size(1))
 
 
@@ -147,14 +156,14 @@ def _(buffer_id, x, topk_idx, handle, num_expanded_tokens, num_experts, num_max_
 def ep_combine(buffer_id: int, x: torch.Tensor, topk_idx: torch.Tensor, handle: List[torch.Tensor],
                topk_weights: Optional[torch.Tensor], num_experts: int, num_max_tokens_per_rank: int,
                num_sms: int) -> Tuple[torch.Tensor, torch.Tensor]:
-    buffer = _buffer(buffer_id)
+    buffer = _buffers[int(buffer_id)]
     ep_handle = _ep_handle(buffer, topk_idx, handle, x.size(0), num_experts, num_max_tokens_per_rank, num_sms)
     combined_x, combined_topk_weights, _ = buffer.combine(x, ep_handle, topk_weights, num_sms=num_sms)
     return combined_x, x.new_empty(0, dtype=torch.float32) if combined_topk_weights is None else combined_topk_weights
 
 
 @ep_combine.register_fake
-def _(buffer_id, x, topk_idx, handle, topk_weights, num_experts, num_max_tokens_per_rank, num_sms):
+def _ep_combine_fake(buffer_id, x, topk_idx, handle, topk_weights, num_experts, num_max_tokens_per_rank, num_sms):
     num_tokens, num_topk = topk_idx.shape
     weights_shape = (0,) if topk_weights is None else (num_tokens, num_topk)
     return x.new_empty(num_tokens, x.size(1)), x.new_empty(weights_shape, dtype=torch.float32)
