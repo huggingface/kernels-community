@@ -112,7 +112,7 @@ def test_dD_head_split_across_blocks(block_size_n, monkeypatch):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("chunk_size", [64, 128, 256])
-@pytest.mark.skipif(torch.version.hip is not None, reason="reads the stack limit through the CUDA driver API")
+@pytest.mark.skipif(torch.version.cuda is None, reason="reads the stack limit through the CUDA driver API")
 def test_chunk_cumsum_bwd_autotune_keeps_stack_limit(chunk_size, dtype, monkeypatch):
     # A config that spills registers raises the CUDA per-thread stack limit, which is reserved for every resident
     # thread and never lowered (~1 GB on an H100). Autotuning launches every config, so none of them may spill.
@@ -126,10 +126,12 @@ def test_chunk_cumsum_bwd_autotune_keeps_stack_limit(chunk_size, dtype, monkeypa
     dt = torch.randn(batch, seqlen, nheads, device=device, dtype=dtype)
     A = -torch.rand(nheads, device=device)
     dt_bias = torch.randn(nheads, device=device)
+
     torch.cuda.synchronize()
     assert cuda.cuCtxSetLimit(CU_LIMIT_STACK_SIZE, ctypes.c_size_t(1024)) == 0
     _chunk_cumsum_bwd(ddA, ddt_out, dt, A, dt_bias=dt_bias, dt_softplus=True)
     torch.cuda.synchronize()
+
     limit = ctypes.c_size_t()
     assert cuda.cuCtxGetLimit(ctypes.byref(limit), CU_LIMIT_STACK_SIZE) == 0
     assert limit.value == 1024
