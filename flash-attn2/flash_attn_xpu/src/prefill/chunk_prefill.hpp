@@ -11,6 +11,16 @@
 #include "../decode/splitkv_decode.hpp"
 #include "chunk_prefill_args.hpp"
 
+#if !FLASH_XPU_CHUNK_KERNELS
+// Not built (see splitkv_decode.hpp); flash_api.cpp does not call it.
+namespace flash_xpu_prefill {
+template <int Arch, int HD, bool Bf16, bool Paged>
+bool chunk_prefill_impl(sycl::queue&, const chunk_prefill_args_t&) {
+  return false;
+}
+}  // namespace flash_xpu_prefill
+#else
+
 #include "cutlass/epilogue/collective/default_epilogue.hpp"
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "../collective/fmha_fusion.hpp"
@@ -685,3 +695,5 @@ bool chunk_prefill_impl(sycl::queue& queue, const chunk_prefill_args_t& args) {
 }
 
 }  // namespace flash_xpu_prefill
+
+#endif  // FLASH_XPU_CHUNK_KERNELS

@@ -32,6 +32,16 @@
 #define FLASH_XPU_GRF_SIZE 256
 #endif
 
+// The chunk prefill and paged decode kernels (src/prefill,
+// src/decode/paged_decode.hpp) need sycl-tla 0.9 (ReduceMode,
+// Xe2DPreparedPayloads). With an older sycl-tla (oneAPI 2025.3 builds) they are
+// left out and flash_api.cpp keeps to the generic kernels.
+#if defined(__has_include) && __has_include(<cute/arch/reorder_xe35.hpp>)
+#define FLASH_XPU_CHUNK_KERNELS 1
+#else
+#define FLASH_XPU_CHUNK_KERNELS 0
+#endif
+
 namespace flash_xpu_splitkv {
 
 // Work-group shape of the decode kernel (kv_tile 64, 4 subgroups of 16).

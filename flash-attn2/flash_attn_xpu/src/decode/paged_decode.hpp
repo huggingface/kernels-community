@@ -19,6 +19,20 @@
 #include <sycl/sycl.hpp>
 #include <c10/util/Exception.h>
 
+#include "splitkv_decode.hpp"
+
+#if !FLASH_XPU_CHUNK_KERNELS
+// Not built (see splitkv_decode.hpp); flash_api.cpp does not call it.
+#define FLASH_XPU_PAGED_DECODE_INSTANTIATE(ARCH, HD, NAME, ELEMENT)          \
+  namespace flash_xpu_splitkv {                                              \
+  template <>                                                                \
+  void paged_decode_##NAME<ARCH, HD>(sycl::queue&,                           \
+                                     const paged_decode_args_t&) {           \
+    TORCH_CHECK(false, "paged decode needs sycl-tla 0.9 or newer");          \
+  }                                                                          \
+  }
+#else
+
 #include "cutlass/cutlass.h"
 #include "cutlass/cuda_host_adapter.hpp"
 #include "cutlass/device_kernel.h"
@@ -26,8 +40,6 @@
 #include "cutlass/kernel_hardware_info.h"
 #include "cutlass/util/packed_stride.hpp"
 #include <cute/tensor.hpp>
-
-#include "splitkv_decode.hpp"
 
 #include "../prefill/chunk_prefill_scheduler.hpp"
 #include "../prefill/chunk_prefill_epilogue.hpp"
@@ -663,3 +675,5 @@ void paged_decode(sycl::queue& queue, const paged_decode_args_t& args) {
     paged::paged_decode<ELEMENT, HD>(q, a);                                  \
   }                                                                          \
   }
+
+#endif  // FLASH_XPU_CHUNK_KERNELS

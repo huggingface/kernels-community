@@ -360,6 +360,7 @@ inline int paged_decode_num_splits(sycl::queue& queue, int batch_size,
 // sizes the paged decode kernel is built for. Xe35 runs every page size; Xe2
 // only pages smaller than the split-KV kernel's KV tile (16 or 32 rows).
 inline bool paged_decode_supported(const at::Tensor& q, const at::Tensor& k) {
+    if (!FLASH_XPU_CHUNK_KERNELS) return false;
     switch (q.size(-1)) {
         case 64: case 96: case 128: case 192: case 256: case 512: break;
         default: return false;
@@ -1161,7 +1162,7 @@ mha_varlen_fwd(
     const bool xe35 = splitkv::is_xe35(q);
     const bool small_page = is_paged && k_padded.dim() == 4 &&
         splitkv::small_page(k_padded);
-    const bool use_chunk_prefill =
+    const bool use_chunk_prefill = FLASH_XPU_CHUNK_KERNELS &&
         (head_size_og == 128 ||
          ((xe35 || small_page) &&
           (head_size_og == 64 || head_size_og == 256)) ||
