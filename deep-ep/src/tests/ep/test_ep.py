@@ -5,7 +5,7 @@ import torch.distributed as dist
 from typing import Union, Tuple, Optional
 
 import kernels
-deep_ep = kernels.get_kernel("kernels-community/deep-ep", version=1)
+deep_ep = kernels.get_kernel("kernels-community/deep-ep", version=2)
 align = deep_ep.utils.math.align
 count_bytes = deep_ep.utils.math.count_bytes
 calc_diff = deep_ep.utils.math.calc_diff

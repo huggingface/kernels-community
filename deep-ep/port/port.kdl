@@ -278,6 +278,17 @@ from ._runtime import check_nccl as check_nccl_so, ensure_initialized as init_ji
 
 """#
 
+// Traceable dispatch and combine ops (`ep_ops.py`).
+replace in="torch-ext/deep_ep/__init__.py" count=1 \
+    find="from .utils.event import EventOverlap, EventHandle\n" \
+    with=#"""
+from .utils.event import EventOverlap, EventHandle
+# kernels-community: `ops.ep_*`, traceable Torch ops on buffers registered with `ep_ops.register`
+from ._ops import ops
+from . import ep_ops
+
+"""#
+
 // Tests reach submodules as attributes of the Hub kernel. Load the test-only
 // utilities (testing.py needs numpy) on first use.
 replace in="torch-ext/deep_ep/utils/__init__.py" \
@@ -301,7 +312,7 @@ def __getattr__(name):
 overlay from="overlay"
 
 // Tests, including the CI smoke tests, load the kernel through the Hub loader.
-kernelize_imports in="tests/**/test_*.py" package="deep_ep" kernel="kernels-community/deep-ep" version=1 changes=52
+kernelize_imports in="tests/**/test_*.py" package="deep_ep" kernel="kernels-community/deep-ep" version=2 changes=52
 
 // Only the three host translation units compile; GPU kernels retain runtime JIT.
 kernel name="deep_ep" backend="cuda" src="csrc/**/*.hpp,csrc/kernels/comm/context.cpp,csrc/kernels/driver/driver.cpp,torch-ext/deep_ep/include/**,third-party/deep_jit/include/deep_jit/{backend/cuda,cache,runtime,utils}/**,torch-ext/compat/**/*.h" \
@@ -309,7 +320,7 @@ kernel name="deep_ep" backend="cuda" src="csrc/**/*.hpp,csrc/kernels/comm/contex
     include="torch-ext/compat,csrc,torch-ext/deep_ep/include,third-party/deep_jit/include" \
     cxx_flags="-std=c++20,-O3,-DDEEP_EP_KERNELS,-Wno-deprecated-declarations,-Wno-unused-variable,-Wno-sign-compare,-Wno-reorder,-Wno-attributes"
 
-manifest name="deep-ep" version=1 edition=6 license="MIT" \
+manifest name="deep-ep" version=2 edition=6 license="MIT" \
     upstream="https://github.com/deepseek-ai/DeepEP" backends="cuda" \
     repo_id="kernels-community/deep-ep" cuda_minver="13.0" \
     torch_src="torch-ext/*.{cpp,hpp}" torch_pyext="py,cuh" \

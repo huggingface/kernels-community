@@ -56,7 +56,8 @@ def get_loaded_nccl_libraries() -> Tuple[str, ...]:
     with open('/proc/self/maps', 'r') as f:
         for line in f:
             path = line.strip().split(' ')[-1]
-            if 'libnccl' in os.path.basename(path) and '.so' in path and path not in libraries:
+            # NCCL plugins (`libnccl-net-*.so`, e.g. aws-ofi-nccl on EFA, `libnccl-tuner-*.so`, ...) are not NCCL
+            if os.path.basename(path).startswith('libnccl.so') and path not in libraries:
                 libraries.append(path)
     return tuple(libraries)
 
