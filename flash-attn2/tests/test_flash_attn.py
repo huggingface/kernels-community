@@ -1973,6 +1973,35 @@ def test_flash_attn_splitkv(
 #       flash_attn2.layers.rotary (upstream baggage not shipped with this kernel).
 
 
+def test_flash_attn_xpu_rejects_unsupported(device):
+    """The XPU kernels do not implement these options, so they must raise
+    instead of silently returning attention computed without them."""
+    if device != "xpu":
+        pytest.skip("XPU-only check")
+    q = torch.randn(1, 4, 2, 64, device=device, dtype=torch.float16)
+    k = torch.randn(1, 8, 2, 64, device=device, dtype=torch.float16)
+    v = torch.randn_like(k)
+    slopes = torch.rand(2, device=device, dtype=torch.float32)
+    cu_q = torch.tensor([0, 4], device=device, dtype=torch.int32)
+    cu_k = torch.tensor([0, 8], device=device, dtype=torch.int32)
+    lens = torch.tensor([6], device=device, dtype=torch.int32)
+    varlen = (q[0], k[0], v[0], cu_q, cu_k, 4, 8)
+
+    for kwargs, match in ((dict(alibi_slopes=slopes), "alibi_slopes"),
+                          (dict(softcap=30.0), "softcap")):
+        with pytest.raises(RuntimeError, match=match):
+            flash_attn_func(q, k, v, **kwargs)
+        with pytest.raises(RuntimeError, match=match):
+            flash_attn_varlen_func(*varlen, **kwargs)
+        with pytest.raises(RuntimeError, match=match):
+            flash_attn_with_kvcache(q, k, v, **kwargs)
+    varlen_fwd = flash_attn2.flash_attn_interface._flash_attn_varlen_forward
+    for kwargs, match in ((dict(seqused_k=lens), "seqused_k"),
+                          (dict(leftpad_k=lens), "leftpad_k")):
+        with pytest.raises(RuntimeError, match=match):
+            varlen_fwd(*varlen, 0.0, 0.125, False, **kwargs)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_flash_attn_kvcache_empty_rows(device, dtype):
     """Rows with no KV at all must be skipped before knew/vnew are appended.
@@ -2029,6 +2058,82 @@ def test_flash_attn_kvcache_empty_rows(device, dtype):
     # the last row of the preceding page, is untouched.
     assert torch.equal(k_cache, k_cache_ref)
     assert torch.equal(v_cache, v_cache_ref)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("paged_kv_block_size", [None, 192, 256])
+@pytest.mark.parametrize(
+    "seqlens_q,seqlens_k",
+    [
+        ([24, 32], [40, 32]),
+        ([300, 512], [300, 600]),
+        ([300, 200], [1500, 1400]),
+        ([256], [9000]),
+    ],
+)
+def test_flash_attn_xpu_prefill_tiles(seqlens_q, seqlens_k, paged_kv_block_size, causal, dtype, device):
+    """Head-128 prefill launch variants: on Xe3 the causal Q tile (64, 128 or
+    256 rows) is picked per launch, subgroups of K ranges over 8K keys join
+    at the end of the tile, and the paged block table is read a K tile ahead,
+    also on pages of three K tiles (block size 192)."""
+    if device != "xpu":
+        pytest.skip("XPU-only check")
+    torch.random.manual_seed(0)
+    nheads, nheads_k, d = 8, 2, 128
+    batch_size = len(seqlens_q)
+    max_q, max_k = max(seqlens_q), max(seqlens_k)
+    cu_q = torch.tensor([0] + seqlens_q, device=device).cumsum(0).to(torch.int32)
+    cu_k = torch.tensor([0] + seqlens_k, device=device).cumsum(0).to(torch.int32)
+    q = torch.randn(cu_q[-1].item(), nheads, d, device=device, dtype=dtype)
+    if paged_kv_block_size is None:
+        k = torch.randn(cu_k[-1].item(), nheads_k, d, device=device, dtype=dtype)
+        v = torch.randn_like(k)
+        k_in, v_in, block_table = k, v, None
+        k_seqs = [k[cu_k[b] : cu_k[b + 1]] for b in range(batch_size)]
+        v_seqs = [v[cu_k[b] : cu_k[b + 1]] for b in range(batch_size)]
+    else:
+        k_pad, v_pad, block_table, k_in, v_in, _ = _generate_block_kvcache(
+            max_k, paged_kv_block_size, batch_size, nheads_k, d, device, dtype
+        )
+        k_seqs = [k_pad[b, : seqlens_k[b]] for b in range(batch_size)]
+        v_seqs = [v_pad[b, : seqlens_k[b]] for b in range(batch_size)]
+
+    out = flash_attn_varlen_func(
+        q, k_in, v_in, cu_q, cu_k, max_q, max_k, causal=causal, block_table=block_table
+    )
+    out_lse, lse, _ = flash_attn_varlen_func(
+        q, k_in, v_in, cu_q, cu_k, max_q, max_k, causal=causal, block_table=block_table,
+        return_attn_probs=True,
+    )
+
+    scale = d ** -0.5
+    for b in range(batch_size):
+        sq, sk = seqlens_q[b], seqlens_k[b]
+        qb = q[cu_q[b] : cu_q[b + 1]].transpose(0, 1)
+        kb = k_seqs[b].repeat_interleave(nheads // nheads_k, dim=1).transpose(0, 1)
+        vb = v_seqs[b].repeat_interleave(nheads // nheads_k, dim=1).transpose(0, 1)
+        mask = None
+        if causal:
+            row = torch.arange(sq, device=device)[:, None]
+            col = torch.arange(sk, device=device)[None, :]
+            mask = col > row + sk - sq
+        refs = []
+        for upcast in (True, False):
+            qq, kk, vv = (t.float() if upcast else t for t in (qb, kb, vb))
+            s = (qq @ kk.transpose(-1, -2)) * scale
+            if mask is not None:
+                s = s.masked_fill(mask, float("-inf"))
+            refs.append((torch.softmax(s.float(), -1).to(vv.dtype) @ vv, s.float()))
+        (o_ref, s_ref), (o_pt, _) = refs
+        o_ref = o_ref.transpose(0, 1)
+        o_pt = o_pt.transpose(0, 1)
+        tol = 2 * (o_pt.float() - o_ref).abs().max().item() + 1e-5
+        for o in (out, out_lse):
+            ob = o[cu_q[b] : cu_q[b + 1]].float()
+            assert (ob - o_ref).abs().max().item() <= tol
+        lse_ref = torch.logsumexp(s_ref, -1)
+        torch.testing.assert_close(lse[:, cu_q[b] : cu_q[b + 1]], lse_ref, atol=2e-3, rtol=1e-4)
 
 
 def _generate_block_kvcache(seqlen_k, paged_kv_block_size, batch_size, nheads_k, d, device, dtype):
