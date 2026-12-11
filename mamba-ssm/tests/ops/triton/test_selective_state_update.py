@@ -92,7 +92,7 @@ def selective_state_update_ref(state, x, dt, A, B, C, D=None, z=None, dt_bias=No
 # @pytest.mark.parametrize("dim", [2048])
 @pytest.mark.kernels_ci
 def test_selective_state_update(dim, dstate, has_z, itype):
-    device = "cuda"
+    device = torch.accelerator.current_accelerator()
     rtol, atol = (3e-4, 1e-3) if itype == torch.float32 else (5e-3, 1e-2)
     if itype == torch.bfloat16:
         rtol, atol = 1e-2, 5e-2
@@ -137,7 +137,7 @@ def test_selective_state_update(dim, dstate, has_z, itype):
 # @pytest.mark.parametrize("dim", [2048])
 @pytest.mark.kernels_ci
 def test_selective_state_update_with_heads(dim, dstate, ngroups, has_z, tie_hdim, itype):
-    device = "cuda"
+    device = torch.accelerator.current_accelerator()
     rtol, atol = (3e-4, 1e-3) if itype == torch.float32 else (5e-3, 3e-2)
     if itype == torch.bfloat16:
         rtol, atol = 1e-2, 1e-1
@@ -184,7 +184,7 @@ def test_selective_state_update_with_heads(dim, dstate, ngroups, has_z, tie_hdim
 # @pytest.mark.parametrize("dim", [2048])
 @pytest.mark.kernels_ci
 def test_selective_state_update_with_batch_indices(dim, dstate, has_z, itype):
-    device = "cuda"
+    device = torch.accelerator.current_accelerator()
     rtol, atol = (3e-4, 1e-3) if itype == torch.float32 else (5e-3, 1e-2)
     if itype == torch.bfloat16:
         rtol, atol = 6e-2, 6e-2
@@ -234,7 +234,7 @@ def test_selective_state_update_with_batch_indices(dim, dstate, has_z, itype):
 # @pytest.mark.parametrize("dim", [2048])
 @pytest.mark.kernels_ci
 def test_selective_state_update_with_heads_with_batch_indices(dim, dstate, ngroups, has_z, tie_hdim, itype):
-    device = "cuda"
+    device = torch.accelerator.current_accelerator()
     rtol, atol = (3e-4, 1e-3) if itype == torch.float32 else (5e-3, 3e-2)
     if itype == torch.bfloat16:
         rtol, atol = 1e-1, 1e-1

@@ -10,6 +10,8 @@ import pytest
 
 
 
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="native selective scan requires CUDA or ROCm")
+
 mamba_ssm = kernels.get_kernel("kernels-community/mamba-ssm", version=7)
 einops = kernels.get_kernel("kernels-community/einops", version=1)
 rearrange = einops.rearrange

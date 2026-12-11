@@ -35,7 +35,7 @@ def detach_clone(*args):
 # @pytest.mark.parametrize('chunk_size', [128])
 @pytest.mark.kernels_ci
 def test_chunk_state_varlen(chunk_size, ngroups, dtype):
-    device = 'cuda'
+    device = torch.accelerator.current_accelerator()
     rtol, atol = (1e-2, 3e-3)
     # set seed
     torch.random.manual_seed(chunk_size + (ngroups if ngroups != "max" else 64))

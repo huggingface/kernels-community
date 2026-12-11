@@ -21,7 +21,7 @@ def test_set_shared_expert_weights():
     
     hidden_size = 128
     shared_expert_hidden_size = 256
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = torch.accelerator.current_accelerator() if torch.accelerator.is_available() else torch.device('cpu')
     dtype = torch.float32
     
     up_proj_weight = torch.randn(shared_expert_hidden_size, hidden_size, device=device, dtype=dtype)
@@ -50,7 +50,7 @@ def test_set_shared_expert_weights():
 def test_create_shared_expert_weights():
     hidden_size = 128
     shared_expert_hidden_size = 256
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = torch.accelerator.current_accelerator() if torch.accelerator.is_available() else torch.device('cpu')
     dtype = torch.float32
     
     def init_method(tensor):
@@ -96,7 +96,7 @@ def test_inheritance_from_megablocks_moe_mlp():
 def test_shared_expert_weights_custom_init():
     hidden_size = 64
     shared_expert_hidden_size = 128
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = torch.accelerator.current_accelerator() if torch.accelerator.is_available() else torch.device('cpu')
     dtype = torch.float16
     
     def custom_init(tensor):
@@ -127,7 +127,7 @@ def test_shared_expert_weights_dimensions():
     seq_len = 16
     hidden_size = 128
     shared_expert_hidden_size = 256
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = torch.accelerator.current_accelerator() if torch.accelerator.is_available() else torch.device('cpu')
     
     up_proj_weight = torch.randn(shared_expert_hidden_size, hidden_size, device=device)
     down_proj_weight = torch.randn(hidden_size, shared_expert_hidden_size, device=device)

@@ -122,7 +122,11 @@ def load_uploads(directory: Path) -> list[dict]:
 
 def build_event(platform: str, env: dict, jobs: list[dict], sources: dict, uploads: list[dict]) -> dict:
     needs = json.loads(env.get("NEEDS_JSON") or "{}")
-    gpu_test_job = "test-kernel-metal" if platform == "mac" else "test-kernel-gpu"
+    gpu_results = {
+        needs[name]["result"]
+        for name in ("test-kernel-gpu", "test-kernel-rocm", "test-kernel-xpu", "test-kernel-metal")
+        if name in needs
+    }
     jobs = [j for j in jobs if not j["name"].startswith(OWN_JOB)]
     started = min((j["started_at"] for j in jobs if j.get("started_at")), default=None)
     repository, run_id = env["GITHUB_REPOSITORY"], env["GITHUB_RUN_ID"]
@@ -148,7 +152,7 @@ def build_event(platform: str, env: dict, jobs: list[dict], sources: dict, uploa
         "result": {
             "overall": overall_result(needs),
             "needs": {name: n["result"] for name, n in needs.items()},
-            "gpu_tests": needs.get(gpu_test_job, {}).get("result"),
+            "gpu_tests": next((r for r in ("failure", "cancelled", "success", "skipped") if r in gpu_results), None),
             "jobs": [summarize_job(j, platform) for j in jobs],
         },
         "uploads": uploads,
