@@ -747,7 +747,7 @@ jobs:
           VARIANT: ${{ needs.plan-xpu-test.outputs.variant }}
         run: |
           ci_test=$(nix build -L --impure --file .github/scripts/xpu-ci.nix \
-            --argstr kernel "git+file://$PWD?dir=$KERNEL" --argstr variant "$VARIANT" \
+            --argstr kernel "git+file://$PWD?dir=$KERNEL&shallow=1" --argstr variant "$VARIANT" \
             --out-link "$RUNNER_TEMP/xpu-test" --print-out-paths)
           echo "ci-test-path=$ci_test" >> "$GITHUB_OUTPUT"
           nix-store -qR "$ci_test" > "$RUNNER_TEMP/xpu-paths"
