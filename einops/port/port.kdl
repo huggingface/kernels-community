@@ -63,6 +63,15 @@ replace in="tests/test_layers.py" \
     find="numpy.in1d(grad, [0, 1])" \
     with="numpy.isin(grad, [0, 1])"
 
+// TorchScript (torch.jit.script/trace) is removed in Torch 2.16, so skip the
+// checks that need it instead of failing.
+replace in="tests/test_layers.py" \
+    find="        # tracing (freezing)\n" \
+    with="        if not hasattr(torch.jit, \"trace\"):\n            pytest.skip(\"torch.jit.trace is not available\")\n\n        # tracing (freezing)\n"
+replace in="tests/test_layers.py" \
+    find="        for script_layer in [False, True]:\n" \
+    with="        if not hasattr(torch.jit, \"script\"):\n            pytest.skip(\"torch.jit.script is not available\")\n\n        for script_layer in [False, True]:\n"
+
 // Select every upstream test for the kernel CI suite.
 mark_tests in="tests/test_*.py" marker="kernels_ci" changes=63
 
