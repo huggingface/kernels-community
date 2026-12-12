@@ -14,11 +14,15 @@
 """PyTorch arms: ``torch.nn.functional.scaled_grouped_mm`` / ``scaled_mm`` and plain-torch baselines."""
 
 import torch
+from torch.nn.functional import ScalingType, scaled_mm
 
-from common import _activation_format, _interleave_gate_up, _mark_static, _nvfp4_kwargs
+from common import _Experts, _activation_format, _glu, _interleave_gate_up, _mark_static, _nvfp4_kwargs
 import finegrained_kernels as fgm
+from finegrained_kernels.quant import fp8_act_quant_tensor_wide
+from arms.fbgemm import _fbgemm_rowwise_grouped, _fbgemm_rowwise_quant
+from arms.hf_transformers import grouped_mm_experts_forward
 
-__all__ = ["torch_arm"]
+__all__ = ["dequantize_fp8_weight", "rowwise_moe_arm", "torch_arm", "torch_weight_only_arm"]
 
 
 def _torch_preblock_weight_scale(ws):
@@ -56,3 +60,92 @@ def torch_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, *_):
     gus_b, dns_b = _torch_preblock_weight_scale(gus), _torch_preblock_weight_scale(dns)
     _mark_static(gu, gus_b, dns_b)
     return lambda: fgm.moe.moe_torch_grouped(hidden, idx, w, gu, dn, gus_b, dns_b, **kw)
+
+
+def dequantize_fp8_weight(weight, scale, block):
+    """Native dequantization of aligned blocks without materializing repeated scales."""
+    if block is None:
+        return (weight.float() * scale.float()).to(torch.bfloat16)
+    n, k = weight.shape[-2:]
+    shape = (*weight.shape[:-2], n // block[0], block[0], k // block[1], block[1])
+    values = weight.float().reshape(shape) * scale.float()[..., :, None, :, None]
+    return values.reshape(weight.shape).to(torch.bfloat16)
+
+
+def torch_weight_only_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
+    """Runtime dequantization: selected experts for decode, grouped BF16 GEMMs for prefill."""
+    block = cfg["fp8_block"]
+    if grouped:
+
+        def run():
+            experts = _Experts(cfg, dequantize_fp8_weight(gu, gus, block), dequantize_fp8_weight(dn, dns, block))
+            return grouped_mm_experts_forward(experts, hidden, idx, w)
+    else:
+
+        def run():
+            expert_ids = idx.flatten().long()
+            gu_bf16 = dequantize_fp8_weight(gu[expert_ids], gus[expert_ids], block)
+            dn_bf16 = dequantize_fp8_weight(dn[expert_ids], dns[expert_ids], block)
+            selected = hidden.repeat_interleave(cfg["top_k"], dim=0)
+            gate, up = torch.bmm(selected[:, None, :], gu_bf16.transpose(1, 2)).squeeze(1).chunk(2, dim=-1)
+            inter = _glu(gate, up, cfg).to(hidden.dtype)
+            down = torch.bmm(inter[:, None, :], dn_bf16.transpose(1, 2)).squeeze(1)
+            return (down.view(hidden.shape[0], cfg["top_k"], -1) * w[..., None]).sum(1).to(hidden.dtype)
+
+    return run
+
+
+def rowwise_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_, fbgemm=False):
+    """Native rowwise GEMMs, with sort/GLU/scatter included in the forward.
+
+    Torch uses the shared Triton activation quantizer; FBGEMM uses its own per-row quantizer.
+    Both consume the same FP8 weights and per-output-channel scales without dequantizing them.
+    Torch 2.13's grouped rowwise kernel targets Hopper, so use its dense op per active expert.
+    Slice bounds are prepared once for this benchmark's fixed routing; no host sync is timed.
+    """
+    gus, dns = gus.squeeze(-1).contiguous(), dns.squeeze(-1).contiguous()
+    upper_bound = cfg["activation_scale_ub"]
+    scale_ub = torch.tensor([upper_bound], device=hidden.device)
+    _mark_static(gus, dns, scale_ub)
+    slices = []
+    if not fbgemm:
+        start = 0
+        for expert, count in enumerate(torch.bincount(idx.flatten().long(), minlength=cfg["E"]).tolist()):
+            if count:
+                slices.append((expert, start, start + count))
+            start += count
+
+    def mm(a, weight, scale, counts):
+        if fbgemm:
+            aq, a_scale = _fbgemm_rowwise_quant(a, scale_ub=scale_ub)
+            return _fbgemm_rowwise_grouped(aq, weight, a_scale, scale, counts)
+        aq, a_scale = fp8_act_quant_tensor_wide(a, a.shape[-1], amax_upper_bound=upper_bound)
+        outputs = [
+            scaled_mm(
+                aq[start:end],
+                weight[expert].t(),
+                a_scale[start:end].reshape(-1, 1),
+                ScalingType.RowWise,
+                scale[expert].unsqueeze(0),
+                ScalingType.RowWise,
+                output_dtype=hidden.dtype,
+                use_fast_accum=True,
+            )
+            for expert, start, end in slices
+        ]
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+
+    def run():
+        experts, order = torch.sort(idx.reshape(-1))
+        counts = (
+            torch.histc(experts.float(), bins=cfg["E"], min=0, max=cfg["E"] - 1).to(torch.int64) if fbgemm else None
+        )
+        tokens = order // cfg["top_k"]
+        gate_up = mm(hidden[tokens], gu, gus, counts)
+        gate, up = gate_up.chunk(2, dim=-1)
+        inter = _glu(gate, up, cfg).to(hidden.dtype)
+        down = mm(inter, dn, dns, counts)
+        weighted = down * w.reshape(-1)[order, None].to(down.dtype)
+        return torch.zeros_like(hidden).index_add_(0, tokens, weighted)
+
+    return run

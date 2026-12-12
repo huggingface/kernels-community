@@ -20,6 +20,7 @@ import torch
 import triton
 
 from ..compat import (
+    block_fp8_scale_mode_configs,
     clone_config,
     FP8_DTYPE,
     get_accelerator_autotuning_configs,
@@ -792,3 +793,39 @@ def mx_weight_only_grouped_tmem(c, args) -> int:
     if k.get("COMPUTE_MODE") == "scalar" or not tcgen05_dot(bm, c.num_warps):
         return 0
     return accumulator_buffers(c) * rows + bk // 2
+
+
+def block_fp8_weight_only_grouped_configs():
+    configs = grouped_dot_configs()
+    for config in configs:
+        config.kwargs.update(SWAP_AB=False, PIPELINE="k_loop")
+    # Decode tiles with the weight rows on the MMA's M side: an expert holding a row or two leaves most of a
+    # 16-row token tile empty (B200, E128 H=I=6144 top-4 gate|up T=64: 1477 -> 1360 us; Qwen3-30B-A3B T=8
+    # 37.1 -> 34.9 us). The INT grouped kernel measured slower swapped (its rows-major decode costs more).
+    configs.extend(
+        clone_config(c, SWAP_AB=True)
+        for c in list(configs)
+        if c.kwargs["BLOCK_SIZE_M"] <= 32
+        and c.kwargs["BLOCK_SIZE_N"] in (64, 128)
+        and c.kwargs["BLOCK_SIZE_K"] in (128, 256)
+    )
+    # Stage decoded weights on the MMA lhs and overlap consecutive output tiles.
+    if is_sm10x():
+        for packed in (False, True):
+            seed = triton.Config(
+                dict(
+                    BLOCK_SIZE_M=128,
+                    BLOCK_SIZE_N=64,
+                    BLOCK_SIZE_K=256,
+                    WARP_SPEC=True,
+                    PACKED_SCHEDULE=packed,
+                    SWAP_AB=True,
+                    A_MEMORY_MODE="host_descriptor",
+                    B_MEMORY_MODE="host_descriptor",
+                ),
+                num_warps=8,
+                num_stages=2,
+                pre_hook=grouped_pre_hook,
+            )
+            configs.extend(pipeline_autotuning_configs([seed], ("tile_loop", "flattened")))
+    return block_fp8_scale_mode_configs(configs)

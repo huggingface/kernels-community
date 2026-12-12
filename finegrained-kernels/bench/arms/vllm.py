@@ -22,17 +22,23 @@ from common import _FP4_RANGE, _HERE, _bf16_weight, _interleave_rows, _mark_stat
 __all__ = [
     "_vllm_group_quant",
     "_vllm_linear_arm",
+    "_vllm_scaled_mm",
     "_vllm_swigluoai",
     "_vllm_tensor_quant",
+    "apply_fp8_marlin_linear",
     "fused_marlin_moe",
     "marlin_moe_arm",
+    "marlin_weight_only_arm",
+    "prepare_fp8_layer_for_marlin",
     "vllm_fused_experts",
     "vllm_moe_arm",
 ]
 
 # imported by name elsewhere, so defined even where the import guards below fail
 _vllm_group_quant = None
+_vllm_scaled_mm = None
 _vllm_tensor_quant = None
+prepare_fp8_layer_for_marlin = None
 
 # vLLM's triton fused-MoE kernel — its bf16 serving path (DeepGEMM/CUTLASS/FlashInfer are its
 # quantized backends). The installed vLLM package is optional; the arm is enlisted only
@@ -69,6 +75,38 @@ try:
 except ImportError:
     prepare_moe_mxfp4_layer_for_marlin = None
 
+try:
+    from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (  # noqa: E402
+        apply_fp8_marlin_linear,
+        prepare_fp8_layer_for_marlin,
+        prepare_fp8_moe_layer_for_marlin,
+    )
+except ImportError:
+    apply_fp8_marlin_linear = None
+
+
+def marlin_weight_only_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
+    layer = torch.nn.Module()
+    layer.num_experts, layer.hidden_size = cfg["E"], cfg["H"]
+    layer.intermediate_size_per_partition = cfg["I"]
+    layer.weight_block_size, layer.orig_dtype = cfg["fp8_block"], hidden.dtype
+    layer.w13_weight = torch.nn.Parameter(gu, requires_grad=False)
+    gu, dn, gus, dns = prepare_fp8_moe_layer_for_marlin(layer, gu, dn, gus, dns)
+    _mark_static(gu, dn, gus, dns, layer.workspace)
+    return lambda: fused_marlin_moe(
+        hidden,
+        gu,
+        dn,
+        None,
+        None,
+        gus,
+        dns,
+        w,
+        idx,
+        scalar_types.float8_e4m3fn.id,
+        workspace=layer.workspace,
+    )
+
 
 def vllm_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
     """vLLM triton fused-MoE — the kernel its serving path runs for bf16, for
@@ -90,7 +128,9 @@ def vllm_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
         act, gu = _VllmAct.SWIGLUOAI, _interleave_rows(gu)
         _mark_static(gu)
     qc = None
-    if cfg["fp8_block"] is not None:
+    if cfg["weights"] == "fp8_rowwise":
+        qc = _vllm_fp8_qc(w1_scale=gus, w2_scale=dns, per_act_token_quant=True, per_out_ch_quant=True)
+    elif cfg["fp8_block"] is not None:
         qc = _vllm_fp8_qc(w1_scale=gus.float(), w2_scale=dns.float(), block_shape=list(cfg["fp8_block"]))
     elif cfg.get("static"):
         # per-tensor W8A8 against CALIBRATED activation scales: no block_shape, no per-token

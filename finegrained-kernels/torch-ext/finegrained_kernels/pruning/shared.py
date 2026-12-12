@@ -1040,3 +1040,113 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
         epilogue = bm * (config_dim(c, args, "BLOCK_SIZE_N") * out.shape[-1] // args["N"]) * out.element_size() // 4
 
     return a_sets * bm * bk * a_es + b_sets * rows * bk + barriers + epilogue
+
+
+def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
+    """The grouped weight-only K loops (bf16/fp16 activations against weights decoded in registers: block-FP8, MX,
+    INT). Buffered sets: A ``num_stages`` deep on an unswapped tcgen05 dot or a warp-specialized TMA load, else
+    ``num_stages - 1``; raw weights ``num_stages`` deep under warp specialization with a TMA load, else
+    ``num_stages - 1``; block-FP8 scale tiles ``num_stages - 1`` deep; one mbarrier per TMA-loaded set. The
+    decoded weight tile is staged for an unswapped tcgen05 dot (a swapped one keeps it in tensor memory), and for an
+    ``mma.sync`` dot when an INT tile with its group scale applied (``SCALE_MODE="tile"``) needs a layout change:
+    symmetric from BM=64 or up to 64 values a thread, with zero points from BM=64 and one weight row a thread.
+    Measured fit verdicts: 48420 block-FP8 and 42608 INT compiled configs over 15 launches, none mispredicted.
+    ``two_d``: the dense 2D kernels' loop differences (see ``weight_only_2d_smem``)."""
+    k = c.kwargs
+
+    if k.get("COMPUTE_MODE") == "scalar":
+        return 0
+
+    rows = weight_rows(args, k["BLOCK_SIZE_N"])
+    bm, bk, stages, warps = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
+    a, b = args["A"], args["B"]
+    int_words = b.dtype == torch.uint32
+    # an integer weight is uint32 words of 32 // bits K values: bits / 8 bytes per K per row
+    b_k = bk * 4 * b.shape[-1] // args["K"] if int_words else k_bytes(b, bk)
+    swap, ws = k.get("SWAP_AB"), k.get("WARP_SPEC")
+    tc = tcgen05_dot(rows if swap else bm, warps)
+    tma_a, tma_b = tma_operands(c)
+    a_sets = stages if (tc and not swap) or (ws and tma_a) else stages - 1
+    b_sets = stages if ws and tma_b else stages - 1
+    block_scaled = "BLOCK_K" in args and args["Bs"].shape[-1] > 1
+    unpipelined = ws and not tc and not tma_b and not int_words
+
+    if two_d:  # the 2D loop stays pipelined behind a TMA-loaded A, and when swapped with "acc" block scales
+        unpipelined = unpipelined and not tma_a and not (swap and k.get("SCALE_MODE") == "acc")
+
+    if unpipelined:
+        # a 16-warp specialized pointer loop over a cast decode is not pipelined: one A tile and one weight tile, of
+        # which block scales stage at most 128 rows (an upper bound: 2-4x over at BK >= 128, all far below the limit;
+        # a 2D swapped loop stages them all)
+        a_sets = b_sets = 1
+
+    weight_tiles = b_sets * (min(rows, 128) if unpipelined and block_scaled and not (two_d and swap) else rows) * b_k
+    staged = tc and not swap
+
+    if two_d and not tc and int_words and bm < 64:
+        # the 2D INT mma.sync loop stages the decoded tile for INT8 up to 64 values a thread, for INT4/INT2 only when
+        # K is split and each thread holds one weight row
+        staged = (
+            rows * bk <= 64 * 32 * warps
+            if args.get("INT_BITS") == 8
+            else ((k.get("K_SLICES") or 1) > 1 and rows >= 32 * warps)
+        )
+    elif not tc and int_words and k.get("SCALE_MODE", "tile") == "tile":
+        if args.get("Bz") is None:
+            staged = bm >= 64 or rows * bk <= 64 * 32 * warps
+        else:
+            staged = bm >= 64 and rows >= 32 * warps
+
+    decoded = rows * bk * a.element_size() if staged else 0
+
+    if staged and tc and int_words and args.get("Bz") is not None:
+        # the zero-point decode's layout-conversion scratch (measured): 16 B a thread while a thread holds part of a
+        # weight row, else the tile's group-scale columns when it spans more than one group
+        groups = bk // args["SCALE_GROUP_K"]
+        if rows < 32 * warps:
+            decoded += 16 * 32 * warps
+        elif groups > 1:
+            decoded += rows * groups * args["Bs"].element_size()
+
+    # block-FP8 scales spanning more than one K block stream with the weights: broadcast over the tile's rows
+    # (``SCALE_MODE="tile"``) or one per scale block (``"act"``); ``"acc"`` applies one per row after the dot
+    scales = 0
+
+    if block_scaled and not unpipelined:
+        k_blocks, mode = triton.cdiv(bk, args["BLOCK_K"]), k.get("SCALE_MODE", "tile")
+        n_rows = rows if mode == "tile" else triton.cdiv(rows, args["BLOCK_N"]) if mode == "act" else 0
+        scales = n_rows * k_blocks * args["Bs"].element_size()
+        if mode == "acc":  # the per-row scale broadcast onto the accumulator, staged once
+            decoded += rows * args["Bs"].element_size()
+        if swap and mode == "act":  # the scaled activation tile is restaged as the swapped MMA's operand
+            decoded += bm * bk * a.element_size()
+
+    barriers = mbarrier_bytes(a_sets, tma_a, b_sets, tma_b, tc)
+    return a_sets * bm * bk * a.element_size() + weight_tiles + (stages - 1) * scales + decoded + barriers
+
+
+def block_fp8_scale_mode_pruner():
+    """``early_config_prune`` admitting each FP8 weight-only ``SCALE_MODE`` only where its scale is
+    constant over what it multiplies: ``"acc"`` needs every K step inside one scale block
+    (``BLOCK_K % BLOCK_SIZE_K == 0``), ``"act"`` needs the N tile inside one scale block; where one block spans K
+    (per-tensor, per-expert or per-channel scales) the launch's ``SCALE_POST`` decides, so only ``"tile"`` runs."""
+
+    def ok(c, args):
+        mode = c.kwargs.get("SCALE_MODE", "tile")
+        if args["BLOCK_K"] >= args["K"]:
+            # one scale over all of K: the kernel applies it once after the loop (SCALE_POST) whatever the tuned mode,
+            # so the other modes would only re-run the same kernel
+            return mode == "tile"
+        if mode == "acc":
+            # each step's partial is a separate dot read back out of the accumulator: a win on
+            # decode tiles (2D N=8192 K=6144 on B200: M=1 13.0 -> 11.2 us; grouped gate|up T=64
+            # 1857 -> 1477 us at BM=16), a loss once BM reaches tcgen05 sizes (M=256: 73 vs 47 us)
+            return args["BLOCK_K"] % c.kwargs["BLOCK_SIZE_K"] == 0 and c.kwargs["BLOCK_SIZE_M"] <= 32
+        if mode == "act":
+            # the N tile (2*BN interleaved rows under GATE) inside one scale block; separately
+            # scaled gate/up rows alternate scale blocks within the tile
+            rows = (2 if args.get("GATE") else 1) * c.kwargs["BLOCK_SIZE_N"]
+            return not args.get("GATE_SCALES") and args["BLOCK_N"] % rows == 0
+        return True
+
+    return config_filter(ok)

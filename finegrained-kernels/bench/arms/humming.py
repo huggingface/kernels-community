@@ -23,7 +23,6 @@ from arms.vllm import _vllm_swigluoai
 
 __all__ = ["_humming", "_humming_linear_arm", "humming_moe_arm"]
 
-
 # vllm-project/humming: the JIT GEMM library behind vLLM's Humming linear and MoE backends (any
 # <=8-bit weight against BF16/FP16/FP8 activations; FP4 activations are SM120+ only). Loaded from
 # a source checkout named by HUMMING_SRC, never pip-installed into this venv; unset, or a failing
@@ -63,6 +62,8 @@ def _humming_configs(cfg):
         wc = {"dtype": _HUMMING_F8, "group_size": 128, "group_size_n": 128}
     elif w == "fp8_tensor":
         wc = {"dtype": _HUMMING_F8, "scale_type": "tensor"}
+    elif w == "fp8_rowwise":
+        wc = {"dtype": _HUMMING_F8}  # group 0: one scale per output channel
     elif w == "mxfp8" or (w == "mxfp4" and act in ("bf16", "mxfp8")):
         wc = {"dtype": _HUMMING_F8 if w == "mxfp8" else "float4e2m1", **_HUMMING_MX}
     else:
@@ -71,6 +72,8 @@ def _humming_configs(cfg):
         return wc, None
     if cfg.get("static"):
         return wc, {"dtype": _HUMMING_F8, "quant_mode": "static_tensor"}
+    if w == "fp8_rowwise":
+        return wc, {"dtype": _HUMMING_F8}  # dynamic per token
     if w in ("mxfp8", "mxfp4"):
         return wc, {"dtype": _HUMMING_F8, **_HUMMING_MX}
     return wc, {"dtype": _HUMMING_F8, "group_size": 128}  # block FP8: dynamic 1x128 groups
