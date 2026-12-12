@@ -25,7 +25,7 @@ from ..compat import (
     device_context,
     sm_count,
 )
-from ..formats import ue8m0_as_uint8
+from ..formats import block_fp8_weight_scale_grid, ue8m0_as_uint8
 from ..quant import e2m1_cols_to_f32, fp8_act_quant_inline, mx_act_quant_inline
 
 
@@ -397,6 +397,83 @@ def expert_has_rows(ExpertStart, expert):
 
 
 @triton.jit
+def _dequant_block_fp8_weight_kernel(
+    B,
+    Bs,
+    Out,
+    ExpertStart,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_b_e,
+    stride_b_n,
+    stride_b_k,
+    stride_bs_e,
+    stride_bs_n,
+    stride_bs_k,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GATE_SCALES: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    expert = tl.program_id(1).to(tl.int64)
+    if expert_has_rows(ExpertStart, expert):
+        offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        n, k = offsets // K, offsets % K
+        # Full tiles avoid masked-load codegen; the final partial tile stays bounded.
+        mask = offsets < N * K if (N * K) % BLOCK_SIZE else tl.full((BLOCK_SIZE,), True, tl.int1)
+        scale_n = weight_scale_rows(n, BLOCK_N, GATE_SCALES)
+        weight = tl.load(B + expert * stride_b_e + n * stride_b_n + k * stride_b_k, mask, 0.0)
+        scale = tl.load(
+            Bs + expert * stride_bs_e + scale_n * stride_bs_n + (k // BLOCK_K) * stride_bs_k,
+            mask,
+            0.0,
+        )
+        value = weight.to(tl.float32) * decode_group_scale(scale)
+        tl.store(Out + expert * N * K + offsets, value, mask)
+
+
+def dequant_block_fp8_weight(B, Bs, dtype, *, gate=False, expert_start=None):
+    """Materialize FP8 weights for one prefill GEMM, rounding after the FP32 scale multiply.
+
+    Grouped weights retain their expert indices; inactive expert planes are allocated
+    but untouched, and the subsequent grouped GEMM never reads them.
+    """
+    assert dtype in (torch.bfloat16, torch.float16)
+    Bs, block_n, block_k = block_fp8_weight_scale_grid(B, Bs, gate)
+    Bs = ue8m0_as_uint8(Bs)
+    experts = B.shape[0] if B.ndim == 3 else 1
+    if expert_start is not None:
+        assert (
+            B.ndim == 3
+            and expert_start.is_contiguous()
+            and expert_start.numel() >= experts + 1
+            and expert_start.device == B.device
+        )
+    rows, K = B.shape[-2:]
+    output = B.new_empty(B.shape, dtype=dtype)
+    with device_context(B.device):
+        compile_time_only_triton_wrap(_dequant_block_fp8_weight_kernel)[(triton.cdiv(rows * K, 2048), experts)](
+            B,
+            Bs,
+            output,
+            expert_start,
+            rows,
+            K,
+            B.stride(0) if B.ndim == 3 else 0,
+            B.stride(-2),
+            B.stride(-1),
+            Bs.stride(0) if Bs.ndim == 3 else 0,
+            Bs.stride(-2),
+            Bs.stride(-1),
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            GATE_SCALES=gate and Bs.shape[-2] > 1,
+            BLOCK_SIZE=2048,
+        )
+    return output
+
+
+@triton.jit
 def _dequant_mx_weight_kernel(
     B,
     Bs,
@@ -444,7 +521,8 @@ def dequant_mx_weight(B, Bs, dtype, *, b_global_scale=None, expert_start=None):
     """Materialize MXFP4 / MXFP8 / NVFP4 weights (``(E, N, K // 2)`` packed E2M1 or ``(E, N, K)`` E4M3, with
     ``(E, N, K // group)`` UE8M0 or E4M3 group scales) for one prefill GEMM, each value times its group scale, and
     NVFP4's fp32 ``b_global_scale`` (one per expert) when given, rounded once. An E2M1 or E4M3 value times a UE8M0 scale
-    is exact in BF16. Planes of experts with no routed rows are allocated but left untouched."""
+    is exact in BF16. As with ``dequant_block_fp8_weight``, planes of experts with no routed rows are allocated but
+    left untouched."""
     assert dtype in (torch.bfloat16, torch.float16) and B.ndim == 3 and Bs.ndim == 3
     packed = B.dtype in (torch.int8, torch.uint8)
     E, N, K_b = B.shape
