@@ -93,6 +93,10 @@ def _chunk_cumsum_fwd_kernel(
         triton.Config({'BLOCK_SIZE_H': 64}),
     ],
     key=['chunk_size', 'nheads'],
+    # Larger tiles spill registers, which raises the CUDA stack limit for the whole process, even while autotuning.
+    prune_configs_by={'early_config_prune': lambda configs, nargs, **kwargs: [
+        c for c in configs if c.kwargs['BLOCK_SIZE_H'] * kwargs['BLOCK_SIZE_CHUNK'] <= 4096
+    ]},
     reset_to_zero=["dA_ptr", "ddt_bias_ptr"],
 )
 @triton.jit
