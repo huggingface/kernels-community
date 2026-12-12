@@ -28,7 +28,7 @@ Baselines, one module per library under `arms/` (each runs only on the formats i
 | DeepGEMM | `arms/deepgemm.py` | FP8, FP4, BF16 (through transformers' DeepGEMM integration) |
 | vLLM | `arms/vllm.py` | `fused_moe`, CUTLASS FP8/FP4 GEMMs, Marlin (FP8 W8A16, MXFP4, INT4/INT8), ExLlama |
 | humming | `arms/humming.py` | vLLM's Humming linear and MoE backends |
-| FlashInfer | `arms/flashinfer.py` | TRT-LLM routed MoE (block / per-tensor FP8, FP4, MXINT4), CUTLASS fused MoE, `mm_fp4` / `mm_mxfp8` |
+| FlashInfer | `arms/flashinfer.py` | TRT-LLM routed MoE (block / per-tensor FP8, FP4, MXINT4), CUTLASS fused MoE, `mm_fp4` / `mm_mxfp8`, SVDQuant linear |
 | torch / cuBLAS | `arms/pytorch.py` | `scaled_grouped_mm`, `scaled_mm` (linear rows, and per expert for row-wise MoE), runtime dequant + BF16 GEMM (`torch_weight_only`) |
 | FBGEMM / MSLK | `arms/fbgemm.py` | rowwise FP8 grouped GEMM |
 | OpenAI triton_kernels | `arms/triton_kernels.py` | MXFP4 experts (transformers' GPT-OSS path) |

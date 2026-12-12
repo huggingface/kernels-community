@@ -32,13 +32,18 @@ __all__ = [
     "_fi_cutlass_moe",
     "_fi_mm_fp4",
     "_flashinfer_linear_arm",
+    "flashinfer_autotune",
     "flashinfer_cutlass_moe_arm",
     "flashinfer_int4_arm",
+    "flashinfer_svdquant_linear",
     "trtllm_fp8_block_scale_routed_moe",
     "trtllm_moe_arm",
     "trtllm_mxint4_block_scale_routed_moe",
     "trtllm_per_tensor_arm",
 ]
+
+# imported by name elsewhere, so defined even where the import guards below fail
+flashinfer_autotune = None
 
 # FlashInfer's CUTLASS fused MoE (the kernel vLLM's FlashInferExperts wraps)
 try:
@@ -97,6 +102,12 @@ try:
     from flashinfer.fp4_quantization import block_scale_interleave as _fi_sf_interleave
 except (ImportError, OSError):
     trtllm_mxint4_block_scale_routed_moe = None
+
+try:
+    from flashinfer import autotune as flashinfer_autotune
+    from flashinfer.gemm import svdquant_linear as flashinfer_svdquant_linear
+except (ImportError, OSError):
+    flashinfer_svdquant_linear = None
 
 
 def _trtllm_mxfp8_prep(gu, gus, dn, dns):

@@ -18,6 +18,7 @@ import torch
 import triton
 
 from ..compat import (
+    clone_config,
     get_accelerator_autotuning_configs,
     get_active_device_type,
     is_sm10x,
@@ -139,7 +140,7 @@ def tensor_2d_configs():
 
 
 def mx_matmul_configs():
-    """The MX 2D tuning grid, plus split-K decode tiles."""
+    """The MX 2D tuning grid, plus split-K decode tiles and persistent native scaled-MMA prefill tiles."""
     configs = get_accelerator_autotuning_configs(
         group_sizes_m=DENSE_GROUP_SIZES_M,
         mx=True,
@@ -159,6 +160,21 @@ def mx_matmul_configs():
     )
     for c in configs:
         c.kwargs["SPLIT_K"] = 1
+        c.kwargs["PERSISTENT"] = False
+    native = [
+        c
+        for c in configs
+        if c.kwargs["COMPUTE_MODE"] == "dot_scaled"
+        and c.kwargs["BLOCK_SIZE_M"] == 128
+        and c.kwargs["BLOCK_SIZE_N"] >= 128
+        and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+        and not c.kwargs["SWAP_AB"]
+        and c.kwargs["WARP_SPEC"]
+        and c.num_warps in (4, 8)
+    ]
+    persistent = [clone_config(c, PERSISTENT=True) for c in native]
+    # the persistent tiles also warp-specialize the tile loop (one tile's epilogue overlaps the next tile's MMA)
+    persistent += pipeline_autotuning_configs(persistent, ("tile_loop", "flattened"))
     # the single-token scalar reduce, split along K: its BM=1 GEVM leaves most SMs idle on a deep K
     scalar = [
         c
@@ -173,7 +189,7 @@ def mx_matmul_configs():
         and c.num_warps in (2, 4, 8)
         and c.num_stages in (2, 3, 5)
     ]
-    return configs + split_k_autotuning_configs(SPLIT_K_VALUES, scalar)
+    return configs + split_k_autotuning_configs(SPLIT_K_VALUES, native + scalar) + persistent
 
 
 def nvfp4_requant_warps_pruner():
@@ -379,7 +395,7 @@ def mx_2d_swap_scope_pruner(max_m: int = 16):
             and c.kwargs.get("A_MEMORY_MODE", "pointer") == "pointer"
             # Triton 3.9's ptxas-blackwell aborts (C7907 internal compiler error) on the 2-warp swapped dot_scaled tile
             # at BK >= 256 up to BN x BK = 128 x 512: 42 of 46 such configs at M=1, B200, NVFP4 5120x5120 and
-            # NVFP4 5376x21504; every 4-warp config and 2-warp BN=256 x BK=512 compile.
+            # SVDQuant 5376x21504; every 4-warp config and 2-warp BN=256 x BK=512 compile.
             and not (
                 is_triton_greater_or_equal("3.9")
                 and c.kwargs.get("COMPUTE_MODE") == "dot_scaled"
@@ -395,7 +411,7 @@ def mx_2d_swap_scope_pruner(max_m: int = 16):
 def mx_2d_dot_scope_pruner():
     """``early_config_prune`` scoping the MX 2D kernel's unswapped ``dot_scaled`` tiles on sm_10x to the arms that win,
     so the trial budget reaches the crown (the dropped arms were over half the grid, and the up batch crowned an
-    18.3 us tile where the exhaustive best is 16.4 us). B200 exhaustive tunes of NVFP4 N=21504 K=5376 at M=64 /
+    18.3 us tile where the exhaustive best is 16.4 us). B200 exhaustive tunes of SVDQuant up N=21504 K=5376 at M=64 /
     1024 / 8192, down N=5376 K=21504 at M=64 and NVFP4 N=18432 K=6144 at M=64 / 1024, best of each arm against the
     overall best:
 
@@ -498,18 +514,31 @@ def mx_auxiliary_pruner():
       split only the scalar BM=1 reduce, and only while its unsplit grid leaves SMs idle; the native split tile pads
       the token to 128 MMA rows and never crowns (B200 graph, NVFP4 5120x5120: scalar 11.3us, scalar split 10.2us,
       native split 26.2us), and at wide N the split crowds the swapped arm out (GLM-5.2 attn N18432 K6144: swap
-      14.5us, scalar split 23.5us)."""
+      14.5us, scalar split 23.5us). SVDQuant (``LORA_RANK > 0``) keeps the native split (down: 27.4us vs FlashInfer
+      33.1us).
+    - persistent (``PERSISTENT``): SVDQuant prefill (M >= 128) only. Warp specialization stays on the K loop
+      (``PIPELINE="k_loop"``): Triton 3.9's partition verifier rejects a warp-specialized persistent tile loop
+      (``flattened``: PassManager::run failed). SVDQuant up r32 N=21504 K=5376 M=8192, B200: 500 -> 455us."""
 
     def ok(c, args):
         split = c.kwargs.get("SPLIT_K", 1)
-        if split == 1:
+        persistent = c.kwargs.get("PERSISTENT", False)
+        if split == 1 and not persistent:
             return True
-        if not is_sm10x() or args["GATE"] or c.kwargs["COMPUTE_MODE"] != "scalar":
+        if not is_sm10x() or args["GATE"]:
+            return False
+        lora = args.get("LORA_RANK", 0) > 0
+        if persistent:
+            # a warp-specialized persistent tile loop (flattened or tile_loop) fails Triton 3.9's partition verifier:
+            # "'scf.if' op partition ids in attr ttg.partition does not contain partition ids of all child ops"
+            ws_tile_loop = c.kwargs.get("WARP_SPEC") and c.kwargs.get("PIPELINE", "k_loop") != "k_loop"
+            return lora and args["M"] >= 128 and not ws_tile_loop
+        if c.kwargs["COMPUTE_MODE"] != "scalar" and not lora:
             return False
         return (
             args["M"] == 1
             and args["K"] // c.kwargs["BLOCK_SIZE_K"] >= 2 * split
-            and triton.cdiv(args["N"], c.kwargs["BLOCK_SIZE_N"]) < sm_count(args["A"].device.index)
+            and (lora or triton.cdiv(args["N"], c.kwargs["BLOCK_SIZE_N"]) < sm_count(args["A"].device.index))
         )
 
     return config_filter(ok)

@@ -187,6 +187,7 @@ def _preswizzle_moe_scale(scale):
 
 
 from utils import INT_BITS, WEIGHTS, dq_int, dq_nvfp4_two_level  # noqa: E402
+
 import transformers.utils.import_utils as _tf_import_utils  # noqa: E402
 
 # Bench-only: transformers 5.22 caps `kernels` below 0.18.0, which turns its hub-kernel arms (DeepGEMM, SonicMoE,

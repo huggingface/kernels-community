@@ -20,7 +20,7 @@ unvalidated.
 
 Real model shapes on an NVIDIA B200, against `transformers@main` (its `finegrained-fp8` hub kernel
 integration), DeepGEMM, vLLM (`fused_moe`, CUTLASS, Marlin, ExLlama, humming), FlashInfer (TRT-LLM
-routed MoE, CUTLASS MoE, dense FP4/MXFP8 GEMMs), FBGEMM, transformers
+routed MoE, CUTLASS MoE, dense FP4/MXFP8 GEMMs, SVDQuant), FBGEMM, transformers
 `grouped_mm`/`batched_mm`, SonicMoE, OpenAI `triton_kernels`, megablocks, nvfp4-gemm and
 `torch.nn.functional.scaled_(grouped_)mm`.
 Decode is cudagraph-captured, prefill eager; a red ✕ marks a configuration that raised. Every
@@ -114,6 +114,7 @@ activations. Per checkpoint recipe:
 | ModelOpt INT8 SmoothQuant (symmetric per-channel INT8) | `repack_modelopt_int8` | `"int8"` | `input_scale` | — |
 | ModelOpt `W4A8_MXFP4_FP8` (group-32 FP4) | — | `"fp8"` | `input_scale` | — |
 | ModelOpt `W4A8_NVFP4_FP8` (group-32 FP4, E4M3 block scales) | — | `"fp8"` | `input_scale` | `weight_scale_2` |
+| ModelOpt `NVFP4_SVD` (SVDQuant, dense only) | — | NVFP4 (default) | — (`a_global_scale=input_scale`) | `weight_scale_2` |
 | GGML `Q4_0` / `Q8_0` | `repack_ggml_int` | raw | — | — |
 
 Integer weights:
@@ -154,6 +155,35 @@ ModelOpt activation-quantized recipes:
   separate `weight_scale_2`). The FP8 activations keep one calibrated scale per tensor/expert, not re-quantized
   per block as MXFP8. The MX loops consume unit activation group scales; affine NVFP4 prefill reuses the
   weight-upcast GEMM, storing FP8-rounded inputs exactly in BF16. Both restore calibration in the FP32 epilogue.
+
+ModelOpt `NVFP4_SVD` (SVDQuant) runs on dense `matmul_2d` with the BF16 `svdquant_lora_a` `(rank, K)`,
+`svdquant_lora_b` `(N, rank)` and input `pre_quant_scale`:
+
+```python
+out = matmul_2d(
+    x, weight.view(torch.int8), Bs=weight_scale,
+    a_global_scale=input_scale, b_global_scale=weight_scale_2,
+    a_pre_quant_scale=pre_quant_scale,
+    svdquant_lora_a=lora_a, svdquant_lora_b=lora_b,
+    simulate_unfused=True,
+)
+```
+
+- Smoothing, NVFP4 activation quantization and the BF16 low-rank down projection normally share one pass;
+  large rank-32 prefill on SM10x quantizes separately from the down projection. Both smooth the input without
+  an extra activation buffer.
+- The up projection is fused into the GEMM epilogue before GLU/requant. All dot products accumulate in FP32.
+- `simulate_unfused=True` matches the BF16 materialization points of ModelOpt's two linear branches and their
+  addition; the default keeps FP32 for the final sum.
+- Factors use the checkpoint's orientation, without pre-folding smoothing or global scales into them. Weight
+  scales may be affine or pre-swizzled at load time.
+- Gate/up weights and their up-factor rows use the usual interleaved order; independent gate/up down factors
+  can be concatenated with matching zero-padded up factors. Fused gate/up also requires shared smoothing and
+  global scales.
+- Supported: dense BF16 inference, ranks divisible by 32, K divisible by 64. Not implemented: routed SVDQuant
+  MoE and Nunchaku's INT4/packed checkpoint layouts.
+- `python bench/bench_moe.py SVDQuant` compares the complete linear on Gemma-4-31B up/down shapes against
+  FlashInfer, including smoothing, activation quantization and the correction projections.
 
 ### Gate|up layout contract
 
