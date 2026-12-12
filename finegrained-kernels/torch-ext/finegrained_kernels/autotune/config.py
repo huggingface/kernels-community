@@ -15,7 +15,7 @@
 """``FINEGRAINED_AUTOTUNE_CONFIG``: the one runtime control over both tuners.
 
 Its value is a mode name (``fast``), inline JSON, or a path to a JSON file. JSON keys are the
-tuners' options (documented in the README); ``"mode"`` there applies a preset whose keys explicit ones override.
+tuners' options (documented in DEVELOPMENT.md); ``"mode"`` there applies a preset whose keys explicit ones override.
 
 The tuners read this when each kernel or function is decorated, i.e. when the package is imported.
 """

@@ -23,59 +23,89 @@ from .scales import (
     load_weight_scale_tile,
 )
 
-# A-sub-tile byte budget for the 1-byte-activation grouped-swizzle depth cap (see
-# swizzle_offsets): the co-scheduled rows' A tile per K-step (depth*BM*BK bytes) must stay
-# L2-hot to reuse, and past this it thrashes and the win collapses. ~512KB is a wave
-# reuse-window, NOT gross L2 (0.4% of the B200's 132MB) — a B200 measurement (2026-07-16), so
-# RE-MEASURE per device. Packed fp4 bypasses this (full grouping wins; see swizzle_offsets).
+# the grouped swizzle's A sub-tile budget (``swizzle_group_depth``): a B200 measurement, not a fraction of L2
 SWIZZLE_GROUP_A_BYTES = tl.constexpr(524288)
+
+
+@triton.jit
+def output_tile_range(M, N, BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, PERSISTENT: tl.constexpr):
+    """The ``(start, end, step)`` output-tile ids this program covers, for ``swizzle_offsets``'s ``tile_id``:
+    its own tile on the ``(cdiv(M, BM), cdiv(N, BN))`` grid, or, persistent, a grid-stride over every tile."""
+    num_m_tiles = tl.cdiv(M, BLOCK_SIZE_M)
+    if PERSISTENT:
+        return tl.program_id(0), num_m_tiles * tl.cdiv(N, BLOCK_SIZE_N), tl.num_programs(0)
+    tile = tl.program_id(1) * num_m_tiles + tl.program_id(0)
+    return tile, tile + 1, 1
+
+
+@triton.jit
+def swizzle_group_depth(
+    num_pid_m,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    WEIGHT_VALUES_PER_BYTE: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+):
+    """Row tiles grouped per weight column tile, which stays L2-hot while they reuse it: a tuned ``GROUP_SIZE_M``, else
+
+    - 1-byte weights: ``SWIZZLE_GROUP_A_BYTES // (BM * BK)``, the rows' A sub-tiles per K step crowding the weight out
+      of L2 past ~512KB (B200: a cliff, independent of BN);
+    - packed FP4 weights: every row tile, their halved footprint never thrashes."""
+    if GROUP_SIZE_M is not None:
+        depth = GROUP_SIZE_M
+    elif WEIGHT_VALUES_PER_BYTE == 2:
+        depth = num_pid_m
+    else:
+        depth = SWIZZLE_GROUP_A_BYTES // (BLOCK_SIZE_M * BLOCK_SIZE_K)
+    return depth
 
 
 @triton.jit
 def swizzle_offsets(
     M,
     N,
+    tile_id,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     WEIGHT_VALUES_PER_BYTE: tl.constexpr = 1,
     GATE: tl.constexpr = False,
+    SINGLE_M_TILE: tl.constexpr = False,
+    GROUP_SIZE_M: tl.constexpr = None,
 ):
-    """2D-grid tile scheduling shared by the kernels below: grouped-swizzle the
-    ``(pid_m, pid_n)`` program ids for L2 locality on B, then build the operand offset
-    vectors. Returns ``(pid_m, pid_n, offs_am, offs_bn, offs_k)`` — the swizzled ids
-    (reused by the output store) and the ``%``-wrapped row/col offsets plus the K range.
+    """2D-grid tile scheduling shared by the kernels below: grouped-swizzle the ``(pid_m, pid_n)`` program ids (or
+    ``tile_id``, a persistent loop's tile) for L2 locality on B, then build the operand offset vectors. Returns
+    ``(pid_m, pid_n, offs_am, offs_bn, offs_k)``: the swizzled ids (reused by the output store) and the bounded row/col
+    offsets plus the K range.
 
-    ``offs_bn`` is the WEIGHT-side row range: under ``GATE`` the doubled span
-    ``[2*pid_n*BN, 2*(pid_n+1)*BN)`` wrapped at ``2N``. The grid is sized by the OUTPUT tiles.
-
-    The swizzle keeps the B (weight) column-tile L2-hot while the co-scheduled rows reuse it,
-    so the depth cap is set by the WEIGHT footprint, capped at ``min(num_pid_m, .)``. With
-    1-byte weights the reuse thrashes past ~512KB (a hard cliff): the growing rival is the
-    rows' A sub-tile per K-step (``depth * BM * BK`` bytes), so ``SWIZZLE_GROUP_A_BYTES //
-    (BM * BK)`` — MEASURED on B200 (2026-07-16), bd BK128->32 (cliffs at 64), MX BK256->16,
-    BM64->64 (g*BM*BK ~512KB across BM and BK; BN-independent). Packed-fp4 weights
-    (``WEIGHT_VALUES_PER_BYTE==2``) halve that hot set, so it never thrashes and full grouping
-    wins outright (monotone, no cliff — measured for both W4A4 and W4A8, i.e. weight-driven not
-    activation-driven). Uses an EXPLICIT grouped swizzle (linearize the 2D program ids, then
-    group), NOT ``tl.swizzle2d`` (which degrades with group depth, -3pp+ MFU at depth 32). Same
-    grid launch, same result set — only the program-id -> tile mapping changes."""
-    num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
-    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-    pid = tl.program_id(axis=1) * num_pid_m + tl.program_id(axis=0)
-    if WEIGHT_VALUES_PER_BYTE == 2:
-        max_group = num_pid_m
+    ``offs_bn`` is the weight-side row range: under ``GATE`` the doubled span ``[2*pid_n*BN, 2*(pid_n+1)*BN)`` over
+    ``2N`` weight rows. The grid is sized by the output tiles. The swizzle is an explicit grouping of the linearized
+    ids, not ``tl.swizzle2d`` (which loses 3+ points of MFU at depth 32)."""
+    if SINGLE_M_TILE:
+        # Grouped ordering is the identity when every row fits in one tile.
+        pid_m = 0
+        pid_n = tl.program_id(axis=1)
     else:
-        max_group = SWIZZLE_GROUP_A_BYTES // (BLOCK_SIZE_M * BLOCK_SIZE_K)
-    num_pid_in_group = max_group * num_pid_n
-    group_id = pid // num_pid_in_group
-    first_pid_m = group_id * max_group
-    group_size_m = min(num_pid_m - first_pid_m, max_group)
-    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
+        num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
+        num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+        pid = tl.program_id(axis=1) * num_pid_m + tl.program_id(axis=0) if tile_id is None else tile_id
+        max_group = swizzle_group_depth(num_pid_m, BLOCK_SIZE_M, BLOCK_SIZE_K, WEIGHT_VALUES_PER_BYTE, GROUP_SIZE_M)
+        num_pid_in_group = max_group * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * max_group
+        group_size_m = min(num_pid_m - first_pid_m, max_group)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
     WEIGHT_ROWS: tl.constexpr = 2 * BLOCK_SIZE_N if GATE else BLOCK_SIZE_N
-    offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-    offs_bn = (pid_n * WEIGHT_ROWS + tl.arange(0, WEIGHT_ROWS)) % (2 * N if GATE else N)
+    offs_am = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+    offs_bn = pid_n * WEIGHT_ROWS + tl.arange(0, WEIGHT_ROWS)
+    if SINGLE_M_TILE:
+        # Unused tail lanes can reuse the last valid index; output stores mask them.
+        offs_am = tl.minimum(offs_am, M - 1)
+        offs_bn = tl.minimum(offs_bn, (2 * N if GATE else N) - 1)
+    else:
+        offs_am %= M
+        offs_bn %= 2 * N if GATE else N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     return pid_m, pid_n, offs_am, offs_bn, offs_k
 
@@ -161,8 +191,8 @@ def load_grouped_weight_tile(
     """One K-major (optionally gate|up-stacked) MX weight K-tile for the grouped / batched loop:
     the explicit-pointer tile flattened to the ``[KB, (2|1)*BN]`` rhs (or, under ``SWAP_AB``, the
     ``[(2|1)*BN, KB]`` rows-major lhs — the batched-decode orientation), or the ``[(2|1), BN, KB]``
-    descriptor box over the ``(E, 2N|N, K_bytes)`` weight view, reshaped and transposed to the same
-    form (the fused-era TMA arm: natural orientation + per-iteration trans; grouped/2D never swap).
+    descriptor box over the ``(E, 2N|N, K_bytes)`` weight view, reshaped to ``[(2|1)*BN, KB]`` and, unless
+    ``SWAP_AB`` (rows-major, as the int4 tiles always are), transposed to the same form.
     ``B_DESCRIPTOR_IS_2D`` is the box's RANK, which ``B_MEMORY_MODE`` does not imply: it says the
     caller resolved a 2D box over ONE expert's slab (base already advanced by the expert stride)
     rather than a 3D box over the stack, so the expert axis is gone from both the shape and the
@@ -172,15 +202,13 @@ def load_grouped_weight_tile(
     arm compiles; the caller advances ``w_ptrs`` and passes the box offsets either way."""
     if B_MEMORY_MODE == "pointer":
         w = tl.load(w_ptrs)
-    elif B_DESCRIPTOR_IS_2D:
-        w = tl.trans(w_descriptor.load([n_off, kb_off]))
     else:
-        w = tl.trans(
-            tl.reshape(
-                w_descriptor.load([row0, n_off, kb_off]),
-                ((2 if GATE else 1) * BLOCK_SIZE_N, KB),
-            )
-        )
+        if B_DESCRIPTOR_IS_2D:
+            w = w_descriptor.load([n_off, kb_off])
+        else:
+            w = tl.reshape(w_descriptor.load([row0, n_off, kb_off]), ((2 if GATE else 1) * BLOCK_SIZE_N, KB))
+        if not SWAP_AB:
+            w = tl.trans(w)
     return w
 
 
@@ -764,6 +792,7 @@ def oriented_tile_ptrs(base, offs_rows, offs_k, stride_rows, stride_k, SWAP_AB: 
     constexpr branch compiles, so the divergent shapes never meet. The per-step K-advance
     is identical for both layouts, so the caller advances the returned pointer the same
     way regardless of orientation."""
+    offs_rows = offs_rows.to(tl.int64)  # rows x stride overflows int32 on long prefills and big weights
     if SWAP_AB:
         ptrs = base + (offs_rows[:, None] * stride_rows + offs_k[None, :] * stride_k)
     else:

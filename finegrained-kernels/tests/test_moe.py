@@ -20,7 +20,7 @@ skipping at the reduce, and ``format`` forwarding. Op-level coverage (formats,
 epilogues, requant, routing variants against an independent torch oracle) lives in
 ``test_ops.py``; the weight formats come from the shared ``WEIGHTS`` registry."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional, Union
 
 import pytest
@@ -37,12 +37,14 @@ from utils import (  # type: ignore
     SUPPORTS_SWIZZLED_SCALES,
     TEST_DEVICE,
     WEIGHTS,
+    maybe_compile,
 )
 
 moe = internals.moe
 scheduling = internals.scheduling
 swizzle_mx_scales = finegrained_kernels.swizzle_mx_scales
 fused_glu = internals.epilogue.fused_glu
+apply_glu = internals.epilogue.apply_glu
 
 
 @dataclass(frozen=True)
@@ -61,7 +63,11 @@ class MoEProblem:
     sentinel_fraction: float = 0.0
     negative_sentinels: bool = False  # off-rank routes as -1 rather than num_experts
     dtype: torch.dtype = torch.bfloat16
+    ci: bool = field(default=True, compare=False)  # carries the kernels_ci mark
+    # skipped on devices with less memory, e.g. the int32 offset-overflow guard's 3.2e9-element stack
+    min_device_memory_gib: float = field(default=0.0, compare=False)
     activation_format: Optional[str] = None
+    compile: bool = False
     swiglu_alpha: Optional[float] = None
     swiglu_limit: Optional[float] = None
     act_fn: Union[str, Callable] = "silu"  # a callable runs on the host between the GEMMs
@@ -72,6 +78,7 @@ class MoEProblem:
     static: bool = False  # calibrated (static) activation scale, one per expert
     post_expert_norm: Optional[str] = None  # a model's per-expert output norm, by name
     bias: bool = False  # a per-expert output bias on both projections (GPT-OSS ships them)
+    pre_quant_scale: bool = False  # shared gate/up AWQ input scale, per-expert down input scale
 
     @property
     def id(self):
@@ -89,6 +96,7 @@ class MoEProblem:
         return (
             f"{self.weights}_T{self.num_tokens}_E{self.num_experts}_H{self.hidden_dim}"
             f"_I{self.intermediate_dim}_top{self.num_top_k}_{DTYPE_TAG[self.dtype]}"
+            f"{'_compile' if self.compile else ''}"
             f"{act}{fmt}{'_swizzled' if self.swizzled else ''}"
             f"{'_csf' if self.csf_encoding else ''}"
             f"{'_inputglobals' if self.input_globals else ''}"
@@ -96,6 +104,7 @@ class MoEProblem:
             f"{'_static' if self.static else ''}"
             f"{'_' + self.post_expert_norm if self.post_expert_norm else ''}"
             f"{'_bias' if self.bias else ''}"
+            f"{'_prequantscale' if self.pre_quant_scale else ''}"
             f"{'_sentinel' if self.sentinel_fraction > 0 else ''}"
             f"{'_negative' if self.negative_sentinels else ''}"
         )
@@ -132,6 +141,11 @@ MOE_PROBLEMS = [
     # out quantized instead (``quantize_routed_rows_per_expert``): 4096 routed rows, which the
     # 64-token cells above never reach, so only this one runs the kernel's pre-quantized arm
     MoEProblem(weights="fp8_tensor", num_tokens=1024, num_top_k=4, static=True),
+    # dynamic per-token activations (tensor-wide, row-wise): the intermediate's whole-row scale is
+    # beyond any gate_up epilogue tile, so the chain hands the down a bf16 intermediate to quantize
+    MoEProblem(ci=False, weights="fp8_tensor", num_top_k=4),
+    # row-wise weights (Llama 4 FP8 experts, top-1): decode, small batch, and a prefill batch
+    # deep enough per expert for the grouped kernel's big tiles
     # block-FP8 with UE8M0 (power-of-two) scales — the whole-model UE8M0 contract: acts,
     # weights, and the fused intermediate requant all power-of-two (DeepSeek-V4 attn / B200).
     MoEProblem(weights="fp8_128x128_ue8m0", num_tokens=1),
@@ -142,6 +156,7 @@ MOE_PROBLEMS = [
     # against the down's, the down consumes it — asymmetric threading breaks parity hard ──
     MoEProblem(weights="nvfp4", input_globals=True),
     MoEProblem(weights="nvfp4", num_tokens=1, input_globals=True),
+    MoEProblem(weights="nvfp4", input_globals=True, expert_globals=True, pre_quant_scale=True),
     # ── pre-swizzled weight scales (swizzle once at load — the deployment contract): the fused
     # grouped chain then runs scatter-free gate_up -> swizzled Cs -> down's 5D-As fast path, and
     # batched decode reads the descriptor scale load. Values unchanged, so parity holds as-is. ──
@@ -180,12 +195,13 @@ MOE_PROBLEMS = [
     MoEProblem(weights="bf16", num_tokens=1),
     MoEProblem(weights="bf16"),
     # ── contraction dims on the 64 grid but off the 128 grid (gpt-oss H=I=2880): only
-    # BK=64 divides, so the W4A4 chain runs the no-swap BK=64 dot_scaled rows ──
+    # BK=64 divides, so the W4A4 chain runs the no-swap BK=64 dot_scaled rows, and the BF16
+    # chain's descriptor-loaded BN=128/256 weight tiles overhang N ──
     MoEProblem(weights="mxfp4", hidden_dim=320, intermediate_dim=320),
+    MoEProblem(weights="bf16", hidden_dim=320, intermediate_dim=320),
     # ── explicit format forwarding: W4A8 chain on mxfp4 weights (default is W4A4) ──
     MoEProblem(weights="mxfp4", activation_format="mxfp8"),
-    # ── weight-only weight-only: bf16 acts × mxfp4 weights, dedicated dequant-then-bf16-dot
-    # kernels (the gpt-oss / matmul_ogs format); intermediate stays bf16 (no requant) ──
+    # ── weight-only: bf16 activations and intermediate (no requantization) ──
     MoEProblem(weights="mxfp4", activation_format="bf16", num_tokens=1),
     MoEProblem(weights="mxfp4", activation_format="bf16"),
     # ── clamped/scaled SwiGLU (GPT-OSS / MiniMax-M3); glu is format-independent ──
@@ -220,18 +236,18 @@ MOE_PROBLEMS = [
     # gate_up offsets exceed 2^31 elements (127 * 2*2048 * 6144 = 3.196e9); a regressed
     # int64 cast corrupts the high-routed tokens vs the torch reference. E is a power of
     # two (the fused-grouped scheduling kernels require it).
-    pytest.param(
-        MoEProblem(
-            weights="fp8_128x128",
-            num_tokens=512,
-            num_experts=128,
-            hidden_dim=6144,
-            intermediate_dim=2048,
-            num_top_k=4,
-        ),
-        marks=pytest.mark.skipif(DEVICE_MEMORY_GIB < 40, reason="the overflow guard needs 40 GiB of device memory"),
+    MoEProblem(
+        weights="fp8_128x128",
+        num_tokens=512,
+        num_experts=128,
+        hidden_dim=6144,
+        intermediate_dim=2048,
+        num_top_k=4,
+        min_device_memory_gib=40,
     ),
 ]
+
+_MOE_PARAMS = [pytest.param(p, id=p.id, marks=pytest.mark.kernels_ci if p.ci else ()) for p in MOE_PROBLEMS]
 
 
 def _make_moe_weights(problem: MoEProblem):
@@ -241,8 +257,9 @@ def _make_moe_weights(problem: MoEProblem):
     (6D — the shape carries the layout) and every forward consumes it directly — fused kernels
     read block pairs, the unfused plain GEMM remaps its block index in-kernel."""
     row = WEIGHTS[problem.weights]
+    make = row["make"]
     gate_up, gate_up_s, gate_up_g = make_gate_up(row, problem.intermediate_dim, problem.hidden_dim, problem.num_experts)
-    down, down_s, down_g = row["make"](problem.hidden_dim, problem.intermediate_dim, problem.num_experts)
+    down, down_s, down_g = make(problem.hidden_dim, problem.intermediate_dim, problem.num_experts)
     if problem.swizzled:
         if not SUPPORTS_SWIZZLED_SCALES:
             pytest.skip("the SWIZZLE_32_4_4 scale layout is the tcgen05 fast path (CUDA-only)")
@@ -331,8 +348,8 @@ def _biases(problem: MoEProblem):
 
 
 def _common_kwargs(problem: MoEProblem, hidden, top_k_index, gate_up, gate_up_s, gate_up_g, down_g):
-    """The kwargs every forward takes: the per-expert biases, the weights' second-level globals, the calibrated
-    activation globals and scales, the GLU knobs, and a model's per-expert output norm. The fused chain
+    """The kwargs every forward takes: the per-expert biases, the weights' second-level globals,
+    the calibrated activation globals and scales, the GLU knobs, and a model's per-expert output norm. The fused chain
     folds a named norm into its reduce while the unfused reference normalizes the routed rows in
     a pass of their own, so handing both the same weight is what makes that a parity check."""
     gate_up_in_g, down_in_g = _input_globals(problem, hidden)
@@ -343,7 +360,13 @@ def _common_kwargs(problem: MoEProblem, hidden, top_k_index, gate_up, gate_up_s,
         else None
     )
     gate_up_bias, down_bias = _biases(problem)
-    return dict(
+    gate_up_pre_scale = down_pre_scale = None
+    if problem.pre_quant_scale:
+        gate_up_pre_scale = torch.linspace(0.5, 1.5, problem.hidden_dim, device=hidden.device, dtype=hidden.dtype)
+        down_pre_scale = torch.linspace(
+            0.5, 1.5, problem.num_experts * problem.intermediate_dim, device=hidden.device, dtype=hidden.dtype
+        ).view(problem.num_experts, problem.intermediate_dim)
+    kwargs = dict(
         gate_up_proj_bias=gate_up_bias,
         down_proj_bias=down_bias,
         gate_up_proj_weight_global_scale=gate_up_g,
@@ -359,14 +382,22 @@ def _common_kwargs(problem: MoEProblem, hidden, top_k_index, gate_up, gate_up_s,
         post_expert_norm=problem.post_expert_norm,
         post_expert_norm_weight=norm_weight,
     )
+    if problem.pre_quant_scale:
+        kwargs.update(gate_up_proj_pre_quant_scale=gate_up_pre_scale, down_proj_pre_quant_scale=down_pre_scale)
+    return kwargs
+
+
+def _fused_tolerance(problem: MoEProblem, ref):
+    """``assert_close`` tolerances between two of our launches (or one against the unfused reference)."""
+    atol, rtol = DTYPE_TO_TOL[problem.dtype]
+    return dict(atol=atol, rtol=rtol)
 
 
 def _assert_fused_correctness(out, ref, problem: MoEProblem):
     """Shape, dtype, and value checks against the unfused reference."""
     assert out.shape == (problem.num_tokens, problem.hidden_dim)
     assert out.dtype == problem.dtype
-    atol, rtol = DTYPE_TO_TOL[problem.dtype]
-    torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(out, ref, **_fused_tolerance(problem, ref))
 
 
 def _fused_scales(problem: MoEProblem, gate_up_s, down_s):
@@ -390,6 +421,8 @@ def _fused_scales(problem: MoEProblem, gate_up_s, down_s):
 
 
 def _run_pair(problem: MoEProblem, fused_fn, unfused_fn):
+    if DEVICE_MEMORY_GIB < problem.min_device_memory_gib:
+        pytest.skip(f"needs {problem.min_device_memory_gib:g} GiB of device memory")
     torch.manual_seed(0)
     gate_up, gate_up_s, gate_up_g, down, down_s, down_g = _make_moe_weights(problem)
     hidden, top_k_index, top_k_weights = _make_moe_inputs(problem)
@@ -398,30 +431,35 @@ def _run_pair(problem: MoEProblem, fused_fn, unfused_fn):
     common = _common_kwargs(problem, hidden, top_k_index, gate_up, gate_up_s, gate_up_g, down_g)
     ref = unfused_fn(hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **common)
     fused_gate_up_s, fused_down_s, csf = _fused_scales(problem, gate_up_s, down_s)
-    out = fused_fn(
-        hidden,
-        top_k_index,
-        top_k_weights,
-        gate_up,
-        down,
-        fused_gate_up_s,
-        fused_down_s,
-        simulate_unfused=True,
-        **common,
-        **csf,
-    )
+    # The parity holds per GEMM kernel: the reference runs the Triton grouped GEMMs, whose tuned tiles the fused
+    # chain shares on the `grouped` path.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(moe.moe_fused_grouped.paths, "forced", "grouped")
+        out = maybe_compile(fused_fn, problem.compile)(
+            hidden,
+            top_k_index,
+            top_k_weights,
+            gate_up,
+            down,
+            fused_gate_up_s,
+            fused_down_s,
+            simulate_unfused=True,
+            **common,
+            **csf,
+        )
     _assert_fused_correctness(out, ref, problem)
 
 
 @pytest.mark.kernels_ci
 @pytest.mark.skipif(TEST_DEVICE is None, reason="Accelerator not available")
+@pytest.mark.parametrize("num_tokens", [300, 1025])
 @pytest.mark.parametrize("sentinel_fraction", [0.5, 1.0])
 @pytest.mark.parametrize("negative", [False, True], ids=["past_experts", "negative"])
-def test_grouped_scheduling_defines_every_route(sentinel_fraction, negative):
+def test_grouped_scheduling_defines_every_route(sentinel_fraction, negative, num_tokens):
     """Both maps are a permutation of the ``S`` routes: the local rows expert-sorted up to ``expert_start[E]``,
     the EP-sentinel routes (another rank's experts, any id outside ``[0, E)``) after them, so a consumer over
     all ``S`` rows reads real slots and tokens."""
-    E, T, K = 8, 300, 4
+    E, T, K = 8, num_tokens, 4
     g = torch.Generator(device=TEST_DEVICE).manual_seed(0)
     expert_ids = torch.randint(0, E, (T, K), device=TEST_DEVICE, generator=g)
     off_rank = torch.rand(T, K, device=TEST_DEVICE, generator=g) < sentinel_fraction
@@ -440,9 +478,8 @@ def test_grouped_scheduling_defines_every_route(sentinel_fraction, negative):
     assert torch.equal(routed[:local].sort().values, routed[:local])
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.skipif(TEST_DEVICE is None, reason="Accelerator not available")
-@pytest.mark.parametrize("problem", MOE_PROBLEMS, ids=lambda p: p.id)
+@pytest.mark.parametrize("problem", _MOE_PARAMS)
 def test_fused_batched(problem):
     """Fused two-kernel MoE (gate_up + activation + requant + down + top-k reduce) via
     ``moe_fused_batched`` vs the unfused reference. ``simulate_unfused`` rounds each
@@ -452,9 +489,8 @@ def test_fused_batched(problem):
     _run_pair(problem, moe.moe_fused_batched, moe.moe_unfused_batched)
 
 
-@pytest.mark.kernels_ci
 @pytest.mark.skipif(TEST_DEVICE is None, reason="Accelerator not available")
-@pytest.mark.parametrize("problem", MOE_PROBLEMS, ids=lambda p: p.id)
+@pytest.mark.parametrize("problem", _MOE_PARAMS)
 def test_fused_grouped(problem):
     """Fused grouped MoE (gather gate_up + activation + requant + grouped down + top-k
     reduce) via ``moe_fused_grouped`` vs the same unfused reference, with
@@ -549,8 +585,8 @@ def test_torch_grouped_baseline(problem):
     assert rel < 0.05, f"torch baseline diverges from unfused reference: rel={rel:.3e}"
 
 
-def _run_compiled_across_shapes(fused_fn):
-    """TWO different mxfp4 problems through ONE ``torch.compile(fullgraph=True)`` function
+def _run_compiled_across_shapes(fused_fn, weights):
+    """TWO different problems through ONE ``torch.compile(fullgraph=True)`` function
     with no compiler reset in between: the recompile marks the weight shapes
     automatic-dynamic, and the family predicates must still return real bools — a lazy
     SymBool reaching ``is_x(gate) != is_x(down)`` builds a nested symbolic Eq that crashes
@@ -560,32 +596,34 @@ def _run_compiled_across_shapes(fused_fn):
     compiled path that returns wrong-but-finite numbers (e.g. a decomposed opaque op)."""
     torch.compiler.reset()
     compiled = torch.compile(fused_fn, fullgraph=True)
-    for problem in (
-        MoEProblem(weights="mxfp4", num_tokens=1),
-        MoEProblem(weights="mxfp4", num_tokens=1, hidden_dim=320, intermediate_dim=320),
-    ):
+    if weights.startswith("fp8"):
+        second = MoEProblem(weights=weights, num_tokens=1, hidden_dim=640, intermediate_dim=384)
+    else:
+        second = MoEProblem(weights=weights, num_tokens=1, hidden_dim=320, intermediate_dim=320)
+    for problem in (MoEProblem(weights=weights, num_tokens=1), second):
         torch.manual_seed(0)
         gate_up, gate_up_s, gate_up_g, down, down_s, down_g = _make_moe_weights(problem)
         hidden, top_k_index, top_k_weights = _make_moe_inputs(problem)
         kw = dict(gate_up_proj_weight_global_scale=gate_up_g, down_proj_weight_global_scale=down_g)
         out = compiled(hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **kw)
         ref = fused_fn(hidden, top_k_index, top_k_weights, gate_up, down, gate_up_s, down_s, **kw)
-        atol, rtol = DTYPE_TO_TOL[problem.dtype]
-        torch.testing.assert_close(out, ref, atol=atol, rtol=rtol, msg=problem.id)
+        torch.testing.assert_close(out, ref, **_fused_tolerance(problem, ref), msg=problem.id)
 
 
 @pytest.mark.kernels_ci
 @pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
-def test_fused_batched_compiles_across_shapes():
+@pytest.mark.parametrize("weights", ["mxfp4", "fp8_128x128", "fp8_tensor"])
+def test_fused_batched_compiles_across_shapes(weights):
     """``moe_fused_batched`` through the shared two-shape compile check (see
     ``_run_compiled_across_shapes`` for the dynamo failure class it guards)."""
-    _run_compiled_across_shapes(moe.moe_fused_batched)
+    _run_compiled_across_shapes(moe.moe_fused_batched, weights)
 
 
 @pytest.mark.kernels_ci
 @pytest.mark.skipif(TEST_DEVICE is None, reason="accelerator (CUDA/XPU) required")
-def test_fused_grouped_compiles_across_shapes():
+@pytest.mark.parametrize("weights", ["mxfp4", "fp8_128x128", "fp8_tensor"])
+def test_fused_grouped_compiles_across_shapes(weights):
     """``moe_fused_grouped`` through the same two-shape compile check — the grouped chain
     additionally puts ``compute_grouped_scheduling`` (an opaque custom op) inside the
     graph, which the batched sibling never exercises."""
-    _run_compiled_across_shapes(moe.moe_fused_grouped)
+    _run_compiled_across_shapes(moe.moe_fused_grouped, weights)

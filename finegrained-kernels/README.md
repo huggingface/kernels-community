@@ -6,7 +6,7 @@ tags:
 
 # finegrained-kernels
 
-Triton GEMM + MoE kernels for fine-grained quantization — block/tensor FP8, MXFP8, MXFP4, and
+Triton GEMM + MoE kernels for fine-grained quantization — block/tensor FP8, MXFP8, MXFP4 and
 two-level NVFP4 weights, with fused gate|up GLU epilogues, fused intermediate requantization, and
 expert routing — developed as part of the HuggingFace Transformers FP8 + MoE optimization effort.
 
@@ -18,9 +18,11 @@ unvalidated.
 
 ![MoE bench: finegrained-kernels vs references on B200](https://huggingface.co/datasets/IlyasMoutawwakil/benchmarks/resolve/main/finegrained-kernels/cold-weight-timing/bench_moe.png)
 
-Real model shapes on an NVIDIA B200, against upstream `finegrained-fp8`, DeepGEMM, vLLM's fused
-MoE, FlashInfer's TRT-LLM routed-MoE kernels, transformers `grouped_mm`/`batched_mm`, SonicMoE,
-OpenAI `triton_kernels`, and `torch.scaled_grouped_mm`.
+Real model shapes on an NVIDIA B200, against `transformers@main` (its `finegrained-fp8` hub kernel
+integration), DeepGEMM, vLLM (`fused_moe`, CUTLASS, Marlin, humming), FlashInfer (TRT-LLM
+routed MoE, CUTLASS MoE, dense FP4/MXFP8 GEMMs), FBGEMM, transformers
+`grouped_mm`/`batched_mm`, SonicMoE, OpenAI `triton_kernels`, megablocks, nvfp4-gemm and
+`torch.nn.functional.scaled_(grouped_)mm`.
 Decode is cudagraph-captured, prefill eager; a red ✕ marks a configuration that raised. Every
 baseline's output is parity-checked against the finegrained-kernels anchor in the same run. See
 [`bench/README.md`](bench/README.md) to reproduce.
@@ -93,6 +95,15 @@ matmul_grouped(A, B, As, Bs, *, expert_start, gather_idx=None, scatter_idx=None,
 | MXFP8 | `float8_e4m3fn` | UE8M0 `(N, K/32)` (raw `uint8` accepted) | — |
 | MXFP4 | packed E2M1 (`int8`, 2/byte) | UE8M0 `(N, K/32)` | — |
 | NVFP4 | packed E2M1 (`int8`, 2/byte) | E4M3 `(N, K/16)` | fp32 global(s) |
+
+AWQ `pre_quant_scale` (NVFP4 AWQ on the MX/FP4 activation-quantized paths):
+
+- Pass it as `a_pre_quant_scale`, or fuse it upstream. It multiplies the raw input columns, rounded in the
+  activation dtype.
+- Dense scales are contiguous `(K,)`; routed scales are shared `(K,)` / `(1, K)` or per expert `(E, K)`, on the
+  activation's device and in its dtype.
+- MoE forwards accept `gate_up_proj_pre_quant_scale` and `down_proj_pre_quant_scale`, the down's optionally per
+  expert. A fused gate/up stack uses one input transform for both halves, as after ModelOpt's resmoothing.
 
 ### Gate|up layout contract
 
@@ -173,65 +184,17 @@ the rows. `rms_norm_rows` exposes the standalone kernel.
 `nvfp4_quantize_two_level(weight)` returns `(packed_e2m1, e4m3_block_scales, fp32_global)` — the
 canonical two-level NVFP4 weight quant (`global = amax / (6·448)`). The `*_act_quant` helpers are
 the offline activation quants the ops use internally, exposed for pre-quantized (`As`) pipelines;
-`fp8_act_quant_block_dynamic` / `fp8_act_quant_tensor_wide` are their block-FP8 siblings.
-
-CSF-compressed NVFP4 weight scales (a checkpoint's losslessly compressed E4M3 scale bytes) are
-prepared once at load: `prepare_nvfp4_csf_scales(fixed, exceptions)` validates the streams and
-returns `(fixed, exceptions, expert_offsets)`. Pass them to the ops as `Bs=fixed` with
-`b_scale_exceptions` / `b_scale_exception_offsets` (the MoE forwards take
-`*_proj_scale_exceptions` / `*_proj_scale_exception_offsets` beside `*_proj_scale_inv`), and each
-op decodes them before its GEMM, only the experts with routed rows. To keep dense scales instead,
-decode once with `decompress_nvfp4_csf_scales`.
+`fp8_act_quant_block_dynamic` / `fp8_act_quant_tensor_wide` are their block-FP8 siblings;
+`fp8_act_quant_tensor_wide(x, K, amax_upper_bound=...)` is the per-token quant of the tensor-wide format, the
+optional bound capping each row's amax.
 
 ## Autotuning
 
-Every kernel is tuned by a Tree-structured Parzen Estimator (TPE, the Bayesian search Optuna
-uses) autotuner with per-shape disk caching, config pruners
-that fence compiler bugs and can't-win regions per (arch, format), and failed-compile memoization.
+Every kernel tunes itself per shape on first use and caches the result on disk, next to Triton's compiled kernels
+(`TRITON_CACHE_DIR`, default `~/.triton/cache`). Concurrent ranks sharing that directory tune each shape once.
+`FINEGRAINED_AUTOTUNE_CONFIG` controls it:
 
-> [!NOTE]
-> Kernels are tuned on cold weights, as in a model where each layer's weights come from HBM. A
-> kernel declaring `cold_banks` (the forward GEMMs, through `autotune.timing.gemm_cold_banks`) is timed in a
-> CUDA graph that cycles through more than twice L2 of distinct weights: a routed call is rerouted
-> to other experts of its stack, a dense weight is copied. When memory runs short, the tune runs
-> partly warm and its result is not cached. Other kernels, non-CUDA devices and user timing hooks
-> keep Triton's timing, which clears L2 before each measurement.
+- `FINEGRAINED_AUTOTUNE_CONFIG=fast`: one measured config per shape, for quick correctness runs;
+- `FINEGRAINED_AUTOTUNE_CONFIG='{"cache_dir": "/path"}'`: store the tuned results elsewhere.
 
-`FINEGRAINED_AUTOTUNE_CONFIG` overrides the tuner for every kernel, read when the kernels are
-imported. For correctness runs, `FINEGRAINED_AUTOTUNE_CONFIG=fast` measures one configuration per
-shape (retrying failed candidates) and skips the search phases. For finer control it takes inline
-JSON or a path to a JSON file; `"mode": "fast"` there composes with explicit keys, which win.
-Unknown modes or keys raise. Keys are the tuner's options:
-
-- `n_trials`: configs measured per shape (trial budget).
-- `strict`: abort a tune on the first config that fails to compile or run, as the tests do
-  (by default up to `n_trials` failures are tolerated).
-- `runoff`: remeasure the finalists before crowning one (default `true`).
-- `basin_probes`: measure one anchor per categorical basin before the TPE (default `true`).
-- `max_refine_iters`: coordinate-refinement iterations (default `5`; `0` disables it).
-- `max_pair_trials`: two-axis neighbors of the winner measured after the refinement (default `24`;
-  `0` disables it).
-- `log_path`: append every measured config's timing as JSONL.
-- `compile_workers`: threads compiling a tune's configs ahead of timing (default `0`: compile on first
-  launch).
-- `force`: pin choices instead of tuning them:
-  - `{"num_ctas": 2}`: only configs with these values, for every kernel (axes a kernel lacks are ignored);
-  - `{"<kernel name>": {"num_ctas": 2}}`: the same for one kernel;
-  - `{"<function name>": "<path>"}`: a path tuner choice, e.g. `{"mx_dynamic_matmul": "offline_quant"}`.
-- `cache_dir`: where tuned results are stored (default: Triton's cache directory, `TRITON_CACHE_DIR` or
-  `~/.triton/cache`, one hash-named directory per tuning key next to the compiled kernels).
-- Debugging: `key_log_path` (tune-cache key decisions), `call_count_path` (per-kernel host launch
-  counts, written at exit), `tracebacks` (full failure tracebacks), `lock_timeout` (seconds to wait
-  for another rank's tune, default `1800`).
-
-Where a kernel has alternative launch paths, the path tuner (`path_autotune`) times the valid ones per
-shape bucket and keeps the fastest, cached like a kernel config, instead of a fixed size threshold. The
-2D MX and static FP8 activation quantization (inline on load or one offline pass) is chosen this way.
-
-## Tests
-
-`pytest tests/` — op-level scenarios against an independent dequantize-and-matmul torch oracle
-(`tests/test_ops.py`), fused-vs-unfused MoE parity (`tests/test_moe.py`), quant-helper references
-(`tests/test_act_quant.py`), and autotuner/pruner guards (`tests/test_autotuner.py`). `pytest -n 8`
-pins one GPU per xdist worker. `-m "not slow"` skips the multi-process determinism and
-forced-config sweep tests.
+Every option, the optimization coverage per kernel and the tests are in [DEVELOPMENT.md](DEVELOPMENT.md).
