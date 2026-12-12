@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``FINEGRAINED_AUTOTUNE_CONFIG``: the one runtime control over every tuned kernel.
+"""``FINEGRAINED_AUTOTUNE_CONFIG``: the one runtime control over both tuners.
 
 Its value is a mode name (``fast``), inline JSON, or a path to a JSON file. JSON keys are the
-tuner's own options; ``"mode"`` there applies a preset whose keys explicit ones override.
+tuners' options (documented in the README); ``"mode"`` there applies a preset whose keys explicit ones override.
 
-The tuner reads this when each kernel is decorated, i.e. when the package is imported.
+The tuners read this when each kernel or function is decorated, i.e. when the package is imported.
 """
 
 import json
@@ -26,20 +26,25 @@ from pathlib import Path
 
 ENV_VAR = "FINEGRAINED_AUTOTUNE_CONFIG"
 
-# Tuner kwargs by name, plus the debugging outputs (``key_log_path``, ``call_count_path``,
-# ``tracebacks``) and the cross-rank tune lock wait.
 KEYS = {
     "n_trials": int,
     "strict": bool,
     "runoff": bool,
     "basin_probes": bool,
     "max_refine_iters": int,
+    "max_pair_trials": int,
     "log_path": str,
     "key_log_path": str,
     "call_count_path": str,
     "tracebacks": bool,
     "lock_timeout": float,
+    "compile_workers": int,
+    "force": dict,
+    "cache_dir": str,
 }
+
+# keys with no per-decorator default (the others default in the tuners' arguments)
+DEFAULTS = {"tracebacks": False, "lock_timeout": 1800.0, "compile_workers": 0, "force": {}}
 
 MODES = {
     # one measured config, no search phases: correctness runs, not performance
@@ -71,4 +76,4 @@ def load_autotune_config() -> dict:
     unknown = set(config) - set(KEYS)
     if unknown:
         raise ValueError(f'{ENV_VAR} has unknown keys {sorted(unknown)}; expected a subset of {sorted(KEYS)} or "mode"')
-    return {key: KEYS[key](value) for key, value in config.items()}
+    return {**DEFAULTS, **{key: KEYS[key](value) for key, value in config.items()}}

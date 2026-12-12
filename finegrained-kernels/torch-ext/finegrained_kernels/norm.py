@@ -28,7 +28,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .bayesian_autotuner import bayesian_autotune
+from .autotune import bayesian_autotune
 from .compat import compile_time_only_triton_wrap, device_context
 
 # the fused names, by how a model composes the weight and the normalization

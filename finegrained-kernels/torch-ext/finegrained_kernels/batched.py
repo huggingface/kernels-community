@@ -22,8 +22,8 @@ import triton.language as tl
 
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
-from .bayesian_autotuner import bayesian_autotune
-from .bench import gemm_cold_banks
+from .autotune import bayesian_autotune
+from .autotune.timing import gemm_cold_banks
 
 from ._ops import add_op_namespace_prefix
 from .compat import (

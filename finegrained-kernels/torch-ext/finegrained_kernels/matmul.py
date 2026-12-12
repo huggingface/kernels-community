@@ -21,9 +21,9 @@ import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from .bayesian_autotuner import bayesian_autotune
+from .autotune import bayesian_autotune, path_autotune
 from ._ops import add_op_namespace_prefix
-from .bench import gemm_cold_banks
+from .autotune.timing import gemm_cold_banks
 from .compat import (
     FP8_DTYPE,
     is_sm10x,
@@ -103,20 +103,10 @@ from .pruners import (
 # The 2D-grid kernels' L2-locality swizzle depth is derived per-tile inside
 # ``swizzle_offsets`` (see SWIZZLE_GROUP_A_BYTES there) — no per-kernel constant here.
 
-# maybe_act_quant crossovers (min rows for offline pre-quant). MX: MEASURED — B200
-# 2D-matmul sweep, graph-timed, H=6144 MXFP8 / H=4096 MXFP4: inline wins only at M=1
-# (33 vs 44us / 20 vs 30us), offline from M=16 for MXFP8 (22 vs 33us), 2-3x by M>=64
-# (MXFP4's M=16 cell marginally favors inline — outweighed); NVFP4 inherits the
-# family gate (not swept — same pack/amax structure as MXFP4). STATIC: inherited
-# estimate, not swept — its inline arm is cheaper elementwise work, so the true
-# crossover is at or above the MX one; the M=1 decode case (the one that matters) is
-# inline either way.
-MX_MATMUL_ACT_PREQUANT_MIN_M = 16
-STATIC_MATMUL_ACT_PREQUANT_MIN_M = 16
-# Block-dynamic has NO gate: offline wins at EVERY M incl. M=1 (24.7 vs 31.0us, isolated
-# arm A/B, graph-timed, H=6144 b128) — the inline arm pays a per-tile fp32 amax+div. The
-# always-offline paths (bd 2D/batched/grouped, fused gate_ups, MX grouped) quantize
-# unconditionally; only the two gates above have a real M=1 inline win.
+# Activation pre-quant of the 2D MX and static FP8 matmuls: inline in the kernel or one offline pass, chosen by each
+# wrapper's path tuner per M bucket (measured on B200: inline wins at M=1 decode, offline from M=16 for MXFP8, 2-3x
+# by M>=64). Block-dynamic always quantizes offline: it wins at every M, M=1 included (24.7 vs 31.0 us, H=6144
+# b128), since the inline arm pays a per-tile fp32 amax and divide.
 
 
 @bayesian_autotune(
@@ -562,7 +552,7 @@ def w8a8_tensor_dynamic_fp8_matmul_kernel(
     # tune_block_m + tune_block_n + WARP_SPEC + host-TMA memory modes mirror the block-dynamic
     # kernel above (same 2D swizzle loop physics). Both A/B memory axes are emitted and the tuner
     # routes descriptor vs pointer per (N, K, M) key; the A descriptor is read only on the offline
-    # (pre-quantized fp8 A) arm — descriptor_needs_prequant_pruner keeps the M<threshold inline arm
+    # (pre-quantized fp8 A) arm — descriptor_needs_prequant_pruner keeps the inline (raw A) arm
     # pointer-only. The N tile is decoupled from the scale granularity.
     get_accelerator_autotuning_configs(
         warp_spec=True,
@@ -811,7 +801,7 @@ def w8a8_block_static_fp8_matmul_kernel(
     # BM ceiling and it is NOT noise: cross-applying configs (N=K=4096) costs +62% at M=128 and +245%
     # at M=4096 (the thin M=128 tile can't saturate the wide GEMM), so don't collapse the buckets.
     # ACTIVATION_FORMAT keys the inline act-quant grid: A stays raw bf16 under every
-    # format below the pre-quant M threshold, so the dtype-appended key can't
+    # format on the inline path, so the dtype-appended key can't
     # split W4A8 from W4A4 itself. OUTPUT_FORMAT/SWIZZLED_OUT key the requant epilogue
     # explicitly (today the C/Cs dtypes split them incidentally; a descriptor Cs has no
     # dtype token, so don't lean on the append).
@@ -1554,6 +1544,7 @@ def w8a8_block_dynamic_fp8_matmul(
     mutates_args=(),
     opaque=True,
 )
+@path_autotune(("inline_quant", "offline_quant"))
 def w8a8_block_static_fp8_matmul(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -1611,13 +1602,12 @@ def w8a8_block_static_fp8_matmul(
     bs_u8 = ue8m0_as_uint8(Bs)
     C = A.new_empty(A.shape[:-1] + (gate_out_cols(N, gate, act_fn),), dtype=output_dtype)
     As = As.reshape(1).to(torch.float32)
-    # M-gated static pre-quant (bit-exact with the inline arm: same scalar, same cast);
-    # like MX, the inline form is cheap elementwise work — at M=1 a separate kernel is
-    # pure added latency. The kernel picks its arm off A's dtype.
+    # Static pre-quant, bit-exact with the inline arm (same scalar, same cast): the kernel picks its arm off A's dtype,
+    # and the path tuner times inline against offline per M bucket.
     A_q, _ = maybe_act_quant(
         A.view(M, K),
         lambda x: ((x.to(torch.float32) / As).clamp(-FP8_MAX, FP8_MAX).to(FP8_DTYPE), As),
-        STATIC_MATMUL_ACT_PREQUANT_MIN_M,
+        w8a8_block_static_fp8_matmul.paths.choose((N, K, M.bit_length(), gate, A.dtype)) == "offline_quant",
     )
     # Host-TMA descriptors over (M, K)/(N, K); placeholder boxes re-bound per config by
     # rebind_bd_descriptors. Read only by the descriptor configs the tuner picks for wide-N
@@ -1758,6 +1748,7 @@ def w8a8_tensor_dynamic_fp8_matmul(
 
 
 @compile_time_only_triton_op(add_op_namespace_prefix("mx_dynamic_matmul"), mutates_args=(), opaque=True)
+@path_autotune(("inline_quant", "offline_quant"))
 def mx_dynamic_matmul(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -1776,8 +1767,8 @@ def mx_dynamic_matmul(
     output_global_scale: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
 ) -> List[torch.Tensor]:
-    """MX/NVFP4 matmul ``C = A @ B.T``; activations quantized offline above the
-    ``maybe_act_quant`` M threshold, inline below it. ``activation_format`` sets the
+    """MX/NVFP4 matmul ``C = A @ B.T``; activations quantized inline or in one offline pass
+    (``maybe_act_quant``), whichever the path tuner measures faster. ``activation_format`` sets the
     activation grid — E4M3 (``"mxfp8"``, the default) or packed E2M1 (``"mxfp4"``,
     W4A4); NVFP4 weights (E4M3 scales) pin ``"nvfp4"``. Weight format detected from
     ``B.dtype``: ``int8`` → packed E2M1 (``B`` is ``(N, K//2)``); ``float8_e4m3fn`` →
@@ -1849,8 +1840,8 @@ def mx_dynamic_matmul(
     # resolve BEFORE the C alloc: with a pre-quantized A (As given) the default output is
     # bf16, not A's storage dtype (fp8 / packed int8 are not valid output element types)
     output_dtype = resolve_output_dtype(output_dtype, A, As)
-    # Activation quant is always maybe_act_quant — offline above the M threshold, inline in the
-    # kernel below it (fp4 packs in-register). The offline arm writes swizzled scales directly when
+    # Activation quant is always maybe_act_quant — offline or inline in the kernel, per the path
+    # tuner (fp4 packs in-register). The offline arm writes swizzled scales directly when
     # the weight is swizzled (fused, no post-quant pass), else affine. Inline acts (small M) stay
     # affine in-register even under a swizzled weight — the dot_scaled reads the mixed layout fine.
     # NVFP4 two-level: a_global_scale (the calibrated activation global) normalizes the quant on both
@@ -1869,7 +1860,7 @@ def mx_dynamic_matmul(
     input_global_scale = normalize_global_scale(b_global_scale, 1)  # g_b
     out_global_scale = normalize_global_scale(output_global_scale, 1)
     # As given ⇒ A is already quantized (the routed-op parity: a pre-quantized activation + its
-    # scales); else quantize raw A (offline above the M threshold, inline in the kernel below it).
+    # scales); else quantize raw A (offline or inline in the kernel, per the path tuner).
     if As is not None:
         assert (As.dtype == torch.float8_e4m3fn) == (Bs.dtype == torch.float8_e4m3fn), (
             f"activation scales ({As.dtype}) must match the weight scale family ({Bs.dtype})"
@@ -1883,7 +1874,11 @@ def mx_dynamic_matmul(
         if swizzled_scales and As.ndim == 2:
             as_scales = swizzle_mx_scales(As)
     else:
-        a_vals, as_scales = maybe_act_quant(A.view(M, K), act_quant, MX_MATMUL_ACT_PREQUANT_MIN_M)
+        offline = (
+            mx_dynamic_matmul.paths.choose((N, K, M.bit_length(), activation_format, B.dtype, Bs.dtype, gate, A.dtype))
+            == "offline_quant"
+        )
+        a_vals, as_scales = maybe_act_quant(A.view(M, K), act_quant, offline)
     A_q = e2m1_as_uint8(a_vals)
     as_u8 = ue8m0_as_uint8(as_scales)
     # the act-scale layout is carried by the buffer itself: 5D = swizzled (the offline arm under
