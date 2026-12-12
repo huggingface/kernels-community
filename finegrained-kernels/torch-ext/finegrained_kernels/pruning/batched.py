@@ -31,6 +31,21 @@ from .shared import (
 )
 
 
+def int_weight_only_batched_smem(c, args) -> int:
+    """``int_weight_only_matmul_batched_kernel`` (one token row per program, padded to BM MMA rows): ``num_stages - 1``
+    packed weight tiles and A tiles, plus the A tile the dot reads; the ``scalar`` reduce stages only an unbuffered
+    TMA weight tile. Measured fit verdicts: 11800 compiled configs over 3 launches, none mispredicted."""
+    k = c.kwargs
+    rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
+    bk, stages = k["BLOCK_SIZE_K"], c.num_stages
+    weight_tile = rows * (bk * 4 * args["B"].shape[-1] // args["K"])
+    _, tma_b = tma_operands(c)
+    if k.get("COMPUTE_MODE") == "scalar":
+        return weight_tile if tma_b else 0
+    a_tile = config_dim(c, args, "BLOCK_SIZE_M") * bk * args["A"].element_size()
+    return (stages - 1) * (weight_tile + a_tile + 8 * tma_b) + a_tile
+
+
 def gate_tile_cap_pruner(max_bn: int = 32):
     """``early_config_prune`` capping ``BLOCK_SIZE_N`` on the XPU GATE arm, whose tile spans
     ``2 * BLOCK_SIZE_N`` weight columns and so covers the output in half as many programs.

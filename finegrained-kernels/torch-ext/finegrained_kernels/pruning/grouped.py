@@ -25,9 +25,11 @@ from ..compat import (
     FP8_DTYPE,
     get_accelerator_autotuning_configs,
     get_active_device_type,
+    int_scale_mode_configs,
     is_sm10x,
     is_triton_greater_or_equal,
     narrow_scalar_autotuning_configs,
+    persistent_programs_per_sm,
     pipeline_autotuning_configs,
 )
 from ..descriptors import rebind_grouped_descriptors, rebind_grouped_mx_descriptors
@@ -829,3 +831,129 @@ def block_fp8_weight_only_grouped_configs():
             )
             configs.extend(pipeline_autotuning_configs([seed], ("tile_loop", "flattened")))
     return block_fp8_scale_mode_configs(configs)
+
+
+def int_grouped_configs():
+    configs = grouped_dot_configs()
+
+    for config in configs:
+        # the small-tile oversubscription was measured on SM10x only; elsewhere one program per SM
+        config.kwargs["PROGRAMS_PER_SM"] = (
+            persistent_programs_per_sm(config.kwargs["BLOCK_SIZE_M"]) if is_sm10x() else 1
+        )
+        config.kwargs["SWAP_AB"] = False
+
+    # These narrower tiles fit twice per SM when the initial WS register reservation is capped.
+    # Without the cap the vector partition reserves the whole register file, even with no spills.
+    if is_sm10x():
+        for bn in (64, 128):
+            for packed in (False, True):
+                for stages in (2, 3):
+                    configs.append(
+                        triton.Config(
+                            dict(
+                                BLOCK_SIZE_M=128,
+                                BLOCK_SIZE_N=bn,
+                                BLOCK_SIZE_K=128,
+                                WARP_SPEC=True,
+                                A_MEMORY_MODE="host_descriptor",
+                                B_MEMORY_MODE="host_descriptor",
+                                PACKED_SCHEDULE=packed,
+                                PROGRAMS_PER_SM=2,
+                                SWAP_AB=False,
+                            ),
+                            num_warps=4,
+                            num_stages=stages,
+                            maxnreg=128,
+                            pre_hook=grouped_pre_hook,
+                        )
+                    )
+        # A computed MMA lhs can stay in tensor memory instead of staging decoded weights through shared memory.
+        for bn in (64, 128):
+            for packed in (False, True):
+                for stages in (2, 3):
+                    configs.append(
+                        triton.Config(
+                            dict(
+                                BLOCK_SIZE_M=128,
+                                BLOCK_SIZE_N=bn,
+                                BLOCK_SIZE_K=256,
+                                WARP_SPEC=True,
+                                A_MEMORY_MODE="host_descriptor",
+                                B_MEMORY_MODE="host_descriptor",
+                                PACKED_SCHEDULE=packed,
+                                PROGRAMS_PER_SM=1,
+                                SWAP_AB=True,
+                            ),
+                            num_warps=4,
+                            num_stages=stages,
+                            pre_hook=grouped_pre_hook,
+                        )
+                    )
+        # Swapped small-token tiles put the weight rows on the MMA M side: Qwen3 AWQ INT4 zp T=64
+        # (E128 H2048 I768 top8) 122 -> 104 us at BM16 BN128 3 stages, bit-identical to the unswapped crown.
+        # A host-TMA activation also warp-specializes (4 or 8 warps), as in the INT 2D grid.
+        for bm in (16, 32):
+            for bn in (64, 128):
+                for stages in (3, 4):
+                    for a_mode, ws, warps in (
+                        ("pointer", False, 4),
+                        ("host_descriptor", False, 4),
+                        ("host_descriptor", True, 4),
+                        ("host_descriptor", True, 8),
+                    ):
+                        configs.extend(
+                            triton.Config(
+                                dict(
+                                    BLOCK_SIZE_M=bm,
+                                    BLOCK_SIZE_N=bn,
+                                    BLOCK_SIZE_K=128,
+                                    WARP_SPEC=ws,
+                                    GROUP_SIZE_M=group,
+                                    A_MEMORY_MODE=a_mode,
+                                    B_MEMORY_MODE="host_descriptor",
+                                    PACKED_SCHEDULE=False,
+                                    PROGRAMS_PER_SM=persistent_programs_per_sm(bm),
+                                    SWAP_AB=True,
+                                ),
+                                num_warps=warps,
+                                num_stages=stages,
+                                pre_hook=grouped_pre_hook,
+                            )
+                            for group in (1, 8)
+                        )
+
+    for config in configs:
+        config.kwargs["PIPELINE"] = "k_loop"
+
+    # Tile overlap and flattening are separate choices: GLU register pressure can favor preserving the K loop.
+    for config in list(configs):
+        if config.kwargs["SWAP_AB"] and config.num_stages == 2:
+            configs.extend(pipeline_autotuning_configs([config], ("flattened",)))
+            if config.kwargs["BLOCK_SIZE_N"] == 64:
+                pipelines = ("tile_loop", "flattened") if config.kwargs["PACKED_SCHEDULE"] else ("tile_loop",)
+                configs.extend(pipeline_autotuning_configs([config], pipelines, num_warps=8))
+            elif config.kwargs["PACKED_SCHEDULE"]:
+                # More epilogue warps relieve FP32 register pressure when the down projection adds bias.
+                configs.extend(pipeline_autotuning_configs([config], ("flattened",), num_warps=8))
+
+    for config in configs:
+        config.kwargs["COMPUTE_MODE"] = "dot"
+
+    scalar = narrow_scalar_autotuning_configs(
+        block_ms=(1, 2, 4),
+        block_ns=(8, 16, 32),
+        WARP_SPEC=False,
+        PACKED_SCHEDULE=False,
+        SWAP_AB=False,
+        PIPELINE="k_loop",
+        GROUP_SIZE_M=1,
+        A_MEMORY_MODE="pointer",
+        B_MEMORY_MODE="pointer",
+        PROGRAMS_PER_SM=8,
+    )
+
+    for config in scalar:
+        config.pre_hook = grouped_pre_hook
+
+    return int_scale_mode_configs(configs) + scalar

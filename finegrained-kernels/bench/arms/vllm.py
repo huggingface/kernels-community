@@ -17,16 +17,32 @@ import os
 import sys
 import torch
 
-from common import _FP4_RANGE, _HERE, _bf16_weight, _interleave_rows, _mark_static, _static_act_kwargs, _trtllm_fp4_pad
+from common import (
+    _FP4_RANGE,
+    _HERE,
+    _bf16_weight,
+    _integer_values,
+    _interleave_rows,
+    _mark_static,
+    _static_act_kwargs,
+    _trtllm_fp4_pad,
+)
+from utils import INT_BITS
 
 __all__ = [
+    "_exllama_weight",
+    "_marlin_type",
+    "_marlin_weight",
     "_vllm_group_quant",
     "_vllm_linear_arm",
     "_vllm_scaled_mm",
     "_vllm_swigluoai",
     "_vllm_tensor_quant",
     "apply_fp8_marlin_linear",
+    "apply_gptq_marlin_linear",
     "fused_marlin_moe",
+    "gptq_gemm",
+    "marlin_make_workspace_new",
     "marlin_moe_arm",
     "marlin_weight_only_arm",
     "prepare_fp8_layer_for_marlin",
@@ -38,6 +54,7 @@ __all__ = [
 _vllm_group_quant = None
 _vllm_scaled_mm = None
 _vllm_tensor_quant = None
+marlin_make_workspace_new = None
 prepare_fp8_layer_for_marlin = None
 
 # vLLM's triton fused-MoE kernel — its bf16 serving path (DeepGEMM/CUTLASS/FlashInfer are its
@@ -68,7 +85,6 @@ except ImportError:
     fused_marlin_moe = None
 
 try:
-    from vllm.model_executor.layers.quantization.utils.marlin_utils import marlin_make_workspace_new  # noqa: E402
     from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (  # noqa: E402
         prepare_moe_mxfp4_layer_for_marlin,
     )
@@ -83,6 +99,70 @@ try:
     )
 except ImportError:
     apply_fp8_marlin_linear = None
+
+# vLLM's production GPTQ/AWQ Marlin path; repacking is load-time work.
+try:
+    from vllm._custom_ops import gptq_marlin_repack
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        apply_gptq_marlin_linear,
+        marlin_make_workspace_new,
+        marlin_permute_scales,
+        marlin_zero_points,
+    )
+except ImportError:
+    apply_gptq_marlin_linear = None
+
+# vLLM's ExLlama-derived GPTQ backend (its own ExllamaLinearKernel path).
+try:
+    from vllm._custom_ops import gptq_gemm, gptq_shuffle
+except ImportError:
+    gptq_gemm = None
+
+
+def _gptq_words(weight, bits):
+    q = _integer_values(weight, bits).t().contiguous()  # K, N
+    k, n = q.shape
+    vpw = 32 // bits
+    shifts = bits * torch.arange(vpw, device=q.device, dtype=torch.int32)
+    return (q.reshape(k // vpw, vpw, n) << shifts[None, :, None]).sum(1, dtype=torch.int32)
+
+
+def _marlin_weight(cfg, weight, scale, zero):
+    """Same values/scales/zero points in Marlin's layout; no CPU reference packer."""
+    bits = INT_BITS[cfg["weights"]]
+    gptq = _gptq_words(weight, bits)
+    k, n = gptq.shape[0] * (32 // bits), gptq.shape[1]
+    empty = torch.empty(0, device=weight.device, dtype=torch.int32)
+    packed = gptq_marlin_repack(gptq, empty, k, n, bits)
+    scales = marlin_permute_scales(scale.t().contiguous(), k, n, cfg["group"])
+    zeros = empty if zero is None else marlin_zero_points(zero.t().int().contiguous(), k // cfg["group"], n, bits)
+    return packed, scales, zeros
+
+
+def _exllama_weight(cfg, weight, scale):
+    """The serving backend's offline shuffle and GPTQ-v1 (zero minus one) metadata."""
+    bits = INT_BITS[cfg["weights"]]
+    assert not cfg["asymmetric"] and scale.dtype == torch.float16
+    packed = _gptq_words(weight, bits)
+    groups, n = scale.shape[-1], scale.shape[-2]
+    vpw = 32 // bits
+    zero = (1 << (bits - 1)) - 1
+    word = sum(zero << (bits * j) for j in range(vpw))
+    zeros = torch.full((groups, n // vpw), word, dtype=torch.int32, device=weight.device)
+    empty = torch.empty(0, device=weight.device, dtype=torch.int32)
+    gptq_shuffle(packed, empty, bits)
+    return packed, zeros, scale.t().contiguous(), empty
+
+
+def _marlin_type(cfg):
+    assert cfg["weights"] in ("int4", "int8") and (not cfg["asymmetric"] or cfg["weights"] == "int4")
+    return (
+        scalar_types.uint4
+        if cfg["asymmetric"]
+        else scalar_types.uint4b8
+        if cfg["weights"] == "int4"
+        else scalar_types.uint8b128
+    )
 
 
 def marlin_weight_only_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
@@ -156,8 +236,24 @@ def _vllm_swigluoai(cfg):
     return (cfg["swiglu_alpha"], cfg["swiglu_limit"]) == (1.702, 7.0)
 
 
-def marlin_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
-    return _marlin_mxfp4_moe_arm(cfg, hidden, idx, w, gu, gus, dn, dns)
+def marlin_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, logits, guz, dnz):
+    if cfg["weights"] == "mxfp4":
+        return _marlin_mxfp4_moe_arm(cfg, hidden, idx, w, gu, gus, dn, dns)
+
+    def pack(weight, scales, zeros):
+        triples = [
+            _marlin_weight(cfg, weight[e], scales[e], None if zeros is None else zeros[e]) for e in range(cfg["E"])
+        ]
+        return tuple(torch.stack(t) for t in zip(*triples))
+
+    g, gs, gz = pack(gu, gus, guz)
+    d, ds, dz = pack(dn, dns, dnz)
+    workspace = marlin_make_workspace_new(hidden.device, 4)
+    kind = _marlin_type(cfg).id
+    _mark_static(g, gs, gz, d, ds, dz, workspace)
+    return lambda: fused_marlin_moe(
+        hidden, g, d, None, None, gs, ds, w, idx, kind, w1_zeros=gz, w2_zeros=dz, workspace=workspace
+    )
 
 
 def _marlin_mxfp4_moe_arm(cfg, hidden, idx, w, gu, gus, dn, dns):

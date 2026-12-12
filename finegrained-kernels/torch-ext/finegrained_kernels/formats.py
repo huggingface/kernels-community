@@ -21,7 +21,7 @@ import triton
 
 from .compat import MX_SCALE_GROUP_K, NIBBLES_PER_BYTE, NVFP4_SCALE_GROUP_K, UE8M0_DTYPE
 
-# The weight-only grouped GEMMs (FP8, MX gate|up) offer staged BF16 weights, dequantized once for the BF16
+# The weight-only grouped GEMMs (FP8, MX gate|up, integer) offer staged BF16 weights, dequantized once for the BF16
 # grouped GEMM, from this many routed rows per expert, and their path tuners time staging against the in-loop
 # conversion. Below it staging cannot amortize, and it would write a BF16 copy of every expert (29 GB for a
 # 6144-wide 256-expert MoE) just to lose a timing.
@@ -330,7 +330,7 @@ def get_supported_act_fns() -> tuple[str, ...]:
     return ("silu", "gelu", "relu")
 
 
-ACTIVATION_FORMATS = (None, "bf16", "fp8", "mxfp8", "mxfp4", "nvfp4")
+ACTIVATION_FORMATS = (None, "bf16", "int8", "fp8", "mxfp8", "mxfp4", "nvfp4")
 
 
 def check_activation_format(activation_format: str | None, quantize_output: bool) -> None:
@@ -359,6 +359,7 @@ def check_activation_format(activation_format: str | None, quantize_output: bool
     row-wise FP8        None / "fp8" (E4M3 + per-token scales); no quantize_output
     MXFP8 / MXFP4       None / "mxfp8" / "mxfp4" / "bf16"
     NVFP4               None / "nvfp4" (group-16) / "bf16"
+    integer words       None / "bf16" (weight-only), calibrated "fp8" (INT4) or "int8" (INT8)
     full-precision      None (nothing to quantize)
     ==================  ===============================================================
 
@@ -381,26 +382,40 @@ def validate_quantization_args(
     a_global_scale,
     b_global_scale,
     output_global_scale,
+    b_zero,
+    b_perm,
     a_pre_quant_scale,
     activation_format,
     quantize_output,
     activation_scale_ub,
 ):
     """Shared recipe and metadata checks for the dense and routed dispatchers."""
-    assert a_pre_quant_scale is None or (Bs is not None and is_mx(B, Bs) and activation_format != "bf16"), (
-        "a_pre_quant_scale requires an MX/FP4 activation-quantized path"
-    )
+    assert (
+        a_pre_quant_scale is None
+        or B.dtype in INT_WEIGHT_DTYPES
+        or (Bs is not None and is_mx(B, Bs) and activation_format != "bf16")
+    ), "a_pre_quant_scale requires integer weights or an MX/FP4 activation-quantized path"
     check_activation_format(activation_format, quantize_output)
     check_activation_scale_ub(A, As, B, Bs, activation_format, activation_scale_ub)
-    assert (a_global_scale is None and b_global_scale is None) or (
-        Bs is not None and weight_format(B, Bs) == "nvfp4"
-    ), "global scales require NVFP4"
+    assert b_zero is None or B.dtype in INT_WEIGHT_DTYPES, "zero points (b_zero) are the integer weights'"
+    assert b_perm is None or B.dtype in INT_WEIGHT_DTYPES, "an act-order K order (b_perm) is the integer weights'"
+    assert (
+        (a_global_scale is None and b_global_scale is None)
+        or (Bs is not None and weight_format(B, Bs) == "nvfp4")
+        or (B.dtype in INT_WEIGHT_DTYPES and activation_format == "fp8" and a_global_scale is None)
+    ), "global scales require NVFP4, or integer W4A8 weight_scale_2"
     assert output_global_scale is None or (
         Bs is not None and quantize_output and resolve_activation_format(activation_format, B, Bs) == "nvfp4"
     ), (
         "output_global_scale is the NVFP4 requant second level — it requires quantize_output=True on NVFP4 "
         "(the epilogue would otherwise normalize by it with nothing downstream to compensate)"
     )
+    if B.dtype in INT_WEIGHT_DTYPES:
+        assert not quantize_output and (
+            (activation_format in (None, "bf16") and As is None and b_global_scale is None)
+            or (activation_format == "fp8" and As is not None and b_global_scale is not None)
+            or (activation_format == "int8" and As is not None and b_global_scale is None)
+        ), "integer GEMMs support weight-only, calibrated INT4/FP8 AWQ, or calibrated INT8 SmoothQuant, without requant"
 
 
 def check_activation_scale_ub(A, As, B, Bs, activation_format, activation_scale_ub):
@@ -415,10 +430,60 @@ def check_activation_scale_ub(A, As, B, Bs, activation_format, activation_scale_
         raise ValueError("activation_scale_ub requires raw activations without a calibrated activation scale")
 
 
+INT_WEIGHT_BITS = (2, 4, 8)
+# uint32: the kernels' interleaved layout; int32 routes to the integer ops only to be refused there (int_weight_bits)
+INT_WEIGHT_DTYPES = (torch.uint32, torch.int32)
+
+
+def int_weight_bits(K: int, B: torch.Tensor) -> int:
+    """The value width of an integer weight ``B``: its ``K`` values per row ride in ``B.shape[-1]`` uint32 words,
+    ``32 // bits`` each. The width is a fact of the shapes, so the data cannot disagree with a parameter. The dtype
+    is the layout: uint32 words are the kernels' interleaved order (``interleave_int_words``, the GPTQ / AWQ
+    repacks), and int32 words, a checkpoint's natural packing, are refused rather than read in the wrong order."""
+    assert B.dtype == torch.uint32, (
+        f"integer weights are uint32 words in the kernels' interleaved layout, got {B.dtype}: convert natural-order "
+        "int32 packing with interleave_int_words (GPTQ / AWQ: repack_gptq_int4 / repack_awq_int4)"
+    )
+    words = B.shape[-1]
+    bits = 32 * words // K
+    assert bits in INT_WEIGHT_BITS and bits * K == 32 * words, (
+        f"{words} uint32 words per row cannot hold K={K} values of 2, 4 or 8 bits"
+    )
+    return bits
+
+
+def validate_int_operands(A, B, Bs, b_zero, b_perm, a_scale, b_scale2) -> int:
+    """Shared dense/routed integer layout and calibrated activation recipe checks."""
+    assert A.dtype in (torch.bfloat16, torch.float16), f"integer GEMMs take raw bf16/fp16 activations, got {A.dtype}"
+    K = A.shape[-1]
+    bits = int_weight_bits(K, B)
+    assert Bs.ndim == B.ndim and Bs.shape[:-1] == B.shape[:-1] and Bs.shape[-1] > 0 and K % Bs.shape[-1] == 0, (
+        "weight scales must match the weight rows and divide K into whole groups"
+    )
+    assert b_zero is None or b_zero.shape == Bs.shape, "zero points are shaped like the scales"
+    assert b_perm is None or (b_perm.shape == (*B.shape[:-2], K) and b_perm.dtype == torch.int32), (
+        "act-order K orders must be int32 with one K-vector per weight matrix"
+    )
+    assert b_scale2 is None or a_scale is not None, "weight_scale_2 needs a calibrated input_scale"
+    if a_scale is not None:
+        smoothquant = b_scale2 is None
+        assert bits == (8 if smoothquant else 4) and b_zero is None and b_perm is None, (
+            "ModelOpt activation-quantized integer recipes are symmetric and have no act-order"
+        )
+        if smoothquant:
+            assert Bs.shape[-1] == 1 and K * 128 * 128 < 2**31, (
+                "INT8 SmoothQuant needs per-channel scales and a K that cannot overflow INT32"
+            )
+    return bits
+
+
 def weight_format(B: torch.Tensor, Bs: torch.Tensor) -> str:
     """The format the weights are ALREADY in, read off their dtypes — what ``activation_format=None``
     resolves to. E4M3 scales -> ``"nvfp4"``; else packed E2M1 -> ``"mxfp4"``, MX E4M3 -> ``"mxfp8"``,
-    block/tensor-scaled E4M3 -> ``"fp8"``."""
+    block/tensor-scaled E4M3 -> ``"fp8"``; int32 / uint32 words of integer values -> ``"int"`` (2/4/8-bit,
+    weight-only)."""
+    if B.dtype in INT_WEIGHT_DTYPES:
+        return "int"
     if Bs.dtype == torch.float8_e4m3fn:
         return "nvfp4"
     if not is_mx(B, Bs):

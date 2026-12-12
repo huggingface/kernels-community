@@ -16,7 +16,16 @@
 import os
 import torch
 
-from common import _FP4_RANGE, _activation_format, _bf16_weight, _mark_static, _nvfp4_input_globals, _trtllm_fp4_pad
+from common import (
+    SMOKE,
+    _FP4_RANGE,
+    _activation_format,
+    _bf16_weight,
+    _integer_values,
+    _mark_static,
+    _nvfp4_input_globals,
+    _trtllm_fp4_pad,
+)
 from arms.vllm import _vllm_group_quant, _vllm_tensor_quant
 
 __all__ = [
@@ -24,8 +33,10 @@ __all__ = [
     "_fi_mm_fp4",
     "_flashinfer_linear_arm",
     "flashinfer_cutlass_moe_arm",
+    "flashinfer_int4_arm",
     "trtllm_fp8_block_scale_routed_moe",
     "trtllm_moe_arm",
+    "trtllm_mxint4_block_scale_routed_moe",
     "trtllm_per_tensor_arm",
 ]
 
@@ -77,13 +88,15 @@ except Exception:
 
 try:
     from flashinfer import autotune as flashinfer_autotune
+    from flashinfer.fused_moe import trtllm_mxint4_block_scale_routed_moe
+    from flashinfer.fused_moe.core import convert_to_block_layout
     from flashinfer.fused_moe.core import (
         _maybe_get_cached_w3_w1_permute_indices as _fi_w13_permute,
         get_w2_permute_indices_with_cache as _fi_w2_permute,
     )
     from flashinfer.fp4_quantization import block_scale_interleave as _fi_sf_interleave
 except (ImportError, OSError):
-    flashinfer_autotune = None
+    trtllm_mxint4_block_scale_routed_moe = None
 
 
 def _trtllm_mxfp8_prep(gu, gus, dn, dns):
@@ -428,6 +441,72 @@ def flashinfer_cutlass_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, g
         )
         return out[0] if isinstance(out, (list, tuple)) else out
 
+    return run
+
+
+def flashinfer_int4_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, logits, guz, dnz):
+    """TRT-LLM signed INT4: g128 is exactly four repeated g32 scales. No requantization.
+
+    Only the symmetric BF16 row qualifies; AWQ's per-group zero points cannot be
+    represented. Layout expansion/reordering happens once, outside the forward.
+    """
+    assert cfg["weights"] == "int4" and guz is None and dnz is None
+    assert hidden.dtype == gus.dtype == torch.bfloat16 and cfg["group"] % 32 == 0
+    cache = {}
+
+    def pack(weight, scales, gated):
+        weights_out, scales_out = [], []
+        for e in range(cfg["E"]):
+            q = (_integer_values(weight[e], 4) - 8) & 15
+            q = (q[:, ::2] | (q[:, 1::2] << 4)).to(torch.uint8)
+            scale = scales[e].repeat_interleave(cfg["group"] // 32, -1)
+            if gated:
+                # TRT-LLM takes [up; gate], while the shared checkpoint is [gate; up].
+                half = q.shape[0] // 2
+                q = torch.cat((q[half:], q[:half]))
+                scale = torch.cat((scale[half:], scale[:half]))
+                p = _fi_w13_permute(cache, q, 128)
+                sp = _fi_w13_permute(cache, scale, 128, num_elts_per_sf=32)
+            else:
+                p = _fi_w2_permute(cache, q, 128)
+                sp = _fi_w2_permute(cache, scale, 128, num_elts_per_sf=16)
+            weights_out.append(convert_to_block_layout(q[p.to(q.device)].contiguous(), 128))
+            scales_out.append(_fi_sf_interleave(scale[sp.to(scale.device)].contiguous()))
+        return torch.stack(weights_out), torch.stack(scales_out).view(torch.bfloat16)
+
+    g, gs = pack(gu, gus, True)
+    d, ds = pack(dn, dns, False)
+    _mark_static(g, gs, d, ds)
+
+    def run():
+        # Keep routing-weight conversion in the timed call: this backend consumes BF16
+        # weights in its packed routing ids, while the shared router produces FP32 weights.
+        packed = (idx << 16) | (w.to(torch.bfloat16).view(torch.int16).int() & 0xFFFF)
+        return trtllm_mxint4_block_scale_routed_moe(
+            packed,
+            hidden,
+            g,
+            gs,
+            None,
+            None,
+            None,
+            d,
+            ds,
+            cfg["E"],
+            cfg["top_k"],
+            None,
+            None,
+            cfg["I"],
+            0,
+            cfg["E"],
+            None,
+            tune_max_num_tokens=hidden.shape[0],
+        )[0]
+
+    if not SMOKE:
+        # Search with their tuner before timing/capture; smoke only checks the default tactic.
+        with flashinfer_autotune(tune_mode=True):
+            run()
     return run
 
 
