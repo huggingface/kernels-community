@@ -45,13 +45,19 @@ from triton.runtime.autotuner import (
 from triton.runtime.errors import OutOfResources
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from ..compat import is_triton_greater_or_equal
 from .cache import TUNER_SOURCE_HASH, tune_once, tuner_cache
 from .config import load_autotune_config
 from .failures import CompileFailures
 from .search import ConfigSearch
 from .timing import do_bench
 
-HOST_TMA_DESCRIPTORS = (TensorDescriptor,)
+if is_triton_greater_or_equal("3.9"):  # the Gluon kernels' host descriptors (their pre-hooks rebind boxes too)
+    from triton.experimental.gluon.nvidia.hopper import TensorDescriptor as GluonTensorDescriptor
+
+    HOST_TMA_DESCRIPTORS = (TensorDescriptor, GluonTensorDescriptor)
+else:
+    HOST_TMA_DESCRIPTORS = (TensorDescriptor,)
 
 logger = logging.getLogger(__name__)
 
