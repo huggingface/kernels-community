@@ -37,6 +37,7 @@ from .compat import (
     get_accelerator_autotuning_configs,
     pdl_launch_kwargs,
     tl_dtype,
+    MX_SCALE_GROUP_K,
     NVFP4_SCALE_GROUP_K,
     narrow_dot_autotuning_configs,
     narrow_scalar_autotuning_configs,
@@ -84,6 +85,7 @@ from .quant import (
     quantize_calibrated_act,
     quantize_rows_static,
     tensor_wide_act_operands,
+    prepare_fp8_mx_inputs,
     permute_act_cols,
 )
 from .loading.scales import (
@@ -2727,9 +2729,44 @@ def mx_dynamic_matmul(
         leading dims are flattened to (M, K) and restored on the output
     """
     assert B.ndim == 2 and Bs.ndim in (2, 5, 6)  # 5D = pre-swizzled; 6D = the gate|up artifact
-    if a_pre_quant_scale is not None:
+    if a_pre_quant_scale is not None and activation_format != "fp8":
         assert As is None, "pre_quant_scale applies before activation quantization; pass raw inputs"
         A = permute_act_cols(A, None, a_pre_quant_scale)
+    if activation_format == "fp8":
+        assert not quantize_output and a_global_scale is None, (
+            "ordinary FP8 inputs use As=input_scale and no fused requant"
+        )
+        output_dtype = resolve_output_dtype(output_dtype, A, None)
+        group = mx_scale_family(Bs, A.shape[-1])
+        weight_upcast = (
+            Bs.ndim == 2
+            and Bs.dtype == torch.float8_e4m3fn
+            and group == MX_SCALE_GROUP_K
+            and A.numel() // A.shape[-1] > 16
+        )
+        A, As, a_global_scale = prepare_fp8_mx_inputs(
+            A,
+            As,
+            ue8m0_as_uint8(Bs).dtype,
+            group,
+            pre_quant_scale=a_pre_quant_scale,
+            storage_dtype=torch.bfloat16 if weight_upcast else FP8_DTYPE,
+        )
+        if weight_upcast:
+            return mx_weight_only_matmul_2d(
+                A,
+                B,
+                Bs,
+                output_dtype=output_dtype,
+                gate=gate,
+                act_fn=act_fn,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_limit=swiglu_limit,
+                simulate_unfused=simulate_unfused,
+                b_global_scale=b_global_scale,
+                a_global_scale=a_global_scale,
+                bias=bias,
+            )
     assert B.dtype in (torch.int8, torch.float8_e4m3fn), (
         f"B must be int8 (packed E2M1) or float8_e4m3fn (E4M3), got {B.dtype}"
     )
@@ -2800,14 +2837,17 @@ def mx_dynamic_matmul(
     # arms — the offline kernel divides before the block quant, the inline arm via AsGlobal.
     # The offline arm pads its value rows to the largest M tile, as the tensor-dynamic op does.
     act_global_scale = normalize_global_scale(a_global_scale, 1)  # g_a; folds in-kernel
-    assert act_global_scale is None or activation_format == "nvfp4", "an activation global requires NVFP4"
-    globals_kw = {} if act_global_scale is None else {"global_scale": act_global_scale}
-    act_quant = functools.partial(
-        MX_ACT_QUANT[activation_format],
-        swizzled=swizzled_scales,
-        row_multiple=MATMUL_A_ROW_MULTIPLE,
-        **globals_kw,
-    )
+    if activation_format == "fp8":
+        act_quant = None  # As carries unit group scales; A is already quantized.
+    else:
+        assert act_global_scale is None or activation_format == "nvfp4", "an activation global requires NVFP4"
+        globals_kw = {} if act_global_scale is None else {"global_scale": act_global_scale}
+        act_quant = functools.partial(
+            MX_ACT_QUANT[activation_format],
+            swizzled=swizzled_scales,
+            row_multiple=MATMUL_A_ROW_MULTIPLE,
+            **globals_kw,
+        )
     # NVFP4 accumulator correction: the g_a·g_b product folded onto the fp32 accumulator
     input_global_scale = normalize_global_scale(b_global_scale, 1)  # g_b
     out_global_scale = normalize_global_scale(output_global_scale, 1)

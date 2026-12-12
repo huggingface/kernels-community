@@ -21,6 +21,7 @@ import triton.language as tl
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
 from ..autotune import bayesian_autotune
+from ..formats import normalize_global_scale
 from ..compat import (
     FP8_DTYPE,
     MX_SCALE_GROUP_K,
@@ -30,6 +31,7 @@ from ..compat import (
     FP8_MAX,
 )
 from .common import zero_fill, store_mx_act_scales, row_padded_empty
+from .permute import permute_act_cols, permute_routed_rows
 
 
 @triton.jit
@@ -397,3 +399,60 @@ def fp8_act_quant_tensor_wide(
         )
 
     return y, s
+
+
+def prepare_fp8_mx_inputs(
+    A,
+    input_scale,
+    scale_dtype,
+    group,
+    num_experts=1,
+    num_rows=None,
+    gather_idx=None,
+    expert_start=None,
+    expert_ids=None,
+    pre_quant_scale=None,
+    storage_dtype=FP8_DTYPE,
+):
+    """Calibrated tensor-FP8 inputs for FP4/MX loops: quantized rows, unit group scales, and calibration.
+
+    Constant unit group scales preserve ordinary FP8 quantization (one calibrated scale per tensor/expert),
+    rather than re-quantizing each block as MXFP8. Routed quantization and the sorted copy share one pass.
+    BF16 stores FP8-rounded inputs exactly, as well as every finite E2M1 x E4M3 weight-scale product.
+    This lets the wide-K weight-upcast GEMM use the same real operands without unit group scales.
+    """
+    assert input_scale is not None and A.dtype in (torch.bfloat16, torch.float16, torch.float32), (
+        "FP4 with ordinary FP8 activations requires raw inputs and a calibrated input_scale"
+    )
+    assert storage_dtype in (FP8_DTYPE, torch.bfloat16)
+    calibration = normalize_global_scale(input_scale, num_experts)
+    K = A.shape[-1]
+    unit = None if storage_dtype == torch.bfloat16 else torch.empty((1, K // group), device=A.device, dtype=scale_dtype)
+    if num_rows is None:
+        values = permute_act_cols(
+            A.reshape(-1, K),
+            None,
+            pre_quant_scale,
+            quant_scale=calibration,
+            unit_scale=unit,
+            unit_group=group,
+            storage_dtype=storage_dtype,
+        )
+    else:
+        values = permute_routed_rows(
+            A,
+            None,
+            num_rows,
+            gather_idx,
+            expert_start,
+            expert_ids,
+            num_experts=num_experts,
+            quant_scale=calibration,
+            unit_scale=unit,
+            unit_group=group,
+            pre_quant_scale=pre_quant_scale,
+            storage_dtype=storage_dtype,
+        )
+    # One row, written by the preparation pass, broadcasts across tokens without a full scale grid.
+    scales = None if storage_dtype == torch.bfloat16 else unit.expand(values.shape[0], K // group)
+    return values.reshape(A.shape) if num_rows is None else values, scales, calibration
