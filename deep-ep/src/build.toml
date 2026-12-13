@@ -1,6 +1,6 @@
 [general]
 name = "deep-ep"
-version = 1
+version = 2
 edition = 6
 license = "MIT"
 upstream = "https://github.com/deepseek-ai/DeepEP"

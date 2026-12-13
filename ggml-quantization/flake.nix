@@ -1,7 +1,7 @@
 {
   description = "GGUF kernels: compute on the packed blocks of a GGUF checkpoint";
   inputs = {
-    kernel-builder.url = "github:huggingface/kernels/torch-2.15.0-final";
+    kernel-builder.url = "github:huggingface/kernels";
   };
   outputs =
     { self, kernel-builder }:

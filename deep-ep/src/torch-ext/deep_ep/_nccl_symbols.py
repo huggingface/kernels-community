@@ -23,7 +23,8 @@ def _loaded_nccl_libraries():
     with open('/proc/self/maps', 'r') as f:
         for line in f:
             path = line.strip().split(' ')[-1]
-            if os.path.basename(path).startswith('libnccl') and '.so' in path and path not in libraries:
+            # NCCL plugins (`libnccl-net-*.so`, `libnccl-tuner-*.so`, ...) are not NCCL itself
+            if os.path.basename(path).startswith('libnccl.so') and path not in libraries:
                 libraries.append(path)
     return libraries
 
