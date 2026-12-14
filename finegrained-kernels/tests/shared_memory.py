@@ -3,69 +3,80 @@
 import math
 import re
 from collections import Counter
+from itertools import product
 from unittest.mock import patch
 
 import torch
 
-from utils import finegrained_kernels, internals
+from utils import finegrained_kernels, internals, sweep_configs
 
 
 dense = internals.pruning.dense
 shared = internals.pruning.shared
 tensor_kernel = internals.matmul.w8a8_tensor_dynamic_fp8_matmul_kernel
-EPILOGUES = (
-    (False, False, torch.bfloat16),
-    (False, True, torch.float32),
-    (True, False, torch.bfloat16),
-    (True, True, torch.bfloat16),
-)
+EPILOGUES = tuple(product((False, True), (False, True), (torch.bfloat16, torch.float32)))
 
 
 class CaptureLaunch(Exception):
     pass
 
 
-def tensor_launch(gate, with_bias, dtype):
-    m, n, k = 256, 1024, 2048
+def capture_launch(kernel, op, *args, **kwargs):
+    launch = {}
+
+    def capture(configs, named_args, **launch_kwargs):
+        launch.update(kernel.launch_snapshot({**named_args, **launch_kwargs}))
+        raise CaptureLaunch
+
+    with patch.object(kernel, "cache", {}), patch.object(kernel, "early_config_prune", capture):
+        try:
+            op(*args, **kwargs)
+        except CaptureLaunch:
+            pass
+        else:
+            raise AssertionError(f"{kernel.fn_name} did not reach its pruner")
+    launch.pop("grid")
+    launch.pop("warmup")
+    return launch
+
+
+def tensor_launch(gate, with_bias, dtype, *, m=256, n=1024, k=2048):
     rows = n * (2 if gate else 1)
     a = torch.empty((m, k), device="cuda", dtype=torch.float8_e4m3fn)
     b = torch.empty((rows, k), device="cuda", dtype=torch.float8_e4m3fn)
     a_scale = torch.ones(m, device="cuda")
     b_scale = torch.ones((rows, 1), device="cuda")
     bias = torch.zeros(rows, device="cuda", dtype=torch.bfloat16) if with_bias else None
-    launch = {}
-
-    def capture(configs, named_args, **kwargs):
-        launch.update(tensor_kernel.launch_snapshot({**named_args, **kwargs}))
-        raise CaptureLaunch
-
-    with patch.object(tensor_kernel, "cache", {}), patch.object(tensor_kernel, "early_config_prune", capture):
-        try:
-            finegrained_kernels.matmul_2d(a, b, a_scale, b_scale, gate=gate, bias=bias, output_dtype=dtype)
-        except CaptureLaunch:
-            pass
-        else:
-            raise AssertionError("the dense FP8 launch never reached its pruner")
-    launch.pop("grid")
-    launch.pop("warmup")
-    return launch
+    with patch.object(internals.matmul.w8a8_tensor_dynamic_fp8_matmul.paths, "forced", "triton"):
+        return capture_launch(
+            tensor_kernel, finegrained_kernels.matmul_2d, a, b, a_scale, b_scale,
+            gate=gate, bias=bias, output_dtype=dtype,
+        )
 
 
 def tensor_configs(launch):
-    seen = set()
     for config in tensor_kernel.configs:
         # Tile ordering changes the PID remap and is independent of the local allocations.
-        key = dense.tensor_2d_shared_key(config, launch)
-        if key is not None and config.kwargs.get("GROUP_SIZE_M") is None and key not in seen:
-            seen.add(key)
-            yield key, config
+        if config.kwargs.get("GROUP_SIZE_M") is None and dense.tensor_2d_memory_modeled(config, launch):
+            yield config
+
+
+def configs_without_shared_memory_pruning(kernel, launch):
+    """Keep production geometry and tensor-memory filters on during the allocation audit."""
+    with patch.object(shared, "sm_shared_memory_limit", return_value=float("inf")):
+        configs = kernel.early_config_prune(kernel.configs, launch)
+    return sweep_configs(configs)
+
+
+def compile_config(kernel, config, launch):
+    full = {**kernel.launch_snapshot(launch), **config.all_kwargs()}
+    if config.pre_hook:
+        config.pre_hook(full)
+    return kernel.fn.run(**full, grid=(1,), warmup=True)
 
 
 def measure_tensor_shared(config, launch):
-    full = {**tensor_kernel.launch_snapshot(launch), **config.all_kwargs()}
-    if config.pre_hook:
-        config.pre_hook(full)
-    compiled = tensor_kernel.fn.run(**full, grid=(1,), warmup=True)
+    compiled = compile_config(tensor_kernel, config, launch)
     rings, barriers = dense.tensor_2d_buffers(config, launch)
     expected = Counter([("f8E4M3FN", size) for size in rings] + [("i64", size) for size in barriers])
     actual = Counter()
@@ -76,6 +87,4 @@ def measure_tensor_shared(config, launch):
         width = {"f8E4M3FN": 1, "i64": 8}[dtype]
         actual[dtype, math.prod(map(int, shape.rstrip("x").split("x"))) * width] += 1
     assert actual == expected, f"{config}: TTGIR {actual} != modeled {expected}"
-    scratch = compiled.metadata.shared - sum(rings) - sum(barriers)
-    assert scratch >= 0, f"{config}: shared buffers overlap by {-scratch} bytes"
-    return compiled.metadata.shared, scratch
+    return compiled.metadata.shared

@@ -1033,6 +1033,13 @@ def mbarrier_bytes(a_sets: int, tma_a: bool, b_sets: int, tma_b: bool, tc: bool)
     return 8 * (a_sets * tma_a + b_sets * tma_b) + (16 if tc else 0)
 
 
+def shared_memory_end(size, buffers, alignment):
+    """End of consecutive, simultaneously live buffers with the same alignment."""
+    for buffer in buffers:
+        size = triton.cdiv(size, alignment) * alignment + buffer
+    return size
+
+
 def affine_scales_stream(scales, rows: int, k_bytes: int, warps: int) -> bool:
     """Whether a row-major (affine) scale tile of ``rows x k_bytes`` is pipelined with its operand: the loads are
     asynchronous copies only when the row stride is specialized divisible by 16 and each thread moves >= 4 bytes."""
@@ -1095,6 +1102,19 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
     return a_sets * bm * bk * a_es + b_sets * rows * bk + barriers + epilogue
 
 
+def _grouped_fp8_swapped_smem(bm, rows, bk, a_ring, b_ring, stages, warps):
+    """Gathered per-tensor FP8 weights, TMA B and warp-specialized swapped tcgen05."""
+    # TTGIR stages the accumulator and gathered row indices to hand them between partitions.
+    size = a_ring + b_ring + 4 * bm * rows + 4 * bm
+    size = shared_memory_end(size, (8 * stages, 8 * stages), 16)  # ready and empty weight slots
+    # Captures reuse the A ring. On the smaller token tile the compiler assigns eight worker warps
+    # and puts their state after the barriers. On the larger tile it places the state before them.
+    if bm * bk == 16 * 128:
+        return shared_memory_end(size, (8,) * 5, 16) + 8
+    size = shared_memory_end(size, (warps + 8,), 16)
+    return shared_memory_end(size, (8,) * 5, 16)  # two barrier pairs and the dot wait barrier
+
+
 def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
     """The grouped weight-only K loops (bf16/fp16 activations against weights decoded in registers: block-FP8, MX,
     INT). Buffered sets: A ``num_stages`` deep on an unswapped tcgen05 dot or a warp-specialized TMA load, else
@@ -1134,6 +1154,24 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
         a_sets = b_sets = 1
 
     weight_tiles = b_sets * (min(rows, 128) if unpipelined and block_scaled and not (two_d and swap) else rows) * b_k
+    # B200: the gathered swapped FP8 path restages its accumulator across warp groups.
+    if (
+        not two_d
+        and b.dtype == FP8_DTYPE
+        and is_triton_greater_or_equal("3.9")
+        and c.num_ctas == 1
+        and k.get("PIPELINE", "k_loop") == "k_loop"
+        and not k.get("PACKED_SCHEDULE")
+        and swap and ws and tc and not tma_a and k.get("B_MEMORY_MODE") == "host_descriptor"
+        and not block_scaled
+        and not args.get("GATE")
+        and args.get("GatherIdx") is not None
+        and bm in (16, 32)
+        and rows in (64, 128)
+        and bk in (128, 256)
+    ):
+        return _grouped_fp8_swapped_smem(bm, rows, bk, a_sets * bm * bk * a.element_size(), weight_tiles, stages, warps)
+
     staged = tc and not swap
 
     if two_d and not tc and int_words and bm < 64:
