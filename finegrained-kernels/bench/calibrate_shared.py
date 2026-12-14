@@ -12,12 +12,11 @@ import sys
 from pathlib import Path
 
 import torch
-import triton
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 
-from shared_memory import EPILOGUES, measure_tensor_shared, shared, tensor_configs, tensor_launch  # noqa: E402
+from shared_memory import EPILOGUES, dense, measure_tensor_shared, shared, tensor_configs, tensor_launch  # noqa: E402
 
 
 def main():
@@ -43,7 +42,7 @@ def main():
             print(f"{epilogue}: {len(table)} cumulative entries", flush=True)
     if not table:
         raise RuntimeError("no matching dense FP8 configurations")
-    data = {"capability": torch.cuda.get_device_capability(), "triton": triton.__version__, "scratch": table}
+    data = {"capability": torch.cuda.get_device_capability(), "triton": dense.triton_build_version(), "scratch": table}
     args.output.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
     device = torch.cuda.get_device_name()
     print(f"{device}, {limit} B: stack model {false_keeps} false keeps, {false_drops} false drops")

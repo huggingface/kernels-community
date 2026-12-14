@@ -16,6 +16,7 @@
 
 import json
 from functools import cache
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import torch
@@ -555,6 +556,17 @@ TENSOR_2D_SCRATCH_FILE = Path(__file__).with_name("tensor_2d_shared.json")
 
 
 @cache
+def triton_build_version():
+    """The distribution version distinguishes nightly wheels from their release label."""
+    for name in ("triton", "pytorch-triton"):
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            continue
+    return triton.__version__
+
+
+@cache
 def _tensor_2d_scratch(capability, version):
     try:
         data = json.loads(TENSOR_2D_SCRATCH_FILE.read_text())
@@ -642,13 +654,13 @@ def tensor_2d_smem(c, args):
     if not is_triton_greater_or_equal("3.9") or (key := tensor_2d_shared_key(c, args)) is None:
         return fp8_dot_smem(c, args)
     rings, barriers = tensor_2d_buffers(c, args)
-    scratch = _tensor_2d_scratch(torch.cuda.get_device_capability(), triton.__version__)
+    scratch = _tensor_2d_scratch(torch.cuda.get_device_capability(), triton_build_version())
     return sum(rings) + sum(barriers) + scratch.get(key, 0)
 
 
 def tensor_2d_memory_pruner():
     def on_empty(configs, args):
-        table = _tensor_2d_scratch(torch.cuda.get_device_capability(), triton.__version__)
+        table = _tensor_2d_scratch(torch.cuda.get_device_capability(), triton_build_version())
         uncalibrated = [c for c in configs if tensor_2d_shared_key(c, args) not in table]
         if uncalibrated:
             return uncalibrated

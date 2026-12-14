@@ -2,7 +2,6 @@
 
 import pytest
 import torch
-import triton
 
 from shared_memory import EPILOGUES, dense, measure_tensor_shared, shared, tensor_configs, tensor_launch
 
@@ -14,7 +13,7 @@ from shared_memory import EPILOGUES, dense, measure_tensor_shared, shared, tenso
 @pytest.mark.parametrize("epilogue", EPILOGUES)
 def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
     launch = tensor_launch(*epilogue)
-    scratch_table = dense._tensor_2d_scratch(torch.cuda.get_device_capability(), triton.__version__)
+    scratch_table = dense._tensor_2d_scratch(torch.cuda.get_device_capability(), dense.triton_build_version())
     assert dense.TENSOR_2D_SCRATCH_FILE.is_file(), "the kernel build omitted the scratch table"
     limit = shared.sm_shared_memory_limit()
     groups = {}
