@@ -91,15 +91,14 @@ class ConfigSearch:
         #   would break tunes that do find a winner after many rejects (MXFP4 W4A4 at a non-128 N).
         warned_failures = False
         while sum(1 for t in timings.values() if t != float("inf")) < self.n_trials:
-            failures = sum(1 for t in timings.values() if t == float("inf")) - self._shared_rejections
-            if not warned_failures and failures and failures >= self.max_failures:
+            if not warned_failures and sum(1 for t in timings.values() if t == float("inf")) >= self.max_failures:
                 warned_failures = True
                 self._report_bench_failures()
                 logger.warning(
                     "[autotune] %s: %d config(s) failed before the trial budget was met, %d of them unexpectedly "
                     "(the rest are OutOfResources and tl.static_assert fences): a pruner gap worth closing.",
                     self.fn_name,
-                    failures,
+                    sum(1 for t in timings.values() if t == float("inf")),
                     len(self._failures),
                 )
             ranked = sorted((i for i, t in timings.items() if t != float("inf")), key=timings.get)

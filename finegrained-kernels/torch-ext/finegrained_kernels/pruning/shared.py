@@ -17,7 +17,6 @@
 import torch
 import triton
 
-from ..autotune.allocation import has_shared_memory_analysis
 from ..compat import (
     FP8_DTYPE,
     get_active_device_type,
@@ -881,7 +880,7 @@ def smem_pruner(
     ws_full_stages: bool = False,
     raw_a_staged: bool = False,
 ):
-    """Legacy CUDA shared-memory bounds for compilers without the JIT allocation check: lower bounds on the TTGIR
+    """``early_config_prune`` dropping configs whose shared memory certainly cannot fit: lower bounds on the TTGIR
     ``local_alloc`` buffers (checked against ``metadata.shared``), so omitted storage only keeps borderline configs for
     the compiler to check. Law per operand kind:
 
@@ -976,14 +975,15 @@ def smem_pruner(
             need = stages * (bk * bm * a_width + (bk // packed) * tiles * bn)
         return need <= sm_shared_memory_limit()
 
-    return config_filter(
-        ok, when=lambda args: get_active_device_type() == "cuda" and not has_shared_memory_analysis()
-    )
+    return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
 
 
-# ── tcgen05 tensor-memory fences and legacy shared-memory estimates ───────
-# The legacy estimates approximate the live TTGIR operand buffers and barriers. Their main
-# term is the number of buffered operand sets, which depends on the dot and copy pipeline.
+# ── exact shared-memory models (sm_10x, Triton 3.9) ──────────────────────────
+# Each model sums the TTGIR ``ttg.local_alloc`` buffers live across the K loop, per kernel family. ``metadata.shared``
+# is that sum plus <= ~1 KB of barriers and alignment: the epilogue's staging tiles and the UE8M0 affine scale copies
+# reuse space the loop already holds, so they add nothing. The term that decides a fit is the number of buffered
+# operand sets: ``num_stages`` when the dot runs on tcgen05 and its operands arrive by TMA (the MMA itself is
+# pipelined), ``num_stages - 1`` otherwise. Off sm_10x the kernels fall back to the lower-bound ``smem_pruner``.
 
 
 def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
@@ -992,28 +992,21 @@ def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
     return is_sm10x() and m_rows >= 64 and num_warps in (4, 8)
 
 
-def exact_memory_pruner(smem, tmem=None, fallback=None):
-    """Keep the tensor-memory fence before the shared-memory JIT check.
+def exact_memory_pruner(smem, tmem=None, fallback=None, on_empty=None):
+    """``early_config_prune`` keeping the configs whose modeled shared memory (``smem(config, args)``, bytes) fits
+    the device and whose modeled tensor memory (``tmem(config, args)``, fp32 columns) fits ``TMEM_COLUMNS``, on sm_10x
+    where the models were derived; ``fallback`` (the lower-bound ``smem_pruner``) elsewhere. Use ``on_empty`` to reject
+    a grid left with no candidate that fits."""
 
-    Older CUDA compilers keep the analytical shared-memory estimate. The optional fallback
-    supplies the original off-sm_10x behavior for other backends.
-    """
+    def ok(c, args):
+        return smem(c, args) <= sm_shared_memory_limit() and (tmem is None or tmem(c, args) <= TMEM_COLUMNS)
 
-    def fits_tmem(c, args):
-        return tmem is None or tmem(c, args) <= TMEM_COLUMNS
-
-    def fits_memory(c, args):
-        return smem(c, args) <= sm_shared_memory_limit() and fits_tmem(c, args)
-
-    tensor_memory = config_filter(fits_tmem, when=lambda args: is_sm10x())
-    legacy_memory = config_filter(fits_memory, when=lambda args: is_sm10x())
+    exact = config_filter(ok, when=lambda args: is_sm10x(), on_empty=on_empty)
 
     def prune(configs, named_args, **kwargs):
-        if has_shared_memory_analysis():
-            return tensor_memory(configs, named_args, **kwargs)
-        if fallback is not None and not is_sm10x():
-            return fallback(configs, named_args, **kwargs)
-        return legacy_memory(configs, named_args, **kwargs)
+        if fallback is None or is_sm10x():
+            return exact(configs, named_args, **kwargs)
+        return fallback(configs, named_args, **kwargs)
 
     return prune
 
@@ -1038,6 +1031,13 @@ def tma_operands(c) -> tuple[bool, bool]:
 def mbarrier_bytes(a_sets: int, tma_a: bool, b_sets: int, tma_b: bool, tc: bool) -> int:
     """mbarriers: one (8 B) per buffered set of each TMA operand, and a tcgen05 MMA's pair."""
     return 8 * (a_sets * tma_a + b_sets * tma_b) + (16 if tc else 0)
+
+
+def shared_memory_end(size, buffers, alignment):
+    """End of consecutive, simultaneously live buffers with the same alignment."""
+    for buffer in buffers:
+        size = triton.cdiv(size, alignment) * alignment + buffer
+    return size
 
 
 def affine_scales_stream(scales, rows: int, k_bytes: int, warps: int) -> bool:
@@ -1102,6 +1102,19 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
     return a_sets * bm * bk * a_es + b_sets * rows * bk + barriers + epilogue
 
 
+def _grouped_fp8_swapped_smem(bm, rows, bk, a_ring, b_ring, stages, warps):
+    """Gathered per-tensor FP8 weights, TMA B and warp-specialized swapped tcgen05."""
+    # TTGIR stages the accumulator and gathered row indices to hand them between partitions.
+    size = a_ring + b_ring + 4 * bm * rows + 4 * bm
+    size = shared_memory_end(size, (8 * stages, 8 * stages), 16)  # ready and empty weight slots
+    # Captures reuse the A ring. On the smaller token tile the compiler assigns eight worker warps
+    # and puts their state after the barriers. On the larger tile it places the state before them.
+    if bm * bk == 16 * 128:
+        return shared_memory_end(size, (8,) * 5, 16) + 8
+    size = shared_memory_end(size, (warps + 8,), 16)
+    return shared_memory_end(size, (8,) * 5, 16)  # two barrier pairs and the dot wait barrier
+
+
 def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
     """The grouped weight-only K loops (bf16/fp16 activations against weights decoded in registers: block-FP8, MX,
     INT). Buffered sets: A ``num_stages`` deep on an unswapped tcgen05 dot or a warp-specialized TMA load, else
@@ -1141,6 +1154,24 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
         a_sets = b_sets = 1
 
     weight_tiles = b_sets * (min(rows, 128) if unpipelined and block_scaled and not (two_d and swap) else rows) * b_k
+    # B200: the gathered swapped FP8 path restages its accumulator across warp groups.
+    if (
+        not two_d
+        and b.dtype == FP8_DTYPE
+        and is_triton_greater_or_equal("3.8")
+        and c.num_ctas == 1
+        and k.get("PIPELINE", "k_loop") == "k_loop"
+        and not k.get("PACKED_SCHEDULE")
+        and swap and ws and tc and not tma_a and k.get("B_MEMORY_MODE") == "host_descriptor"
+        and not block_scaled
+        and not args.get("GATE")
+        and args.get("GatherIdx") is not None
+        and bm in (16, 32)
+        and rows in (64, 128)
+        and bk in (128, 256)
+    ):
+        return _grouped_fp8_swapped_smem(bm, rows, bk, a_sets * bm * bk * a.element_size(), weight_tiles, stages, warps)
+
     staged = tc and not swap
 
     if two_d and not tc and int_words and bm < 64:

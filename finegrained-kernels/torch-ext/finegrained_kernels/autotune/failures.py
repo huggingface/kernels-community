@@ -28,7 +28,6 @@ from collections import defaultdict
 import torch
 from triton.runtime.autotuner import JITFunction, driver, get_cache_invalidating_env_vars, triton_key
 
-from .allocation import SharedMemoryJITFunction, has_shared_memory_analysis
 from .cache import tuner_cache
 
 logger = logging.getLogger(__name__)
@@ -107,17 +106,11 @@ class CompileFailures:
             fn = self.fn
             while not isinstance(fn, JITFunction):
                 fn = fn.fn
-            # Legacy rungs memoized shared-memory overflows by approximate launch signature.
-            # An old entry must not veto a specialization before the allocator sees it.
-            allocation_key = ()
-            if isinstance(fn, SharedMemoryJITFunction) and has_shared_memory_analysis():
-                allocation_key = (type(fn).__name__,)
             self._failed_memo_cache = tuner_cache(
                 triton_key(),
                 make_backend(driver.active.get_current_target()).hash(),
                 fn.cache_key,
                 str(sorted(get_cache_invalidating_env_vars().items())),
-                *allocation_key,
             )
             self._failed_memo_file = f"{fn.__name__[:150]}.failed_compiles.json"
             path = self._failed_memo_cache.get_file(self._failed_memo_file)

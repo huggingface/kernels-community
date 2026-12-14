@@ -23,7 +23,6 @@ import triton.language as tl
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
 from .autotune import bayesian_autotune, path_autotune
-from .autotune.allocation import shared_memory_jit
 from .autotune.timing import gemm_cold_banks
 from ._ops import add_op_namespace_prefix
 from .compat import (
@@ -212,7 +211,7 @@ def batched_weight_row(expert_id, pid_n, N, n_width: tl.constexpr, GATE: tl.cons
         )
     },
 )
-@shared_memory_jit
+@triton.jit
 def w8a8_block_dynamic_fp8_matmul_batched_kernel(
     A,  # (S, K) E4M3 activations (pre-quantized once by the wrapper)
     As,  # (S, K // BLOCK_SIZE_K) fp32 per-row, per-K-block activation scales
@@ -412,7 +411,7 @@ def w8a8_block_dynamic_fp8_matmul_batched_kernel(
         )
     },
 )
-@shared_memory_jit
+@triton.jit
 def w8a8_block_static_fp8_matmul_batched_kernel(
     A,  # (S, K) E4M3 activations (pre-quantized against the static scale by the wrapper)
     As,  # calibrated (static) activation scale: one value, or one per expert
@@ -611,7 +610,7 @@ def w8a8_block_static_fp8_matmul_batched_kernel(
         )
     },
 )
-@shared_memory_jit
+@triton.jit
 def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
     A,  # (S, K) pre-quantized FP8 activations
     As,  # per-token activation scales (S,), or a calibrated (static) one: shared, or per expert
@@ -819,7 +818,7 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
         )
     },
 )
-@shared_memory_jit
+@triton.jit
 def mx_dynamic_matmul_batched_kernel(
     A,  # (S, K) activations: raw BF16/FP16 (inline-quant) or E4M3 (pre-quantized, As set)
     As,  # (S, K // SCALE_GROUP_K) UE8M0 act scales; None ⇒ inline-quant, read iff not None
@@ -1110,7 +1109,7 @@ def mx_dynamic_matmul_batched_kernel(
         )
     },
 )
-@shared_memory_jit
+@triton.jit
 def mx_weight_only_matmul_batched_kernel(
     A,  # (rows, K) raw BF16/FP16 activations — NOT quantized
     B,  # (num_experts, N, K[/2]) MXFP4/NVFP4/MXFP8 weights; 2N under GATE
@@ -1336,7 +1335,7 @@ def mx_weight_only_matmul_batched_kernel(
         )
     },
 )
-@shared_memory_jit
+@triton.jit
 def int_weight_only_matmul_batched_kernel(
     A,  # (rows, K) prepared bf16/fp16, FP8 (W4A8), or INT8 (SmoothQuant) activations
     AsGlobal,  # fp32 calibrated input scale; None for weight-only
@@ -1585,7 +1584,7 @@ def int_weight_only_matmul_batched_kernel(
         )
     },
 )
-@shared_memory_jit
+@triton.jit
 def full_precision_matmul_batched_kernel(
     A,  # (rows, K) BF16/FP16 activations
     B,  # (num_experts, N, K) weights in A's dtype; under GATE the (num_experts, 2N, K) gate|up stack
@@ -1759,7 +1758,7 @@ def full_precision_matmul_batched_kernel(
         )
     },
 )
-@shared_memory_jit
+@triton.jit
 def block_fp8_weight_only_matmul_batched_kernel(
     A,  # (rows, K) BF16/FP16 activations
     B,  # (num_experts, N, K) FP8 weights; under GATE the (num_experts, 2N, K) gate|up stack

@@ -55,10 +55,12 @@
 #                               native staging: M operand < 128, num_warps outside {4, 8},
 #                               or a weight-only kernel (no As — never native)
 #     descriptor_support_pruner     Descriptor strides and gather architecture — descriptor-axis kernels
-#     smem_pruner               IR allocation bounds for legacy CUDA compilers. The JIT checks
-#                               the final allocation before PTX generation on Triton 3.8+.
-#     exact_memory_pruner       early tensor-memory fence and per-candidate Triton shared-memory allocation
-#                               on CUDA (Triton 3.8+); older compilers use the analytical fallback
+#     smem_pruner               IR allocation bounds (B200-verified, keep-side error) —
+#                               bd/static/mx/weight-only 2D; tensor/fp grouped; mx batched;
+#                               the off-sm_10x fallback of exact_memory_pruner
+#     exact_memory_pruner       exact sm_10x shared/tensor-memory models from the TTGIR allocations
+#                               (zero false keeps/drops on the sampled launches) — tensor batched;
+#                               mx/mx-weight-only/int-weight-only/block-FP8-weight-only grouped
 #   RACE guards (Triton 3.7.1 pipeliner, per-loop-structure flake maps):
 #     block_dynamic_grouped_matmul_pruner   WS-only at BM>=64, non-WS below (disjoint) —
 #                               bd + static grouped (plain and GATE arms, same loop)
