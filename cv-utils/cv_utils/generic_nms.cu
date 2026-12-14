@@ -64,16 +64,6 @@ Tensor sort_indices(
   return torch::stable::detail::to<Tensor>(stack[1]);
 }
 
-
-// aten::masked_select(Tensor self, Tensor mask) -> Tensor
-Tensor masked_select(const Tensor& self, const Tensor& mask) {
-  std::array<StableIValue, 2> stack{
-      torch::stable::detail::from(self), torch::stable::detail::from(mask)};
-  TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::masked_select", "", stack.data(), TORCH_ABI_VERSION));
-  return torch::stable::detail::to<Tensor>(stack[0]);
-}
-
 template <typename integer>
 constexpr __host__ __device__ inline integer ceil_div(integer n, integer m) {
   return (n + m - 1) / m;
@@ -311,5 +301,5 @@ Tensor generic_nms(
       dets_num);
 
   STD_CUDA_CHECK(cudaGetLastError());
-  return masked_select(order_t, keep);
+  return torch_stable_abi_shim::masked_select(order_t, keep);
 }

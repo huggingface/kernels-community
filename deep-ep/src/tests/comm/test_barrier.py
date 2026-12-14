@@ -3,7 +3,7 @@ import torch
 import torch.distributed as dist
 
 import kernels
-deep_ep = kernels.get_kernel("kernels-community/deep-ep", version=1)
+deep_ep = kernels.get_kernel("kernels-community/deep-ep", version=2)
 init_dist = deep_ep.utils.envs.init_dist
 dist_print = deep_ep.utils.envs.dist_print
 bench_kineto = deep_ep.utils.testing.bench_kineto

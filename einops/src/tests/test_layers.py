@@ -223,6 +223,9 @@ def test_torch_layer():
         model2.load_state_dict(pickle.loads(pickle.dumps(model1.state_dict())))
         assert torch.allclose(model1(input), model2(input))
 
+        if not hasattr(torch.jit, "trace"):
+            pytest.skip("torch.jit.trace is not available")
+
         # tracing (freezing)
         model3 = torch.jit.trace(model2, example_inputs=input)
         torch.testing.assert_close(model1(input), model3(input), atol=1e-3, rtol=1e-3)
@@ -239,6 +242,9 @@ def test_torch_layers_scripting():
         pytest.skip()
     else:
         import torch
+
+        if not hasattr(torch.jit, "script"):
+            pytest.skip("torch.jit.script is not available")
 
         for script_layer in [False, True]:
             model1 = create_torch_model(use_reduce=True, add_scripted_layer=script_layer)
