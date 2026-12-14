@@ -25,6 +25,7 @@ from ..compat import (
     is_triton_greater_or_equal,
     pipeline_autotuning_configs,
     sm_count,
+    sm_shared_memory_limit,
     split_k_autotuning_configs,
 )
 from ..descriptors import rebind_bd_descriptors, rebind_mx_descriptors, rebind_tiled_descriptors
@@ -119,6 +120,39 @@ def block_dynamic_2d_configs():
         + pipeline_autotuning_configs(pipeline_seeds(configs), ("tile_loop", "flattened"))
         + split_k_autotuning_configs(SPLIT_K_VALUES, decode)
     )
+
+
+def dense_gluon_loop_configs(configs):
+    if not (is_sm10x() and is_triton_greater_or_equal("3.9")):
+        return configs
+
+    def supported(config):
+        meta = config.kwargs
+        return (
+            meta["BLOCK_SIZE_K"] == 64
+            and (meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_N"]) in ((16, 64), (32, 64), (64, 64), (128, 128))
+            and meta["A_MEMORY_MODE"] == meta["B_MEMORY_MODE"] == "pointer"
+            and not (meta["SWAP_AB"] or meta["WARP_SPEC"])
+            and meta["K_SLICES"] == 1
+            and config.num_warps == 4
+            and config.num_stages in (2, 3, 4)
+        )
+
+    return configs + [clone_config(c, GLUON_K_LOOP=True) for c in configs if supported(c)]
+
+
+def dense_gluon_loop_pruner():
+    def ok(c, args):
+        if not c.kwargs.get("GLUON_K_LOOP"):
+            return True
+        bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+        # tcgen05 fills one more ring slot and signals completion through an 8-byte mbarrier.
+        tcgen = bm >= 64
+        slots = c.num_stages - (not tcgen)
+        shared = 2 * slots * bk * (bm + bn) + 8 * tcgen
+        return not args.get("GATE") and args.get("LINKED_K_LOOP_INPUTS") and shared <= sm_shared_memory_limit()
+
+    return config_filter(ok)
 
 
 def tensor_2d_configs():

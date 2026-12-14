@@ -90,7 +90,7 @@ from .quant import (
     permute_act_cols,
     svdquant_act_quant,
 )
-from .gluon import nvfp4_svdquant_matmul_gluon, svdquant_rank_fits
+from .gluon import dense_loop_jit, loop_stub, nvfp4_svdquant_matmul_gluon, svdquant_rank_fits
 from .loading.scales import (
     apply_row_scale,
     dequant_block_fp8_weight,
@@ -160,6 +160,8 @@ from .pruning.dense import (
     block_dynamic_2d_warp_spec_pruner,
     block_dynamic_mma_width_pruner,
     block_m_cap_pruner,
+    dense_gluon_loop_configs,
+    dense_gluon_loop_pruner,
     descriptor_needs_prequant_pruner,
     fp4_act_gate_warp_spec_pruner,
     fp4_activation_unpack_pruner,
@@ -2189,23 +2191,25 @@ def block_fp8_weight_only_matmul_2d_kernel(
 @bayesian_autotune(
     # Same 2D-swizzle loop physics as the tensor kernel — tune the tile, WS a pure perf axis
     # The same pointer/descriptor loaders as the quantized GEMMs, without scale loads.
-    get_accelerator_autotuning_configs(
-        group_sizes_m=DENSE_GROUP_SIZES_M,
-        tune_block_nk=True,
-        warp_spec=True,
-        tune_block_m=True,
-        swap_ab=True,
-        swap_block_sizes_m=(1, 2, 4, 8, 16, 32, 64, 128),
-        k_slices=(1, 2, 4),
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=rebind_tiled_descriptors,
+    dense_gluon_loop_configs(
+        get_accelerator_autotuning_configs(
+            group_sizes_m=DENSE_GROUP_SIZES_M,
+            tune_block_nk=True,
+            warp_spec=True,
+            tune_block_m=True,
+            swap_ab=True,
+            swap_block_sizes_m=(1, 2, 4, 8, 16, 32, 64, 128),
+            k_slices=(1, 2, 4),
+            a_memory_modes=("descriptor", "pointer"),
+            b_memory_modes=("descriptor", "pointer"),
+            pre_hook=rebind_tiled_descriptors,
+        )
     ),
     # GATE keys the gate|up arm separately (its stacked dot is 2*BN wide).
-    ["N", "K", "m_bit_length", "GATE"],
+    ["N", "K", "m_bit_length", "GATE", "LINKED_K_LOOP_INPUTS"],
     n_trials=100,
     cold_banks=gemm_cold_banks,
-    path_anchor_axes=PATH_ANCHOR_AXES,
+    path_anchor_axes=(*PATH_ANCHOR_AXES, "GLUON_K_LOOP"),
     # 2D outputs are fully written (no sentinel/padding contract), so the numerics veto is safe
     finite_check_args=("C", "Cs"),
     prune_configs_by={
@@ -2219,10 +2223,11 @@ def block_fp8_weight_only_matmul_2d_kernel(
             smem_pruner(),
             warp_spec_compile_guard_pruner(),
             k_slices_pruner(),
+            dense_gluon_loop_pruner(),
         )
     },
 )
-@triton.jit
+@dense_loop_jit
 def full_precision_matmul_2d_kernel(
     A,  # (M, K) BF16/FP16 activations
     ADescriptor,
@@ -2254,6 +2259,8 @@ def full_precision_matmul_2d_kernel(
     WARP_SPEC: tl.constexpr = False,
     GROUP_SIZE_M: tl.constexpr = None,
     K_SLICES: tl.constexpr = 1,
+    GLUON_K_LOOP: tl.constexpr = False,
+    LINKED_K_LOOP_INPUTS: tl.constexpr = False,
     # Dense gate|up fusion: B is the (2N, K) gate|up stack, C the [M, N] GLU output. Folds out at
     # compile time when GATE=False (the plain dense GEMM).
     GATE: tl.constexpr = False,
@@ -2276,36 +2283,39 @@ def full_precision_matmul_2d_kernel(
     pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
         M, N, None, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GATE=GATE, GROUP_SIZE_M=GROUP_SIZE_M
     )
-    a_ptrs = operand_tile_ptrs(A, offs_am, offs_k, stride_a_m, stride_a_k, A_MEMORY_MODE, True)
-    b_ptrs = matmul_weight_ptrs(B, offs_bn, offs_k, stride_b_n, stride_b_k, B_MEMORY_MODE, SWAP_AB)
+    if GLUON_K_LOOP:
+        accumulator = loop_stub(A, B, pid_m, pid_n, M, N, K, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K)
+    else:
+        a_ptrs = operand_tile_ptrs(A, offs_am, offs_k, stride_a_m, stride_a_k, A_MEMORY_MODE, True)
+        b_ptrs = matmul_weight_ptrs(B, offs_bn, offs_k, stride_b_n, stride_b_k, B_MEMORY_MODE, SWAP_AB)
 
-    a_desc = operand_tile_descriptor(
-        ADescriptor, A, M, K, stride_a_m, stride_a_k, BLOCK_SIZE_M, BLOCK_SIZE_K, A_MEMORY_MODE
-    )
-    b_desc = operand_tile_descriptor(
-        BDescriptor, B, N, K, stride_b_n, stride_b_k, BLOCK_SIZE_N, BLOCK_SIZE_K, B_MEMORY_MODE, GATE
-    )
-    accumulator = acc_init("dot", BLOCK_SIZE_M, n_width, False, K_SLICES=K_SLICES)
-    for k in tl.range(0, tl.cdiv(K, BLOCK_SIZE_K), warp_specialize=WARP_SPEC):
-        a, _ = load_act_plain(
-            a_ptrs, a_desc, pid_m * BLOCK_SIZE_M, k * BLOCK_SIZE_K, None, offs_am, A_MEMORY_MODE, False
+        a_desc = operand_tile_descriptor(
+            ADescriptor, A, M, K, stride_a_m, stride_a_k, BLOCK_SIZE_M, BLOCK_SIZE_K, A_MEMORY_MODE
         )
-        w, _ = load_weight_plain(
-            b_ptrs,
-            b_desc,
-            0,
-            pid_n * n_width,
-            k * BLOCK_SIZE_K,
-            GATE,
-            False,
-            B_MEMORY_MODE,
-            SWAP_AB,
-            BLOCK_SIZE_N,
-            BLOCK_SIZE_K,
+        b_desc = operand_tile_descriptor(
+            BDescriptor, B, N, K, stride_b_n, stride_b_k, BLOCK_SIZE_N, BLOCK_SIZE_K, B_MEMORY_MODE, GATE
         )
-        accumulator = plain_dot(accumulator, a, w, SWAP_AB, K_SLICES)
-        a_ptrs += BLOCK_SIZE_K * stride_a_k
-        b_ptrs += BLOCK_SIZE_K * stride_b_k
+        accumulator = acc_init("dot", BLOCK_SIZE_M, n_width, False, K_SLICES=K_SLICES)
+        for k in tl.range(0, tl.cdiv(K, BLOCK_SIZE_K), warp_specialize=WARP_SPEC):
+            a, _ = load_act_plain(
+                a_ptrs, a_desc, pid_m * BLOCK_SIZE_M, k * BLOCK_SIZE_K, None, offs_am, A_MEMORY_MODE, False
+            )
+            w, _ = load_weight_plain(
+                b_ptrs,
+                b_desc,
+                0,
+                pid_n * n_width,
+                k * BLOCK_SIZE_K,
+                GATE,
+                False,
+                B_MEMORY_MODE,
+                SWAP_AB,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+            )
+            accumulator = plain_dot(accumulator, a, w, SWAP_AB, K_SLICES)
+            a_ptrs += BLOCK_SIZE_K * stride_a_k
+            b_ptrs += BLOCK_SIZE_K * stride_b_k
     if PDL:
         gdc_launch_dependents()
     accumulator = k_slices_sum(accumulator, K_SLICES)
@@ -3157,6 +3167,10 @@ def full_precision_matmul_2d(
         return _cublas_linear(A, B, bias)
     C = A.new_empty(A.shape[:-1] + (gate_out_cols(N, gate, act_fn),), dtype=output_dtype)
 
+    # The pointer donor needs contiguous, aligned FP16/BF16 operands. Include legality in the tuning key.
+    linked_k_loop_inputs = (
+        A_2d.is_contiguous() and B.is_contiguous() and A_2d.storage_offset() % 8 == B.storage_offset() % 8 == 0
+    )
     a_descriptor = maybe_descriptor(A.view(M, K), [16, 32])
     b_descriptor = weight_descriptor(B, [16, 32])
 
@@ -3193,6 +3207,7 @@ def full_precision_matmul_2d(
             SWIGLU_LIMIT=swiglu_limit,
             SIMULATE_UNFUSED=simulate_unfused,
             INTERMEDIATE_DTYPE=tl_dtype(resolve_output_dtype(output_dtype, A, None)),
+            LINKED_K_LOOP_INPUTS=linked_k_loop_inputs,
             **pdl_launch_kwargs(),
         )
 
