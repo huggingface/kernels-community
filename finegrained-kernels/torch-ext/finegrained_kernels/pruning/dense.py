@@ -14,6 +14,10 @@
 
 """Tuning grids and config pruners of the 2D GEMMs (``matmul``)."""
 
+import json
+from functools import cache
+from pathlib import Path
+
 import torch
 import triton
 
@@ -33,11 +37,13 @@ from .shared import (
     affine_scales_stream,
     config_dim,
     config_filter,
+    exact_memory_pruner,
     FP4_STORAGE,
     fp8_dot_smem,
     k_bytes,
     mbarrier_bytes,
     SM10X_SCALED_MMA_MAX_N,
+    smem_pruner,
     tcgen05_dot,
     tma_operands,
     TMEM_COLUMNS,
@@ -543,6 +549,114 @@ def persistent_tmem_pruner():
         return 2 * weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N")) <= TMEM_COLUMNS
 
     return config_filter(ok, when=lambda args: is_sm10x())
+
+
+TENSOR_2D_SCRATCH_FILE = Path(__file__).with_name("tensor_2d_shared.json")
+
+
+@cache
+def _tensor_2d_scratch(capability, version):
+    try:
+        data = json.loads(TENSOR_2D_SCRATCH_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+    if data["capability"] == list(capability) and data["triton"] == version:
+        return data["scratch"]
+    return {}
+
+
+def tensor_2d_shared_key(c, args):
+    """The dense FP8 tiles and epilogues whose allocation model has been checked in TTGIR."""
+    k = c.kwargs
+    bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    ma, mb = k["A_MEMORY_MODE"], k["B_MEMORY_MODE"]
+    if (
+        k.get("SWAP_AB")
+        or k["PIPELINE"] != "k_loop"
+        or ma != mb
+        or ma not in ("pointer", "host_descriptor")
+        or bm not in (32, 64, 128)
+        or (bm == 32 and k.get("WARP_SPEC") and ma == "pointer")
+        or bn not in (64, 128, 256)
+        or bk not in (128, 256)
+        or c.num_warps not in (4, 8)
+        or c.num_stages not in (2, 3, 4, 5)
+    ):
+        return None
+    if (
+        args["A"].dtype != torch.float8_e4m3fn
+        or args["B"].dtype != torch.float8_e4m3fn
+        or args["C"].dtype not in (torch.bfloat16, torch.float32)
+        or args["As"].dtype != torch.float32
+        or args["Bs"].dtype != torch.float32
+        or (args["Bias"] is not None and (args["Bias"].dtype != torch.bfloat16 or args["stride_bias_n"] != 1))
+        or args.get("PreAct") is not None
+        or args.get("SIMULATE_UNFUSED")
+        or args.get("ACT_FN") != "silu"
+        or args.get("SWIGLU_ALPHA") is not None
+        or args.get("SWIGLU_LIMIT") is not None
+    ):
+        return None
+    # An unaligned base pointer changes which operand loads Triton can pipeline.
+    if any(args[name].data_ptr() % 16 for name in ("A", "B", "As", "Bs", "C")):
+        return None
+    if any(args[axis] % 16 for axis in "MNK") or any(
+        args[name] != stride
+        for name, stride in (
+            ("stride_a_m", args["K"]),
+            ("stride_a_k", 1),
+            ("stride_b_n", args["K"]),
+            ("stride_b_k", 1),
+            ("stride_c_m", args["C"].shape[-1]),
+            ("stride_c_n", 1),
+            ("stride_as_m", 1),
+            ("stride_bs_n", 1),
+        )
+    ):
+        return None
+    axes = (
+        bm, bn, bk, ma, c.num_warps, c.num_stages, bool(k.get("WARP_SPEC")),
+        bool(args.get("GATE")), str(args["C"].dtype), args.get("Bias") is not None,
+    )
+    return json.dumps(axes, separators=(",", ":"))
+
+
+def tensor_2d_buffers(c, args):
+    """Byte sizes of the two operand rings and the individual mbarrier arrays in the K loop."""
+    k = c.kwargs
+    stages = c.num_stages
+    bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    tcgen = bm >= 64
+    ws = k.get("WARP_SPEC")
+    # Below the tcgen05 M atom, mma.sync overlaps only the next stages' transfers.
+    sets = stages if tcgen or ws else stages - 1
+    ring = (sets * bm * bk, sets * weight_rows(args, bn) * bk)
+    if k["A_MEMORY_MODE"] == "pointer":
+        return ring, (16,) if tcgen else ()
+    if not tcgen:
+        return ring, (8 * sets,) * (4 if ws else 2)
+    return ring, (8 * sets, 8 * sets, 8, 8) if ws else (8 * sets, 16)
+
+
+def tensor_2d_smem(c, args):
+    if not is_triton_greater_or_equal("3.9") or (key := tensor_2d_shared_key(c, args)) is None:
+        return fp8_dot_smem(c, args)
+    rings, barriers = tensor_2d_buffers(c, args)
+    scratch = _tensor_2d_scratch(torch.cuda.get_device_capability(), triton.__version__)
+    return sum(rings) + sum(barriers) + scratch.get(key, 0)
+
+
+def tensor_2d_memory_pruner():
+    def on_empty(configs, args):
+        table = _tensor_2d_scratch(torch.cuda.get_device_capability(), triton.__version__)
+        uncalibrated = [c for c in configs if tensor_2d_shared_key(c, args) not in table]
+        if uncalibrated:
+            return uncalibrated
+        raise ValueError("no calibrated dense FP8 GEMM config fits shared and tensor memory")
+
+    return exact_memory_pruner(
+        tensor_2d_smem, fp8_dot_tmem, fallback=smem_pruner(raw_a_staged=True), on_empty=on_empty
+    )
 
 
 def block_dynamic_2d_smem(c, args) -> int:

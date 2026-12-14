@@ -151,7 +151,6 @@ from .pruning.shared import (
     compose_pruners,
     descriptor_support_pruner,
     exact_memory_pruner,
-    fp8_dot_smem,
     fp8_dot_warp_pruner,
     gate_stacked_tmem_trap_pruner,
     group_size_m_pruner,
@@ -195,6 +194,7 @@ from .pruning.dense import (
     scalar_max_m_pruner,
     swap_decode_scope_pruner,
     tensor_2d_configs,
+    tensor_2d_memory_pruner,
     weight_only_2d_smem,
 )
 
@@ -612,7 +612,7 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
             swap_decode_scope_pruner(),
             native_mma_m_pruner(),
             descriptor_support_pruner(),
-            exact_memory_pruner(fp8_dot_smem, fp8_dot_tmem, fallback=smem_pruner(raw_a_staged=True)),
+            tensor_2d_memory_pruner(),
         )
     },
 )
