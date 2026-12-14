@@ -276,12 +276,39 @@ def test_mx_batched_short_scale_shared_matches_compiled_kernel(weights):
         c for c in configs_without_shared_memory_pruning(kernel, launch)
         if c.kwargs["COMPUTE_MODE"] == "dot_scaled" and c.num_stages in (2, 6)
         and c.kwargs["BLOCK_SIZE_N"] in (32, 128, 256)
-        and (c.kwargs["BLOCK_SIZE_K"], c.num_warps) in ((128, 8), (256, 4))
+        and (c.kwargs["BLOCK_SIZE_K"], c.num_warps) in ((128, 8), (256, 4), (512, 4))
     ]
     assert {c.kwargs["SWAP_AB"] for c in configs} == {False, True}
     for config in configs:
         compiled = compile_config(kernel, config, launch)
         predicted = internals.pruning.batched.mx_batched_smem(config, launch)
+        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="grouped scaled MMA shared allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))
+def test_mx_grouped_affine_shared_matches_compiled_kernel(weights):
+    problem = Problem(weights=weights, S=128, E=4, N=1024, K=2048)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["COMPUTE_MODE"] == "dot_scaled" and not c.kwargs["SWAP_AB"]
+        and not c.kwargs["WARP_SPEC"] and not c.kwargs["PACKED_SCHEDULE"]
+        and c.kwargs["BLOCK_SIZE_M"] in (16, 64, 128)
+        and c.kwargs["BLOCK_SIZE_N"] in (32, 64) and c.kwargs["BLOCK_SIZE_K"] in (128, 512)
+        and c.num_warps in (4, 8) and c.num_stages == 3
+    ]
+    assert configs
+    for config in configs:
+        compiled = compile_config(kernel, config, launch)
+        predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
         assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
 
 

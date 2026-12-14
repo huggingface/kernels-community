@@ -274,7 +274,7 @@ def mx_batched_smem(c, args) -> int:
     size = sets * per_set + streamed
     if swap and raw_token and fp4_acts and streamed > act_operand:
         # The longer raw token ring is placed first. Align the padded FP4 MMA tile.
-        size = shared_memory_end(size, (act_operand,), act_operand // 2)
+        size = shared_memory_end(size, (act_operand,), min(1024, act_operand // 2))
     else:
         size += act_operand
     return shared_memory_end(size + scratch, barriers, 16)
