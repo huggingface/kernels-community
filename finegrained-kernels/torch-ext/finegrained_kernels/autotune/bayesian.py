@@ -46,6 +46,7 @@ from triton.runtime.errors import OutOfResources
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from ..compat import is_triton_greater_or_equal
+from .allocation import SharedMemoryExceeded
 from .cache import TUNER_SOURCE_HASH, tune_once, tuner_cache
 from .config import load_autotune_config
 from .failures import CompileFailures
@@ -142,6 +143,7 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
         self._arg_name_set = frozenset(self.arg_names)
         self._dtype_tag_cache: Dict[tuple, str] = {}
         self._dtype_str_cache: Dict[torch.dtype, str] = {}
+        self._shared_rejections = 0
 
     def prune_configs(self, kwargs):
         pruned = super().prune_configs(kwargs)
@@ -267,6 +269,9 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
                 self._failures.append((config, f"non-finite output in {bad} (numerics veto)"))
                 return [float("inf")] * 3
             return timing
+        except SharedMemoryExceeded:
+            self._shared_rejections += 1
+            return [float("inf")] * 3
         except Exception as e:
             # Triton nests a CompilationError per @jit frame, each with only its location: the reason is at the
             # bottom of the chain
@@ -328,6 +333,7 @@ class BayesianAutotuner(ConfigSearch, CompileFailures, Autotuner):
         if _CALL_COUNTS is not None:
             _CALL_COUNTS[self.fn_name] = _CALL_COUNTS.get(self.fn_name, 0) + 1
         self._failures = []
+        self._shared_rejections = 0
         # Small grid: Triton's exhaustive tuner, which also fills the cache, so the key is in its format (untagged
         # dtypes). A tuned config without pre_hook launches directly, skipping its per-call dict builds.
         if len(self.configs) <= 1 or self.n_trials >= len(self.configs):

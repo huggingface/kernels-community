@@ -1,9 +1,5 @@
-"""Compile the public dense FP8 launch and verify its explicit shared-memory buffers."""
+"""Compile the kernels and descriptor boxes used by the public GEMM launches."""
 
-import math
-import re
-from collections import Counter
-from itertools import product
 from unittest.mock import patch
 
 import torch
@@ -11,10 +7,8 @@ import torch
 from utils import finegrained_kernels, internals, sweep_configs
 
 
-dense = internals.pruning.dense
 shared = internals.pruning.shared
 tensor_kernel = internals.matmul.w8a8_tensor_dynamic_fp8_matmul_kernel
-EPILOGUES = tuple(product((False, True), (False, True), (torch.bfloat16, torch.float32)))
 
 
 class CaptureLaunch(Exception):
@@ -54,12 +48,6 @@ def tensor_launch(gate, with_bias, dtype, *, m=256, n=1024, k=2048):
         )
 
 
-def configs_without_shared_memory_pruning(kernel, launch):
-    """Keep production geometry and tensor-memory filters on during the allocation audit."""
-    with patch.object(shared, "sm_shared_memory_limit", return_value=float("inf")):
-        configs = kernel.early_config_prune(kernel.configs, launch)
-    return sweep_configs(configs)
-
 
 def compile_config(kernel, config, launch):
     full = {**kernel.launch_snapshot(launch), **config.all_kwargs()}
@@ -68,16 +56,5 @@ def compile_config(kernel, config, launch):
     return kernel.fn.run(**full, grid=(1,), warmup=True)
 
 
-def measure_tensor_shared(config, launch):
-    compiled = compile_config(tensor_kernel, config, launch)
-    rings, barriers = dense.tensor_2d_buffers(config, launch)
-    expected = Counter([("f8E4M3FN", size) for size in rings] + [("i64", size) for size in barriers])
-    actual = Counter()
-    for op in re.findall(r"ttg\.local_alloc[^\n]*", compiled.asm["ttgir"]):
-        match = re.search(r"-> !ttg\.memdesc<((?:\d+x)+)(\w+),", op)
-        assert match is not None, op
-        shape, dtype = match.groups()
-        width = {"f8E4M3FN": 1, "i64": 8}[dtype]
-        actual[dtype, math.prod(map(int, shape.rstrip("x").split("x"))) * width] += 1
-    assert actual == expected, f"{config}: TTGIR {actual} != modeled {expected}"
-    return compiled.metadata.shared
+def admitted_configs(kernel, launch):
+    return sweep_configs(kernel.early_config_prune(kernel.configs, launch))

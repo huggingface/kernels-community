@@ -24,6 +24,7 @@ from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from .autotune import bayesian_autotune, path_autotune
+from .autotune.allocation import shared_memory_jit
 from ._ops import add_op_namespace_prefix
 from .compat import (
     FP8_DTYPE,
@@ -151,6 +152,7 @@ from .pruning.shared import (
     compose_pruners,
     descriptor_support_pruner,
     exact_memory_pruner,
+    fp8_dot_smem,
     fp8_dot_warp_pruner,
     gate_stacked_tmem_trap_pruner,
     group_size_m_pruner,
@@ -194,7 +196,6 @@ from .pruning.dense import (
     scalar_max_m_pruner,
     swap_decode_scope_pruner,
     tensor_2d_configs,
-    tensor_2d_memory_pruner,
     weight_only_2d_smem,
 )
 
@@ -301,7 +302,7 @@ MX_SPLIT_K_MAX_BLOCK_N = 256
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def w8a8_block_dynamic_fp8_matmul_kernel(
     A,  # (M, K) E4M3 activations (pre-quantized once by the wrapper)
     ADescriptor,  # host TMA descriptor over A (M, K), box (BLOCK_SIZE_M, block_k); read iff A_MEMORY_MODE != "pointer"
@@ -612,11 +613,11 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
             swap_decode_scope_pruner(),
             native_mma_m_pruner(),
             descriptor_support_pruner(),
-            tensor_2d_memory_pruner(),
+            exact_memory_pruner(fp8_dot_smem, fp8_dot_tmem, fallback=smem_pruner(raw_a_staged=True)),
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def w8a8_tensor_dynamic_fp8_matmul_kernel(
     A,  # (M, K) pre-quantized FP8 activations
     ADescriptor,  # host TMA descriptor over A (M, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"
@@ -853,7 +854,7 @@ def w8a8_tensor_dynamic_fp8_matmul_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def w8a8_block_static_fp8_matmul_kernel(
     A,  # (M, K) E4M3 activations (pre-quantized against the static scale by the wrapper)
     ADescriptor,  # host TMA descriptor over A (M, K), box (BM, block_k); read iff A_MEMORY_MODE != "pointer"
@@ -1153,7 +1154,7 @@ def split_k_workspace(device: torch.device, partials_numel: int, counters_numel:
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def mx_dynamic_matmul_kernel(
     A,  # (M, K) activations: E4M3 (pre-quantized) or raw bf16/fp16 (quantized inline)
     ADescriptor,  # host TMA descriptor over A (M, K_bytes), box (BM, BK_bytes); read iff A_MEMORY_MODE != "pointer"
@@ -1530,7 +1531,7 @@ assert all(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def mx_weight_only_matmul_2d_kernel(
     A,  # (M, K) raw BF16/FP16 activations — NOT quantized
     ADescriptor,  # host TMA descriptor over A (M, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"
@@ -1801,7 +1802,7 @@ def split_k_reduce(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def int_weight_only_matmul_2d_kernel(
     A,  # (M, K) prepared bf16/fp16, FP8 (W4A8), or INT8 (SmoothQuant) activations
     ADescriptor,  # host TMA descriptor over A (M, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"
@@ -2103,7 +2104,7 @@ def int_weight_only_matmul_2d_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def block_fp8_weight_only_matmul_2d_kernel(
     A,
     ADescriptor,
@@ -2277,7 +2278,7 @@ def block_fp8_weight_only_matmul_2d_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def full_precision_matmul_2d_kernel(
     A,  # (M, K) BF16/FP16 activations
     ADescriptor,

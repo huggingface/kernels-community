@@ -23,6 +23,7 @@ import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from .autotune import bayesian_autotune, path_autotune
+from .autotune.allocation import shared_memory_jit
 from ._ops import add_op_namespace_prefix
 from .compat import (
     FP8_DTYPE,
@@ -207,7 +208,7 @@ from .pruning.grouped import (
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def w8a8_block_dynamic_fp8_matmul_grouped_kernel(
     A,  # (num_tokens, K) E4M3 activations (pre-quantized once by the wrapper), any row order
     ADescriptor,  # host TMA descriptor over A (rows, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"
@@ -467,7 +468,7 @@ def w8a8_block_dynamic_fp8_matmul_grouped_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def w8a8_block_static_fp8_matmul_grouped_kernel(
     A,  # (num_tokens, K) E4M3 activations (pre-quantized against the static scale by the wrapper)
     ADescriptor,  # host TMA descriptor over A (rows, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"
@@ -699,7 +700,7 @@ def w8a8_block_static_fp8_matmul_grouped_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
     A,  # (num_tokens, K) pre-quantized FP8 activations, any row order
     ADescriptor,  # host TMA descriptor over A (rows, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"
@@ -943,7 +944,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def mx_dynamic_matmul_grouped_kernel(
     A,  # (num_tokens, K) E4M3 activations (pre-quantized once by the wrapper), any row order
     ADescriptor,  # host TMA descriptor over A (rows, K_bytes), box (BM, BK_bytes); read iff A_MEMORY_MODE != "pointer"
@@ -1314,7 +1315,7 @@ def mx_dynamic_matmul_grouped_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def mx_weight_only_matmul_grouped_kernel(
     A,  # (num_tokens, K) raw BF16/FP16 activations — NOT quantized
     ADescriptor,  # host TMA descriptor over A (rows, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"
@@ -1573,7 +1574,7 @@ def mx_weight_only_matmul_grouped_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def int_weight_only_matmul_grouped_kernel(
     A,  # (num_tokens, K) prepared bf16/fp16, FP8 (W4A8), or INT8 (SmoothQuant) activations
     ADescriptor,  # host TMA descriptor over A (rows, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"
@@ -1900,7 +1901,7 @@ def int_weight_only_matmul_grouped_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def full_precision_matmul_grouped_kernel(
     A,  # (num_tokens, K) BF16/FP16 activations, any row order
     ADescriptor,  # host TMA descriptor over A (rows, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"
@@ -2151,7 +2152,7 @@ def full_precision_matmul_grouped_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def block_fp8_weight_only_matmul_grouped_kernel(
     A,  # (num_tokens, K) BF16/FP16 activations, any row order
     ADescriptor,  # host TMA descriptor over A (rows, K), box (BM, BK); read iff A_MEMORY_MODE != "pointer"

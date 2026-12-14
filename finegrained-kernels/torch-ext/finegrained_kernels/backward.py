@@ -66,6 +66,7 @@ import triton
 import triton.language as tl
 
 from .autotune import bayesian_autotune
+from .autotune.allocation import shared_memory_jit
 from ._ops import add_op_namespace_prefix
 from .compat import (
     clone_config,
@@ -381,7 +382,7 @@ def _dgrad_2d_configs():
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def dgrad_matmul_2d_kernel(
     A,  # (M, N) upstream gradient, raw bf16/fp16
     ADescriptor,  # host TMA descriptor over A, box (BM, BN); read iff A_MEMORY_MODE != "pointer"
@@ -657,7 +658,7 @@ def dgrad_matmul_2d(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def dgrad_matmul_grouped_kernel(
     A,  # (S, N) upstream gradient in the forward's OUTPUT row order
     ADescriptor,  # host TMA descriptor over A; box (1|BM, BN) — 1 row when gathering

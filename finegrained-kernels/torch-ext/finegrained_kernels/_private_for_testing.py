@@ -28,12 +28,13 @@ from . import (
     quant,
     scheduling,
 )
-from .autotune import bayesian, cache, path, search, timing
+from .autotune import allocation, bayesian, cache, path, search, timing
 from .loading import scales
 
 __all__ = [
     "backward",
     "batched",
+    "allocation",
     "bayesian",
     "cache",
     "compat",
