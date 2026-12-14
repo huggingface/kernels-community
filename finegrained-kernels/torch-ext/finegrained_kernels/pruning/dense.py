@@ -14,10 +14,8 @@
 
 """Tuning grids and config pruners of the 2D GEMMs (``matmul``)."""
 
-import json
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
 
 import torch
 import triton
@@ -44,6 +42,7 @@ from .shared import (
     fp8_dot_smem,
     k_bytes,
     mbarrier_bytes,
+    shared_memory_end,
     SM10X_SCALED_MMA_MAX_N,
     smem_pruner,
     tcgen05_dot,
@@ -129,10 +128,20 @@ def block_dynamic_2d_configs():
     )
 
 
+@cache
+def _triton_build_version():
+    for name in ("triton", "pytorch-triton"):
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            continue
+    return triton.__version__
+
+
 def supports_dense_two_cta():
     # Stock Triton 3.9 disables two-CTA tl.dot. This build contains the upstream
     # TMA lowering and is calibrated on B200, including the per-CTA barriers.
-    return is_sm10x() and triton_build_version() == "3.9.0+gitbc04fcf5"
+    return is_sm10x() and _triton_build_version() == "3.9.0+gitbc04fcf5"
 
 
 def dense_two_cta_configs():
@@ -614,38 +623,15 @@ def persistent_tmem_pruner():
     return config_filter(ok, when=lambda args: is_sm10x())
 
 
-TENSOR_2D_SCRATCH_FILE = Path(__file__).with_name("tensor_2d_shared.json")
-
-
-@cache
-def triton_build_version():
-    """The distribution version distinguishes nightly wheels from their release label."""
-    for name in ("triton", "pytorch-triton"):
-        try:
-            return version(name)
-        except PackageNotFoundError:
-            continue
-    return triton.__version__
-
-
-@cache
-def _tensor_2d_scratch(capability, version):
-    try:
-        data = json.loads(TENSOR_2D_SCRATCH_FILE.read_text())
-    except FileNotFoundError:
-        return {}
-    if data["capability"] == list(capability) and data["triton"] == version:
-        return data["scratch"]
-    return {}
-
-
-def tensor_2d_shared_key(c, args):
-    """The dense FP8 tiles and epilogues whose allocation model has been checked in TTGIR."""
+def tensor_2d_memory_modeled(c, args):
+    """Whether the row-wise FP8 K loop uses the modeled TTGIR rings and barriers."""
     k = c.kwargs
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     ma, mb = k["A_MEMORY_MODE"], k["B_MEMORY_MODE"]
     if (
-        k.get("SWAP_AB")
+        not is_triton_greater_or_equal("3.9")
+        or c.num_ctas != 1
+        or k.get("SWAP_AB")
         or k["PIPELINE"] != "k_loop"
         or ma != mb
         or ma not in ("pointer", "host_descriptor")
@@ -654,9 +640,9 @@ def tensor_2d_shared_key(c, args):
         or bn not in (64, 128, 256)
         or bk not in (128, 256)
         or c.num_warps not in (4, 8)
-        or c.num_stages not in (2, 3, 4, 5)
+        or c.num_stages < 2
     ):
-        return None
+        return False
     if (
         args["A"].dtype != torch.float8_e4m3fn
         or args["B"].dtype != torch.float8_e4m3fn
@@ -670,10 +656,10 @@ def tensor_2d_shared_key(c, args):
         or args.get("SWIGLU_ALPHA") is not None
         or args.get("SWIGLU_LIMIT") is not None
     ):
-        return None
+        return False
     # An unaligned base pointer changes which operand loads Triton can pipeline.
     if any(args[name].data_ptr() % 16 for name in ("A", "B", "As", "Bs", "C")):
-        return None
+        return False
     if any(args[axis] % 16 for axis in "MNK") or any(
         args[name] != stride
         for name, stride in (
@@ -687,12 +673,8 @@ def tensor_2d_shared_key(c, args):
             ("stride_bs_n", 1),
         )
     ):
-        return None
-    axes = (
-        bm, bn, bk, ma, c.num_warps, c.num_stages, bool(k.get("WARP_SPEC")),
-        bool(args.get("GATE")), str(args["C"].dtype), args.get("Bias") is not None,
-    )
-    return json.dumps(axes, separators=(",", ":"))
+        return False
+    return True
 
 
 def tensor_2d_buffers(c, args):
@@ -713,20 +695,33 @@ def tensor_2d_buffers(c, args):
 
 
 def tensor_2d_smem(c, args):
-    if not is_triton_greater_or_equal("3.9") or (key := tensor_2d_shared_key(c, args)) is None:
+    if not tensor_2d_memory_modeled(c, args):
         return fp8_dot_smem(c, args)
+
     rings, barriers = tensor_2d_buffers(c, args)
-    scratch = _tensor_2d_scratch(torch.cuda.get_device_capability(), triton_build_version())
-    return sum(rings) + sum(barriers) + scratch.get(key, 0)
+    # Shared mbarrier memdescs start at 16-byte boundaries. Layout conversions in the epilogue
+    # reuse the operand rings (verified on B200); the K loop determines the high-water mark.
+    size = sum(rings)
+    if c.kwargs["A_MEMORY_MODE"] == "host_descriptor" and c.kwargs.get("WARP_SPEC"):
+        # ttg.warp_specialize captures two rank-3 shared memdescs, two TMA descriptors and
+        # three i32 loop values. A shared memdesc is an 8-byte base and a 4-byte offset per axis.
+        captures = 2 * (8 + 3 * 4) + 2 * 8 + 3 * 4
+        if c.kwargs["BLOCK_SIZE_M"] < 64:
+            captures += 4 * (8 + 2 * 4)  # ready and empty mbarrier memdescs for each input
+        else:
+            captures += 3 * (8 + 2 * 4) + 8  # two ring barriers, one MMA barrier and the TMEM handle
+        size += captures
+        # Both lowering paths use four worker warps. The allocator keeps one state byte per warp.
+        return shared_memory_end(size, barriers, 16) + 4
+    return shared_memory_end(size, barriers, 16)
 
 
 def tensor_2d_memory_pruner():
     def on_empty(configs, args):
-        table = _tensor_2d_scratch(torch.cuda.get_device_capability(), triton_build_version())
-        uncalibrated = [c for c in configs if tensor_2d_shared_key(c, args) not in table]
-        if uncalibrated:
-            return uncalibrated
-        raise ValueError("no calibrated dense FP8 GEMM config fits shared and tensor memory")
+        unmodeled = [c for c in configs if not tensor_2d_memory_modeled(c, args)]
+        if unmodeled:
+            return unmodeled
+        raise ValueError("no dense FP8 GEMM config fits shared and tensor memory")
 
     return exact_memory_pruner(
         tensor_2d_smem, fp8_dot_tmem, fallback=smem_pruner(raw_a_staged=True), on_empty=on_empty
@@ -750,16 +745,70 @@ def fp8_dot_tmem(c, args) -> int:
     return (2 if block_scaled_ws else accumulator_buffers(c)) * rows
 
 
-def _int_group_tiles(c, args, rows: int) -> int:
+def _int_group_tiles(c, args, rows: int, stream_zero_points: bool = True) -> int:
     """Bytes of the INT group-scale and zero-point tiles one weight set streams: row-major ``rows x groups`` tiles,
     pipelined under ``affine_scales_stream`` when a row's groups span >= 4 bytes (one asynchronous copy)."""
     groups = config_dim(c, args, "BLOCK_SIZE_K") // args["SCALE_GROUP_K"]
-    tiles = (t for t in (args["Bs"], args.get("Bz")) if t is not None)
+    tiles = (t for t in (args["Bs"], args.get("Bz") if stream_zero_points else None) if t is not None)
     return sum(
         rows * groups * t.element_size()
         for t in tiles
         if groups * t.element_size() >= 4 and affine_scales_stream(t, rows, groups * t.element_size(), c.num_warps)
     )
+
+
+def int_2d_descriptor_smem(c, args):
+    """Weight-only INT K loops with the warp-specialized descriptor allocation layouts."""
+    k = c.kwargs
+    if (
+        not is_triton_greater_or_equal("3.9")
+        or c.num_ctas != 1
+        or not k.get("WARP_SPEC")
+        or k.get("B_MEMORY_MODE") != "host_descriptor"
+        or k.get("SCALE_MODE", "tile") != "tile"
+        or args["B"].dtype != torch.uint32
+        or args["A"].dtype not in (torch.bfloat16, torch.float16)
+        or args.get("Bz") is None
+        or args["Bs"].element_size() != 2
+    ):
+        return None
+    bm, bk, stages = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages
+    rows = weight_rows(args, k["BLOCK_SIZE_N"])
+    bits = args["INT_BITS"]
+    a_tile = bm * bk * args["A"].element_size()
+    b_ring = stages * rows * (bk * 4 * args["B"].shape[-1] // args["K"])
+    barrier = 8 * stages
+    if (
+        k.get("SWAP_AB") and tcgen05_dot(rows, c.num_warps)
+        and k.get("A_MEMORY_MODE") == "host_descriptor"
+        and bits in (4, 8) and bk >= 2 * args["SCALE_GROUP_K"]
+        and (bm < 64 or (bm == 64 and bits == 4 and args.get("GATE") and bk == 256))
+    ):
+        decoded = bm >= 64
+        size = stages * a_tile + b_ring + (2 * rows * bk if decoded else 0)
+        scales = (stages - 1) * _int_group_tiles(c, args, rows, stream_zero_points=bits < 8)
+        # The partitions capture two rank-3 rings, seven rank-2 barriers, two
+        # TMEM handles, two TMA descriptors, and two i32 indices. A shared decoded
+        # weight replaces one TMEM handle with a rank-5 shared memdesc.
+        captures = 2 * (8 + 3 * 4) + 7 * (8 + 2 * 4) + 4 * 8 + 2 * 4
+        captures += 4 * bool(args.get("GATE") or not scales) + 5 * 4 * decoded
+        size += max(scales, captures)
+        # Each descriptor has ready/empty slots; the two TMEM operands each have a barrier pair.
+        return shared_memory_end(size, (barrier,) * 4 + (8,) * 4, 16) + 4
+    if (
+        not k.get("SWAP_AB") and k.get("A_MEMORY_MODE") == "pointer"
+        and bm == 16 and rows >= 128 and bits in (2, 8)
+        and bk == 512 and args["SCALE_GROUP_K"] == 128 and k.get("K_SLICES", 1) == 1
+    ):
+        # One BF16 scale per group streams if each thread can issue an asynchronous copy.
+        # The zero-point convert_layout stages one tile in chunks of up to 16 bytes per thread.
+        scale_width = (bk // args["SCALE_GROUP_K"]) * 2
+        scale_tile = rows * scale_width
+        scale_sets = stages - 1 if affine_scales_stream(args["Bs"], rows, scale_width, c.num_warps) else 0
+        scratch = min(scale_tile, 16 * 32 * c.num_warps)
+        size = (stages - 1) * a_tile + b_ring + scale_sets * scale_tile + scratch
+        return shared_memory_end(size, (barrier, barrier), 16) + 4
+    return None
 
 
 def weight_only_2d_smem(c, args) -> int:
@@ -775,6 +824,9 @@ def weight_only_2d_smem(c, args) -> int:
       conversion scratch below BM=64).
 
     Measured fit verdicts: 53960 block-FP8 and 52600 INT compiled configs over 9 launches, none mispredicted."""
+    if (modeled := int_2d_descriptor_smem(c, args)) is not None:
+        return modeled
+
     k = c.kwargs
     rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
     bm, bk, stages, warps = config_dim(c, args, "BLOCK_SIZE_M"), k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
