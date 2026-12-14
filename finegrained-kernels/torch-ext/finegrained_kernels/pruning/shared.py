@@ -981,12 +981,9 @@ def smem_pruner(
     )
 
 
-# ── exact shared-memory models (sm_10x, Triton 3.9) ──────────────────────────
-# Each model sums the TTGIR ``ttg.local_alloc`` buffers live across the K loop, per kernel family. ``metadata.shared``
-# is that sum plus <= ~1 KB of barriers and alignment: the epilogue's staging tiles and the UE8M0 affine scale copies
-# reuse space the loop already holds, so they add nothing. The term that decides a fit is the number of buffered
-# operand sets: ``num_stages`` when the dot runs on tcgen05 and its operands arrive by TMA (the MMA itself is
-# pipelined), ``num_stages - 1`` otherwise. Off sm_10x the kernels fall back to the lower-bound ``smem_pruner``.
+# ── tcgen05 tensor-memory fences and legacy shared-memory estimates ───────
+# The legacy estimates approximate the live TTGIR operand buffers and barriers. Their main
+# term is the number of buffered operand sets, which depends on the dot and copy pipeline.
 
 
 def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
