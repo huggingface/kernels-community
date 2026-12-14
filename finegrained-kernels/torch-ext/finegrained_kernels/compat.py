@@ -702,6 +702,12 @@ def is_blackwell() -> bool:
 
 
 @functools.cache
+def is_sm80() -> bool:
+    """Whether the current device is NVIDIA Ampere sm_80."""
+    return is_nvidia() and torch.cuda.get_device_capability() == (8, 0)
+
+
+@functools.cache
 def is_sm90() -> bool:
     """Whether the CURRENT device is Hopper (sm_90) — the target the measured NVIDIA-backend
     MMA-lowering guards are scoped to. A POSITIVE arch test on purpose: ``not is_sm10x()`` is

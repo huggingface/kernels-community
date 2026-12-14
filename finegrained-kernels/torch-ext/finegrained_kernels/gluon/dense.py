@@ -5,6 +5,8 @@ from hashlib import sha256
 from inspect import getsource
 from pathlib import Path
 
+import torch
+
 from triton import jit
 from triton import language as tl
 from triton._C.libtriton import ir, passes
@@ -20,10 +22,12 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
     tcgen05_mma,
 )
 from triton.experimental.gluon.language.nvidia.hopper import fence_async_shared
+from triton.runtime._allocation import NullAllocator, _allocator
 from triton.runtime.cache import get_cache_manager
 from triton.runtime.jit import JITFunction
 
 from . import ttgir
+from .clustered_dense import loop_module_cluster
 
 
 @gluon.jit
@@ -136,7 +140,8 @@ class LinkedDenseSource(ASTSource):
         names = self.fn.arg_names
         tile = {f"B{axis}": self.constants[(names.index(f"BLOCK_SIZE_{axis}"),)] for axis in "MNK"}
         constants = {**tile, "SLOTS": options.num_stages - (tile["BM"] < 64)}
-        donor_names = _loop_module.arg_names
+        donor_module = loop_module_cluster if options.num_ctas == 2 else _loop_module
+        donor_names = donor_module.arg_names
         signature = {"A": self.signature["A"], "B": self.signature["B"], "Out": "*fp32"}
         attrs = {(0,): self.attrs.get((names.index("A"),), []), (1,): self.attrs.get((names.index("B"),), [])}
         for dim in "MNK":
@@ -148,10 +153,11 @@ class LinkedDenseSource(ASTSource):
                 attrs[(donor_names.index(dim),)] = self.attrs.get(idx, [])
         signature.update(dict.fromkeys(constants, "constexpr"))
         signature = {name: signature[name] for name in donor_names}
-        donor = GluonASTSource(_loop_module, signature, constexprs=constants, attrs=attrs)
+        donor = GluonASTSource(donor_module, signature, constexprs=constants, attrs=attrs)
         module = donor.make_ir(target, options, codegen_fns, module_map, context)
         module = backend.gluon_to_ttgir(module, {}, options, capability)
-        linked = ttgir.linked_module(str(host), str(module))
+        donor_name = "gluon_loop_cluster" if options.num_ctas == 2 else "gluon_loop"
+        linked = ttgir.linked_module(str(host), str(module), donor_name)
         cache = get_cache_manager(sha256(linked.encode()).hexdigest())
         path = cache.put(linked, "dense_linked.ttgir")
         result = ir.parse_mlir_module(path, context)
@@ -169,23 +175,42 @@ class DenseLoopJITFunction(JITFunction):
     @cached_property
     def _linker_key(self):
         source = getsource(LinkedDenseSource) + Path(ttgir.__file__).read_text()
-        return sha256(source.encode()).hexdigest() + _loop_module.cache_key
+        return sha256(source.encode()).hexdigest() + _loop_module.cache_key + loop_module_cluster.cache_key
 
     @property
     def cache_key(self):
         return super().cache_key + self._linker_key
 
     def run(self, *args, **kwargs):
-        if kwargs.get("GLUON_K_LOOP"):
-            # This donor copies through pointers. Remove unused TMA launch arguments before forming the AST signature.
-            args = list(args)
-            for name in ("ADescriptor", "BDescriptor"):
-                index = self.arg_names.index(name)
-                if index < len(args):
-                    args[index] = None
-                else:
-                    kwargs[name] = None
-        return super().run(*args, **kwargs)
+        if not kwargs.get("GLUON_K_LOOP"):
+            return super().run(*args, **kwargs)
+
+        # The donors take pointers, so omit the full kernel's unused host descriptors.
+        args = list(args)
+        for name in ("ADescriptor", "BDescriptor"):
+            index = self.arg_names.index(name)
+            if index < len(args):
+                args[index] = None
+            else:
+                kwargs[name] = None
+
+        if kwargs.get("num_ctas", 1) == 1 or not isinstance(_allocator.get(), NullAllocator):
+            return super().run(*args, **kwargs)
+
+        # Device-built TMA maps need 256 scratch bytes per CTA. A caller-provided allocator takes precedence.
+        if kwargs.get("warmup"):
+            return super().run(*args, **kwargs)
+
+        device = args[0].device if args else kwargs["A"].device
+
+        def allocate(size, align, stream):
+            return torch.empty(size, dtype=torch.int8, device=device)
+
+        token = _allocator.set(allocate)
+        try:
+            return super().run(*args, **kwargs)
+        finally:
+            _allocator.reset(token)
 
     def create_binder(self):
         result = super().create_binder()

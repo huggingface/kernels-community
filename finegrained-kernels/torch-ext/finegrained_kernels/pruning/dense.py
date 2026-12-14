@@ -14,6 +14,9 @@
 
 """Tuning grids and config pruners of the 2D GEMMs (``matmul``)."""
 
+from functools import cache
+from importlib.metadata import PackageNotFoundError, version
+
 import torch
 import triton
 
@@ -22,6 +25,8 @@ from ..compat import (
     get_accelerator_autotuning_configs,
     get_active_device_type,
     is_sm10x,
+    is_sm80,
+    is_sm90,
     is_triton_greater_or_equal,
     pipeline_autotuning_configs,
     sm_count,
@@ -123,14 +128,18 @@ def block_dynamic_2d_configs():
 
 
 def dense_gluon_loop_configs(configs):
-    if not (is_sm10x() and is_triton_greater_or_equal("3.9")):
+    if not (is_triton_greater_or_equal("3.9") and (is_sm80() or is_sm90() or is_sm10x())):
         return configs
+
+    tiles = ((16, 64), (32, 64))
+    if is_sm10x():
+        tiles += ((64, 64), (128, 128))
 
     def supported(config):
         meta = config.kwargs
         return (
             meta["BLOCK_SIZE_K"] == 64
-            and (meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_N"]) in ((16, 64), (32, 64), (64, 64), (128, 128))
+            and (meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_N"]) in tiles
             and meta["A_MEMORY_MODE"] == meta["B_MEMORY_MODE"] == "pointer"
             and not (meta["SWAP_AB"] or meta["WARP_SPEC"])
             and meta["K_SLICES"] == 1
@@ -138,19 +147,71 @@ def dense_gluon_loop_configs(configs):
             and config.num_stages in (2, 3, 4)
         )
 
-    return configs + [clone_config(c, GLUON_K_LOOP=True) for c in configs if supported(c)]
+    linked = [clone_config(c, GLUON_K_LOOP=True) for c in configs if supported(c)]
+    return configs + linked + clustered_gluon_loop_configs()
+
+
+@cache
+def supports_clustered_gluon_loop():
+    if not is_sm10x():
+        return False
+    try:
+        return version("triton") == "3.9.0"
+    except PackageNotFoundError:
+        return False
+
+
+def clustered_gluon_loop_configs():
+    if not supports_clustered_gluon_loop():
+        return []
+    return [
+        triton.Config(
+            {
+                "BLOCK_SIZE_M": 256,
+                "BLOCK_SIZE_N": bn,
+                "BLOCK_SIZE_K": bk,
+                "A_MEMORY_MODE": "pointer",
+                "B_MEMORY_MODE": "pointer",
+                "WARP_SPEC": True,
+                "SWAP_AB": False,
+                "K_SLICES": 1,
+                "GLUON_K_LOOP": True,
+            },
+            num_ctas=2,
+            num_warps=4,
+            num_stages=stages,
+        )
+        for bn in (128, 256)
+        for bk in (64, 128)
+        for stages in (2, 3, 4)
+    ]
+
+
+def clustered_gluon_loop_smem(config, args):
+    m, n, k = (config.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    stages = config.num_stages
+    rings = stages * k * (m + n)
+    # The strided output-tail conversion uses a 64 KiB buffer that overlays the operand rings.
+    if args["N"] % 16 and rings < 65536:
+        return 65536 + 40
+    # B200, Triton 3.9: allocation besides the TMA rings includes barriers, warp state, and alignment.
+    return rings + (208 if stages == 2 else 240)
 
 
 def dense_gluon_loop_pruner():
     def ok(c, args):
         if not c.kwargs.get("GLUON_K_LOOP"):
             return True
+        if not args.get("LINKED_K_LOOP_INPUTS") or args.get("GATE"):
+            return False
+        if c.num_ctas == 2:
+            return supports_clustered_gluon_loop() and clustered_gluon_loop_smem(c, args) <= sm_shared_memory_limit()
         bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
         # tcgen05 fills one more ring slot and signals completion through an 8-byte mbarrier.
         tcgen = bm >= 64
         slots = c.num_stages - (not tcgen)
         shared = 2 * slots * bk * (bm + bn) + 8 * tcgen
-        return not args.get("GATE") and args.get("LINKED_K_LOOP_INPUTS") and shared <= sm_shared_memory_limit()
+        return shared <= sm_shared_memory_limit()
 
     return config_filter(ok)
 

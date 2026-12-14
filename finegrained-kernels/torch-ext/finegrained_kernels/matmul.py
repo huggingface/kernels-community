@@ -2209,7 +2209,7 @@ def block_fp8_weight_only_matmul_2d_kernel(
     ["N", "K", "m_bit_length", "GATE", "LINKED_K_LOOP_INPUTS"],
     n_trials=100,
     cold_banks=gemm_cold_banks,
-    path_anchor_axes=(*PATH_ANCHOR_AXES, "GLUON_K_LOOP"),
+    path_anchor_axes=(*PATH_ANCHOR_AXES, "GLUON_K_LOOP", "num_ctas"),
     # 2D outputs are fully written (no sentinel/padding contract), so the numerics veto is safe
     finite_check_args=("C", "Cs"),
     prune_configs_by={

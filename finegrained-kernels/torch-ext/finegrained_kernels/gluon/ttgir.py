@@ -56,11 +56,16 @@ def signature(function):
     return head, names, types, result
 
 
-def linked_module(host_ir, donor_ir):
+def linked_module(host_ir, donor_ir, donor_symbol="gluon_loop"):
     host_aliases, host = rename_aliases(host_ir, "host")
     donor_aliases, donor = rename_aliases(donor_ir, "donor")
+    if '"ttng.two-ctas" = true' in donor:
+        if '"ttng.two-ctas"' in host:
+            host = host.replace('"ttng.two-ctas" = false', '"ttng.two-ctas" = true', 1)
+        else:
+            host = host.replace('module attributes {', 'module attributes {"ttng.two-ctas" = true, ', 1)
     h0, h1, _ = find_function(host, "loop_stub")
-    d0, d1, donor_name = find_function(donor, "gluon_loop")
+    d0, d1, donor_name = find_function(donor, donor_symbol)
     donor_function = donor[d0:d1]
     _, _, donor_types, donor_result = signature(donor_function)
     host_head, host_names, host_types, host_result = signature(host[h0:h1])
