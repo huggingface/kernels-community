@@ -212,7 +212,7 @@ def batched_weight_row(expert_id, pid_n, N, n_width: tl.constexpr, GATE: tl.cons
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def w8a8_block_dynamic_fp8_matmul_batched_kernel(
     A,  # (S, K) E4M3 activations (pre-quantized once by the wrapper)
     As,  # (S, K // BLOCK_SIZE_K) fp32 per-row, per-K-block activation scales
@@ -412,7 +412,7 @@ def w8a8_block_dynamic_fp8_matmul_batched_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def w8a8_block_static_fp8_matmul_batched_kernel(
     A,  # (S, K) E4M3 activations (pre-quantized against the static scale by the wrapper)
     As,  # calibrated (static) activation scale: one value, or one per expert
@@ -1110,7 +1110,7 @@ def mx_dynamic_matmul_batched_kernel(
         )
     },
 )
-@triton.jit
+@shared_memory_jit
 def mx_weight_only_matmul_batched_kernel(
     A,  # (rows, K) raw BF16/FP16 activations — NOT quantized
     B,  # (num_experts, N, K[/2]) MXFP4/NVFP4/MXFP8 weights; 2N under GATE

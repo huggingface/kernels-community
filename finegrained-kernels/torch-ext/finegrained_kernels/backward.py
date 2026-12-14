@@ -1173,7 +1173,7 @@ def _weighted_reduce_dgrad(ctx, dY, rows, top_k_index, top_k_weights, num_expert
     # and the reduce is FMA, so there is no M dimension for it to reason about. A config that
     # genuinely will not fit raises OutOfResources, which the tuner already inf-forgives.
 )
-@triton.jit
+@shared_memory_jit
 def dgrad_matmul_batched_kernel(
     A,  # (S, N) upstream gradient
     B,  # (E, N, K) quantized weights, K-contiguous — the forward orientation
