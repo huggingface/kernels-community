@@ -51,18 +51,17 @@ class DynamicConv1dBenchmark(Benchmark):
         return reference(self.x, self.static, self.dyn)
 
     def setup_decode(self):
-        # One decode step at batch 64, from a conv state of `kernel_size` inputs
-        self.x = torch.randn(64, 8 * 128, device=self.device)
-        self.state = torch.randn(64, 8 * 128, 4, device=self.device)
+        # One decode step at batch 64, from a conv state of `kernel_size` inputs with the token appended
+        self.context = torch.randn(64, 8 * 128, 5, device=self.device)
         self.static = torch.randn(4, 8 * 128, device=self.device)
-        self.dyn = torch.randn(64, 8, 4, device=self.device)
+        self.dyn = torch.randn(64, 1, 8, 4, device=self.device)
         self.layer = self.kernel.layers.dynamic_causal_conv1d_update()
 
     def benchmark_decode(self):
-        self.out = self.layer(self.x, self.state.clone(), self.static, self.dyn)
+        self.out = self.layer(self.context, self.static, self.dyn)
 
     def verify_decode(self) -> torch.Tensor:
-        # Taps newest first: the token, then the state's last columns
-        window = torch.cat([self.state, self.x[..., None]], -1)[..., -4:].flip(-1)
-        taps = self.static.T.view(8, 128, 4) + self.dyn[:, :, None, :]
-        return (window.view(64, 8, 128, 4) * taps).sum(-1).view(64, -1)
+        # Taps newest first: the token, then the inputs before it
+        window = self.context[..., -4:].flip(-1)
+        taps = self.static.T.view(8, 128, 4) + self.dyn[:, 0, :, None, :]
+        return (window.view(64, 8, 128, 4) * taps).sum(-1).view(64, 1, -1)

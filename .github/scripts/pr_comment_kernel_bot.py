@@ -1022,7 +1022,7 @@ def main(*, dry_run: bool = False):
         "security-and-build": "security audit + build",
         "build-and-stage": "build and stage",
         "merge-and-upload": "merge, build and upload",
-        "release": "release (linux + mac + windows)",
+        "release": "release (linux + mac)",
     }[command]
     kernel_tokens = [
         f"{k}[{','.join(kernel_backends[k])}]" if kernel_backends.get(k) else k

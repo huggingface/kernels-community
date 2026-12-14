@@ -12,10 +12,10 @@ from check_kernel_freshness import _github_api_request
 from run_kernels_checks import discover_kernel_dirs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".github" / "scripts"))
-from dispatch import WINDOWS_SKIP_BACKENDS, WORKFLOW_TO_BACKENDS, select_workflows  # noqa: E402
+from dispatch import select_workflows  # noqa: E402
 
 DATASET_REPO = os.getenv("KERNEL_STATUS_REPO") or "kernels-community/kernel-status"
-WORKFLOW_PLATFORM = {"build.yaml": "linux", "build-mac.yaml": "mac", "build-windows.yaml": "windows"}
+WORKFLOW_PLATFORM = {"build.yaml": "linux", "build-mac.yaml": "mac"}
 TORCH_RE = re.compile(r"^torch(\d)(\d+)-")
 STABLE_ABI_RE = re.compile(r"^torch-stable-abi(\d)(\d+)-")
 CARD = Path(__file__).with_name("kernel_status_card.md")
@@ -136,9 +136,6 @@ def kernel_facts(root: Path, name: str) -> dict:
 def current_platforms(name: str, backends: list[str]) -> list[str]:
     """Platforms a release of this kernel builds on today, mirroring dispatch.py."""
     workflows = select_workflows(name, backends, notes=[])
-    windows = WORKFLOW_TO_BACKENDS["build-windows.yaml"] - WINDOWS_SKIP_BACKENDS.get(name, set())
-    if not set(backends) & windows:
-        workflows.discard("build-windows.yaml")
     return [p for wf, p in WORKFLOW_PLATFORM.items() if wf in workflows]
 
 
