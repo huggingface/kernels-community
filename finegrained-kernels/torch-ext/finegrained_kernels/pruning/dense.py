@@ -33,14 +33,12 @@ from .shared import (
     affine_scales_stream,
     config_dim,
     config_filter,
-    exact_memory_pruner,
     FP4_STORAGE,
     fp8_dot_smem,
     k_bytes,
     mbarrier_bytes,
     shared_memory_end,
     SM10X_SCALED_MMA_MAX_N,
-    smem_pruner,
     tcgen05_dot,
     tma_operands,
     TMEM_COLUMNS,
@@ -664,18 +662,6 @@ def tensor_2d_smem(c, args):
         # Both lowering paths use four worker warps. The allocator keeps one state byte per warp.
         return shared_memory_end(size, barriers, 16) + 4
     return shared_memory_end(size, barriers, 16)
-
-
-def _tensor_2d_memory_pruner():
-    def on_empty(configs, args):
-        fallback_configs = [c for c in configs if not tensor_2d_uses_exact_smem(c, args)]
-        if fallback_configs:
-            return fallback_configs
-        raise ValueError("no dense FP8 GEMM config fits shared and tensor memory")
-
-    return exact_memory_pruner(
-        tensor_2d_smem, fp8_dot_tmem, fallback=smem_pruner(raw_a_staged=True), on_empty=on_empty
-    )
 
 
 def block_dynamic_2d_smem(c, args) -> int:

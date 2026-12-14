@@ -992,16 +992,22 @@ def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
     return is_sm10x() and m_rows >= 64 and num_warps in (4, 8)
 
 
-def exact_memory_pruner(smem, tmem=None, fallback=None, on_empty=None):
+def exact_memory_pruner(smem, tmem=None, fallback=None, smem_is_exact=None):
     """``early_config_prune`` keeping the configs whose modeled shared memory (``smem(config, args)``, bytes) fits
     the device and whose modeled tensor memory (``tmem(config, args)``, fp32 columns) fits ``TMEM_COLUMNS``, on sm_10x
-    where the models were derived; ``fallback`` (the lower-bound ``smem_pruner``) elsewhere. Use ``on_empty`` to reject
-    a grid left with no candidate that fits."""
+    where the models were derived; ``fallback`` (the lower-bound ``smem_pruner``) elsewhere. When ``smem_is_exact``
+    marks part of the grid as byte-exact, an empty result retries only candidates with approximate estimates."""
 
     def ok(c, args):
         return smem(c, args) <= sm_shared_memory_limit() and (tmem is None or tmem(c, args) <= TMEM_COLUMNS)
 
-    exact = config_filter(ok, when=lambda args: is_sm10x(), on_empty=on_empty)
+    def on_empty(configs, args):
+        approximate = [c for c in configs if not smem_is_exact(c, args)]
+        if approximate:
+            return approximate
+        raise ValueError("no GEMM config fits shared and tensor memory")
+
+    exact = config_filter(ok, when=lambda args: is_sm10x(), on_empty=on_empty if smem_is_exact is not None else None)
 
     def prune(configs, named_args, **kwargs):
         if fallback is None or is_sm10x():
