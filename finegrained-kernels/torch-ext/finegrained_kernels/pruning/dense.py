@@ -27,7 +27,6 @@ from ..compat import (
     get_accelerator_autotuning_configs,
     get_active_device_type,
     is_sm10x,
-    is_sm80,
     is_triton_greater_or_equal,
     pipeline_autotuning_configs,
     sm_count,
@@ -127,47 +126,6 @@ def block_dynamic_2d_configs():
         + pipeline_autotuning_configs(pipeline_seeds(configs), ("tile_loop", "flattened"))
         + split_k_autotuning_configs(SPLIT_K_VALUES, decode)
     )
-
-
-def full_precision_2d_configs():
-    configs = get_accelerator_autotuning_configs(
-        group_sizes_m=DENSE_GROUP_SIZES_M,
-        tune_block_nk=True,
-        warp_spec=True,
-        tune_block_m=True,
-        swap_ab=True,
-        swap_block_sizes_m=(1, 2, 4, 8, 16, 32, 64, 128),
-        k_slices=(1, 2, 4),
-        a_memory_modes=("descriptor", "pointer"),
-        b_memory_modes=("descriptor", "pointer"),
-        pre_hook=rebind_tiled_descriptors,
-    )
-    if is_sm80():
-        # Include the tutorial's shallow K tiles missing from the general grid; sm_80 TTGIR fits all four.
-        for bm, bn, bk, stages, warps in (
-            (32, 64, 32, 5, 2),
-            (64, 128, 32, 4, 4),
-            (128, 128, 32, 4, 4),
-            (128, 256, 64, 3, 8),
-        ):
-            configs.append(
-                triton.Config(
-                    {
-                        "BLOCK_SIZE_M": bm,
-                        "BLOCK_SIZE_N": bn,
-                        "BLOCK_SIZE_K": bk,
-                        "GROUP_SIZE_M": 8,
-                        "A_MEMORY_MODE": "pointer",
-                        "B_MEMORY_MODE": "pointer",
-                        "WARP_SPEC": False,
-                        "SWAP_AB": False,
-                        "K_SLICES": 1,
-                    },
-                    num_stages=stages,
-                    num_warps=warps,
-                )
-            )
-    return configs
 
 
 def tensor_2d_configs():

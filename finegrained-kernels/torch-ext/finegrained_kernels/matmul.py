@@ -180,7 +180,6 @@ from .pruning.dense import (
     fp4_act_gate_warp_spec_pruner,
     fp4_activation_unpack_pruner,
     fp8_dot_tmem,
-    full_precision_2d_configs,
     int_2d_warp_spec_pruner,
     matched_memory_modes_pruner,
     mx_2d_dot_scope_pruner,
@@ -2243,7 +2242,20 @@ def block_fp8_weight_only_matmul_2d_kernel(
 
 
 @bayesian_autotune(
-    full_precision_2d_configs(),
+    # Same 2D-swizzle loop physics as the tensor kernel — tune the tile, WS a pure perf axis
+    # The same pointer/descriptor loaders as the quantized GEMMs, without scale loads.
+    get_accelerator_autotuning_configs(
+        group_sizes_m=DENSE_GROUP_SIZES_M,
+        tune_block_nk=True,
+        warp_spec=True,
+        tune_block_m=True,
+        swap_ab=True,
+        swap_block_sizes_m=(1, 2, 4, 8, 16, 32, 64, 128),
+        k_slices=(1, 2, 4),
+        a_memory_modes=("descriptor", "pointer"),
+        b_memory_modes=("descriptor", "pointer"),
+        pre_hook=rebind_tiled_descriptors,
+    ),
     # GATE keys the gate|up arm separately (its stacked dot is 2*BN wide).
     ["N", "K", "m_bit_length", "GATE"],
     n_trials=100,
