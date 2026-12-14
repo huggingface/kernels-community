@@ -28,6 +28,7 @@ from ..compat import (
     split_k_autotuning_configs,
 )
 from ..descriptors import rebind_bd_descriptors, rebind_mx_descriptors, rebind_tiled_descriptors
+from ..mma import MMA_N_ATOM_WIDTH
 from .shared import (
     accumulator_buffers,
     affine_scales_stream,
@@ -42,6 +43,7 @@ from .shared import (
     tcgen05_dot,
     tma_operands,
     TMEM_COLUMNS,
+    token_row_stages,
     weight_only_grouped_smem,
     weight_rows,
 )
@@ -546,127 +548,232 @@ def persistent_tmem_pruner():
     return config_filter(ok, when=lambda args: is_sm10x())
 
 
-def tensor_2d_uses_exact_smem(c, args):
-    """Select the allocation formulas for contiguous, unswapped row-wise FP8."""
-    k = c.kwargs
-    bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
-    ma, mb = k["A_MEMORY_MODE"], k["B_MEMORY_MODE"]
-    pipeline, ws = k["PIPELINE"], k.get("WARP_SPEC")
-    if (
-        not is_triton_greater_or_equal("3.8")
-        or c.num_ctas != 1
-        or k.get("SWAP_AB")
-        or ma != mb
-        or ma not in ("pointer", "host_descriptor")
-        or bm not in (32, 64, 128)
-        or bn not in (32, 64, 128, 256)
-        or bk not in (64, 128, 256, 512)
-        or c.num_warps not in (2, 4, 8, 16)
-        or c.num_stages < 2
-    ):
-        return False
-    if pipeline == "k_loop" and ws and (
-        (bm == 32 and ma == "pointer") or bn == 32 or bk not in (128, 256) or c.num_warps not in (4, 8)
-    ):
-        return False
-    if pipeline != "k_loop" and (
-        pipeline not in ("tile_loop", "flattened")
-        or not ws
-        or bm != 128
-        or ma != "host_descriptor"
-        or c.num_warps not in (4, 8)
-    ):
-        return False
-    if (
-        args["A"].dtype != torch.float8_e4m3fn
-        or args["B"].dtype != torch.float8_e4m3fn
-        or args["C"].dtype not in (torch.bfloat16, torch.float32)
-        or args["As"].dtype != torch.float32
-        or args["Bs"].dtype != torch.float32
-        or (args["Bias"] is not None and (args["Bias"].dtype != torch.bfloat16 or args["stride_bias_n"] != 1))
-        or args.get("PreAct") is not None
-        or args.get("SIMULATE_UNFUSED")
-        or args.get("ACT_FN") != "silu"
-        or args.get("SWIGLU_ALPHA") is not None
-        or args.get("SWIGLU_LIMIT") is not None
-    ):
-        return False
-    # An unaligned base pointer changes which operand loads Triton can pipeline.
-    if any(args[name].data_ptr() % 16 for name in ("A", "B", "As", "Bs", "C")):
-        return False
-    if any(args[axis] % 16 for axis in "MNK") or any(
-        args[name] != stride
-        for name, stride in (
-            ("stride_a_m", args["K"]),
-            ("stride_a_k", 1),
-            ("stride_b_n", args["K"]),
-            ("stride_b_k", 1),
-            ("stride_c_m", args["C"].shape[-1]),
-            ("stride_c_n", 1),
-            ("stride_as_m", 1),
-            ("stride_bs_n", 1),
+def _tensor_2d_streams_weight(args):
+    # Triton specializes pointer alignment at 16 B. A single unaligned row in
+    # either contiguous orientation prevents the asynchronous weight ring.
+    b = args["B"]
+    return b.data_ptr() % 16 == 0 and max(b.stride()) % 16 == 0
+
+
+def _tensor_2d_streams_activation(args):
+    return args["A"].data_ptr() % 16 == 0 and args["stride_a_m"] % 16 == 0
+
+
+def tensor_2d_warp_spec_pruner():
+    """B200/Triton 3.7.1 fails 16-warp WS with an aligned swapped or unaligned unswapped weight load."""
+
+    def ok(c, args):
+        k = c.kwargs
+        return (
+            not k.get("WARP_SPEC") or c.num_warps != 16
+            or k["B_MEMORY_MODE"] != "pointer" or bool(k["SWAP_AB"]) != _tensor_2d_streams_weight(args)
         )
-    ):
-        return False
-    return True
+
+    return config_filter(ok, when=lambda args: is_sm10x() and not is_triton_greater_or_equal("3.8"))
+
+
+def _tensor_2d_pointer_handoff(c, tile_rows, bk):
+    """Before Triton 3.8, the specialized pointer loop partitions the MMA and staging work."""
+    if c.kwargs.get("WARP_SPEC") and not is_triton_greater_or_equal("3.8"):
+        worker_warps = 8 if c.num_warps == 8 and tile_rows * bk >= 8192 else 4
+        return (16, 8, 8), worker_warps
+    return (16,), 0
+
+
+def _tensor_2d_swap_allocation(c, args, rows, bk):
+    """The swapped dot stages a padded token and pipelines the weight tile."""
+    warps, stages = c.num_warps, c.num_stages
+    tcgen = tcgen05_dot(rows, warps)
+    token_stages = token_row_stages(bk, warps, stages) if _tensor_2d_streams_activation(args) else 0
+    wide_k = bk > warps * MMA_N_ATOM_WIDTH
+    # Triton 3.9's warp MMA promotes the wide-K padded operand to FP16.
+    has_new_layout = is_triton_greater_or_equal("3.9")
+    padded_token = MMA_N_ATOM_WIDTH * bk * (2 if has_new_layout and wide_k and not tcgen else 1)
+    weight_tile = rows * bk
+    stream_weight = _tensor_2d_streams_weight(args)
+    if has_new_layout and not tcgen and c.kwargs["WARP_SPEC"] and token_stages and stream_weight:
+        # The loop with the FP16 conversion is left unpipelined. Its two tiles reuse the same allocation.
+        rings = (padded_token, weight_tile)
+        return rings, (), max(rings)
+    if stream_weight:
+        weight_stages = stages if tcgen else stages - 1
+        weights = (weight_stages * weight_tile,)
+    else:
+        # An SSA weight tile is staged once per live MMA operand, overlapping
+        # the padded token allocation for the synchronous warp MMA.
+        weights = (weight_tile, weight_tile) if tcgen else (weight_tile,)
+    barriers, worker_bytes = _tensor_2d_pointer_handoff(c, rows, bk) if tcgen else ((), 0)
+    tokens = (padded_token, padded_token) if worker_bytes else (padded_token,)
+    rings = (*tokens, *weights)
+    if token_stages:
+        rings += (token_stages * bk,)
+    # Before 3.9 the lane exchange before padding uses a separate row when K spans
+    # multiple atoms and there is no streamed token allocation to reuse.
+    narrow_handoff = worker_bytes and bk == warps * MMA_N_ATOM_WIDTH and rows == 64
+    scratch = bk if not has_new_layout and tcgen and (wide_k or narrow_handoff) and not token_stages else 0
+    size = sum(rings) if stream_weight or tcgen else max(padded_token, weight_tile) + token_stages * bk
+    return rings, barriers, shared_memory_end(size + scratch, barriers, 16) + worker_bytes
 
 
 def tensor_2d_buffers(c, args):
-    """Byte sizes of the two operand rings and the individual mbarrier arrays."""
+    """Byte sizes of the operand tiles and the individual mbarrier arrays."""
     k = c.kwargs
     stages = c.num_stages
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    rows = weight_rows(args, bn)
+    if k.get("SWAP_AB"):
+        rings, barriers, _ = _tensor_2d_swap_allocation(c, args, rows, bk)
+        return rings, barriers
     tcgen = tcgen05_dot(bm, c.num_warps)
     ws = k.get("WARP_SPEC")
+    tma = k["A_MEMORY_MODE"] == "host_descriptor"
+    stream_act = tma or _tensor_2d_streams_activation(args)
+    stream_weight = tma or _tensor_2d_streams_weight(args)
+    if ws and not tma and c.num_warps == 16 and stream_act and stream_weight:
+        return (bm * bk, rows * bk), ()
     # Below the tcgen05 M atom, mma.sync overlaps only the next stages' transfers.
-    sets = stages if tcgen or ws else stages - 1
-    ring = (sets * bm * bk, sets * weight_rows(args, bn) * bk)
+    sets = stages if tcgen or (ws and stream_act and stream_weight) else stages - 1
+    a_tile, b_tile = bm * bk, rows * bk
+    # Unaligned pointer loads feed individual shared tiles instead of cp.async rings.
+    single_tiles = 2 if tcgen else 1
+    a_buffers = (sets * a_tile,) if stream_act else (a_tile,) * single_tiles
+    b_buffers = (sets * b_tile,) if stream_weight else (b_tile,) * single_tiles
+    ring = a_buffers + b_buffers
     if k["PIPELINE"] != "k_loop":
         # Two operand-ring barrier arrays and two barriers for each of the two accumulator slots.
         return ring, (8 * sets, 8 * sets, 16, 16)
-    if k["A_MEMORY_MODE"] == "pointer":
-        return ring, (16,) if tcgen else ()
+    if not tma:
+        barriers, _ = _tensor_2d_pointer_handoff(c, max(bm, rows), bk) if tcgen else ((), 0)
+        return ring, barriers
     if not tcgen:
         return ring, (8 * sets,) * (4 if ws else 2)
     return ring, (8 * sets, 8 * sets, 8, 8) if ws else (8 * sets, 16)
 
 
+def _tensor_2d_scalar_store_scratch(c, args, bm, cols):
+    """A strided output loses vectorized conversion and shares fewer register bits."""
+    warps = c.num_warps
+    width = args["C"].element_size()
+    rows = bm
+    if warps == 2:
+        # Each warp's accumulator carries its own K-complete tile. Wide N tiles
+        # reuse the conversion storage for each group of output columns.
+        if bm > 64 or cols > 32:
+            rows //= 2
+        cols = min(cols, 64)
+    elif warps == 4 and bm == 128 and cols == 256:
+        rows //= 2
+    elif warps == 16 and width == 4:
+        if args.get("GATE") and cols >= 128:
+            rows //= 2
+        elif cols == 256:
+            rows = min(rows, 64)
+    return rows * cols * width
+
+
 def tensor_2d_smem(c, args):
-    if not tensor_2d_uses_exact_smem(c, args):
-        return fp8_dot_smem(c, args)
+    k = c.kwargs
+    if k.get("SWAP_AB"):
+        _, _, size = _tensor_2d_swap_allocation(c, args, weight_rows(args, k["BLOCK_SIZE_N"]), k["BLOCK_SIZE_K"])
+        return size
 
     rings, barriers = tensor_2d_buffers(c, args)
     size = sum(rings)
-    k = c.kwargs
+    bm, bn = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_N"]
+    gated = args.get("GATE")
+    full_width_store = gated and (args.get("ACT_FN") is None or args.get("PreAct") is not None)
+    store_cols = 2 * bn if full_width_store else bn
+    scalar_store = args["stride_c_m"] % 16 != 0
+    store_scratch = _tensor_2d_scalar_store_scratch(c, args, bm, store_cols) if scalar_store else 0
     if k["PIPELINE"] != "k_loop":
         # The output tile loop overlaps the next dot with the store layout conversion. For the
         # narrow BF16 tile with eight warps the conversion stages the full tile. Other store
         # layouts reuse a quarter-tile buffer between conversion iterations.
-        bm, bn = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_N"]
         out = args["C"]
-        tile = bm * bn * out.element_size()
-        scratch = tile if bn == 32 and c.num_warps == 8 and out.dtype == torch.bfloat16 else tile // 4
+        tile = bm * store_cols * out.element_size()
+        scratch = store_scratch if scalar_store else tile // 4
+        half_store = out.element_size() == 2 and args.get("ACT_FN") is not None
+        if not scalar_store and bn == 32 and c.num_warps == 8 and half_store:
+            scratch = max(scratch, bm * bn * out.element_size())
         # The warp-specialize captures reuse scratch. Four worker warps leave a state byte each.
         return shared_memory_end(size + scratch, barriers, 16) + 4
 
-    # Shared mbarrier memdescs start at 16-byte boundaries. A single tile's epilogue can reuse the operand rings.
-    if k["A_MEMORY_MODE"] == "host_descriptor" and k.get("WARP_SPEC"):
-        # ttg.warp_specialize captures two rank-3 shared memdescs, two TMA descriptors and
-        # three i32 loop values. A shared memdesc is an 8-byte base and a 4-byte offset per axis.
-        captures = 2 * (8 + 3 * 4) + 2 * 8 + 3 * 4
-        if k["BLOCK_SIZE_M"] < 64:
-            captures += 4 * (8 + 2 * 4)  # ready and empty mbarrier memdescs for each input
+    stream_act = _tensor_2d_streams_activation(args)
+    stream_weight = _tensor_2d_streams_weight(args)
+    neither_streams = not (stream_act or stream_weight)
+    ws = k.get("WARP_SPEC")
+    tma = k["A_MEMORY_MODE"] == "host_descriptor"
+    worker_bytes = 0
+    if tma and ws:
+        # Two rank-3 rings, two TMA descriptors and three i32 loop values.
+        size += 2 * (8 + 3 * 4) + 2 * 8 + 3 * 4
+        if tcgen05_dot(bm, c.num_warps):
+            size += 3 * (8 + 2 * 4) + 8  # two ring barriers, the MMA barrier, and the TMEM handle
         else:
-            captures += 3 * (8 + 2 * 4) + 8  # two ring barriers, one MMA barrier and the TMEM handle
-        size += captures
-        # Both lowering paths use four worker warps. The allocator keeps one state byte per warp.
-        return shared_memory_end(size, barriers, 16) + 4
-    return shared_memory_end(size, barriers, 16)
+            size += 4 * (8 + 2 * 4)  # ready and empty barrier arrays for both rings
+        worker_bytes = 4
+        if is_triton_greater_or_equal("3.9"):
+            # The allocator places the live WS barriers after both conversion scratch and captures.
+            size = max(size, store_scratch)
+    elif not tma and tcgen05_dot(bm, c.num_warps):
+        _, worker_bytes = _tensor_2d_pointer_handoff(c, max(bm, weight_rows(args, bn)), k["BLOCK_SIZE_K"])
+    staged = shared_memory_end(size, barriers, 16)
+
+    if c.num_warps == 16:
+        # The store reuses the operand allocations. Under WS the two unpipelined
+        # operand tiles share a slot as well.
+        if scalar_store:
+            scratch = store_scratch
+        elif args["C"].dtype == torch.float32:
+            # The gate split makes the source and store agree on more row registers.
+            if gated and not full_width_store:
+                scratch = min(64, bm * 32 // bn) * bn * 4
+            else:
+                # Wide stores serialize the transfer over the common row register bits.
+                scratch_rows = bm
+                if store_cols == 256:
+                    scratch_rows = 32
+                elif store_cols > 256:
+                    scratch_rows = bm // 4
+                scratch = scratch_rows * store_cols * 4
+        else:
+            # At K=64, equal operand heights can leave the 16-bit store needing both tiles' bytes.
+            scratch = size if k["BLOCK_SIZE_K"] == 64 and store_cols >= 64 and rings[0] == rings[1] else 0
+        slots_reused = not tma and (neither_streams or (ws and stream_act and stream_weight))
+        return max(max(rings) if slots_reused else staged, scratch) + worker_bytes
+
+    if not tma and c.num_warps == 2 and neither_streams:
+        staged = max(rings)
+    return max(staged, store_scratch) + worker_bytes
 
 
 def block_dynamic_2d_smem(c, args) -> int:
-    """``w8a8_block_dynamic_fp8_matmul_kernel``: ``fp8_dot_smem`` with the extra warp-specialized pointer set.
-    Measured fit verdicts: 3980 compiled configs over 5 launches (DSV3 shapes, gate|up, UE8M0), none mispredicted."""
+    """Shared allocations for the block-scaled FP8 dot."""
+    k = c.kwargs
+    if (
+        is_triton_greater_or_equal("3.8")
+        and k.get("WARP_SPEC")
+        and k.get("PIPELINE", "k_loop") == "k_loop"
+        and all(tma_operands(c))
+        and args["As"].dtype == torch.float32
+        and args["block_n"] == 128
+    ):
+        bm, rows = k["BLOCK_SIZE_M"], weight_rows(args, k["BLOCK_SIZE_N"])
+        stages = c.num_stages
+        rings = stages * (bm + rows) * args["block_k"]
+        barrier_tile = 8 * stages
+        tcgen = tcgen05_dot(bm, c.num_warps)
+        # The warp MMA needs both ready and empty barriers for each load. With tcgen05,
+        # two barriers protect the accumulator while the transfers use their own rings.
+        barriers = (barrier_tile, barrier_tile, 16, 16) if tcgen else (barrier_tile,) * 4
+        captures = 2 * (8 + 3 * 4) + 4 * (8 + 2 * 4) + 2 * 8 + 3 * 4
+        # Gate/up column scales are converted to the accumulator layout inside the
+        # loop. Common column bits stay in registers and need no exchange.
+        scale_scratch = 0
+        if args.get("GATE") and (rows > 128 or c.num_warps == 4):
+            scale_rows = rows // 2 if bm == 128 and c.num_warps == 4 and rows > 128 else rows
+            scale_scratch = scale_rows * args["Bs"].element_size()
+        return shared_memory_end(rings + max(captures, scale_scratch), barriers, 16) + 4
     return fp8_dot_smem(c, args, pointer_ws_extra_set=True)
 
 

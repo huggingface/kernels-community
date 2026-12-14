@@ -40,10 +40,15 @@ def capture_launch(kernel, op, *args, **kwargs):
     return launch
 
 
-def tensor_launch(gate, with_bias, dtype, *, m=256, n=1024, k=2048):
+def tensor_launch(gate, with_bias, dtype, *, m=256, n=1024, k=2048, weight_layout="row_major", row_padding=0):
     rows = n * (2 if gate else 1)
-    a = torch.empty((m, k), device="cuda", dtype=torch.float8_e4m3fn)
-    b = torch.empty((rows, k), device="cuda", dtype=torch.float8_e4m3fn)
+    a = torch.empty((math.ceil(m / 128) * 128, k + row_padding), device="cuda", dtype=torch.float8_e4m3fn)[:m, :k]
+    if weight_layout == "transposed":
+        b = torch.empty((k, rows), device="cuda", dtype=torch.float8_e4m3fn).T
+    elif weight_layout == "offset":
+        b = torch.empty(rows * k + 1, device="cuda", dtype=torch.float8_e4m3fn)[1:].view(rows, k)
+    else:
+        b = torch.empty((rows, k), device="cuda", dtype=torch.float8_e4m3fn)
     a_scale = torch.ones(m, device="cuda")
     b_scale = torch.ones((rows, 1), device="cuda")
     bias = torch.zeros(rows, device="cuda", dtype=torch.bfloat16) if with_bias else None
@@ -71,13 +76,18 @@ def compile_config(kernel, config, launch):
 def measure_tensor_shared(config, launch):
     compiled = compile_config(tensor_kernel, config, launch)
     rings, barriers = dense.tensor_2d_buffers(config, launch)
-    expected = Counter([("f8E4M3FN", size) for size in rings] + [("i64", size) for size in barriers])
+    assert_shared_allocations(compiled, config, rings, barriers)
+    return compiled.metadata.shared
+
+
+def assert_shared_allocations(compiled, config, rings, barriers):
+    expected = Counter([("operand", size) for size in rings] + [("barrier", size) for size in barriers])
     actual = Counter()
     for op in re.findall(r"ttg\.local_alloc[^\n]*", compiled.asm["ttgir"]):
         match = re.search(r"-> !ttg\.memdesc<((?:\d+x)+)(\w+),", op)
         assert match is not None, op
         shape, dtype = match.groups()
-        width = {"f8E4M3FN": 1, "i64": 8}[dtype]
-        actual[dtype, math.prod(map(int, shape.rstrip("x").split("x"))) * width] += 1
+        width = {"f8E4M3FN": 1, "f16": 2, "bf16": 2, "i64": 8}[dtype]
+        kind = "barrier" if dtype == "i64" else "operand"
+        actual[kind, math.prod(map(int, shape.rstrip("x").split("x"))) * width] += 1
     assert actual == expected, f"{config}: TTGIR {actual} != modeled {expected}"
-    return compiled.metadata.shared

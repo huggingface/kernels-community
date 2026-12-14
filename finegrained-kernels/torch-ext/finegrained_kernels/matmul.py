@@ -196,7 +196,7 @@ from .pruning.dense import (
     swap_decode_scope_pruner,
     tensor_2d_configs,
     tensor_2d_smem as _tensor_2d_smem,
-    tensor_2d_uses_exact_smem as _tensor_2d_uses_exact_smem,
+    tensor_2d_warp_spec_pruner as _tensor_2d_warp_spec_pruner,
     weight_only_2d_smem,
 )
 
@@ -614,11 +614,11 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
             swap_decode_scope_pruner(),
             native_mma_m_pruner(),
             descriptor_support_pruner(),
+            _tensor_2d_warp_spec_pruner(),
             exact_memory_pruner(
                 _tensor_2d_smem,
                 fp8_dot_tmem,
                 fallback=smem_pruner(raw_a_staged=True),
-                smem_is_exact=_tensor_2d_uses_exact_smem,
             ),
         )
     },
@@ -2769,7 +2769,7 @@ def w8a8_tensor_dynamic_fp8_matmul(
 
     C = A.new_empty(A.shape[:-1] + (gate_out_cols(N, gate, act_fn),), dtype=output_dtype)
     # placeholder boxes, re-bound per tuned config by rebind_tiled_descriptors
-    a_descriptor = TensorDescriptor(qA, [a_rows, K], [K, 1], [1, 16])
+    a_descriptor = TensorDescriptor(qA, [a_rows, K], list(qA.stride()), [1, 16]) if can_back_descriptor(qA) else None
     b_descriptor = weight_descriptor(B, [1, 16])
 
     pre_act = pre_activation_buffer(M, N, C, save_pre_activation and gate and act_fn is not None)

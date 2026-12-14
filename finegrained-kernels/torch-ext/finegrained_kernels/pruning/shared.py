@@ -992,22 +992,18 @@ def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
     return is_sm10x() and m_rows >= 64 and num_warps in (4, 8)
 
 
-def exact_memory_pruner(smem, tmem=None, fallback=None, smem_is_exact=None):
+def exact_memory_pruner(smem, tmem=None, fallback=None):
     """``early_config_prune`` keeping the configs whose modeled shared memory (``smem(config, args)``, bytes) fits
     the device and whose modeled tensor memory (``tmem(config, args)``, fp32 columns) fits ``TMEM_COLUMNS``, on sm_10x
-    where the models were derived; ``fallback`` (the lower-bound ``smem_pruner``) elsewhere. When ``smem_is_exact``
-    marks part of the grid as byte-exact, an empty result retries only candidates with approximate estimates."""
+    where the models were derived; ``fallback`` elsewhere."""
 
     def ok(c, args):
         return smem(c, args) <= sm_shared_memory_limit() and (tmem is None or tmem(c, args) <= TMEM_COLUMNS)
 
     def on_empty(configs, args):
-        approximate = [c for c in configs if not smem_is_exact(c, args)]
-        if approximate:
-            return approximate
         raise ValueError("no GEMM config fits shared and tensor memory")
 
-    exact = config_filter(ok, when=lambda args: is_sm10x(), on_empty=on_empty if smem_is_exact is not None else None)
+    exact = config_filter(ok, when=lambda args: is_sm10x(), on_empty=on_empty)
 
     def prune(configs, named_args, **kwargs):
         if fallback is None or is_sm10x():
@@ -1021,6 +1017,11 @@ def k_bytes(t, bk: int) -> int:
     """Bytes one row of a ``bk``-wide K tile of ``t`` takes in shared memory: packed FP4 (int8/uint8 storage) holds
     two values per byte, everything else its element size."""
     return bk // 2 if t.dtype in FP4_STORAGE else bk * t.element_size()
+
+
+def token_row_stages(row_bytes: int, num_warps: int, stages: int) -> int:
+    """The contiguous token row can be copied asynchronously at four bytes per thread."""
+    return stages - 1 if row_bytes >= 4 * 32 * num_warps else 0
 
 
 def weight_rows(args, bn: int) -> int:
@@ -1074,7 +1075,7 @@ def weight_only_grouped_tmem(c, args) -> int:
 
 
 def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
-    """The FP8 ``tl.dot`` K loops (per-tensor / row-wise 2D and grouped, block-dynamic 2D). Buffered sets: the weight
+    """The FP8 ``tl.dot`` K loops (per-tensor / row-wise grouped and block-dynamic 2D). Buffered sets: the weight
     tile ``num_stages`` deep on tcgen05, else ``num_stages - 1``; A the same when FP8, ``num_stages - 1`` when a raw
     bf16 tile the loop quantizes. A 16-warp specialized pointer loop is not pipelined: one FP8 A tile, plus one weight
     tile only beside an FP8 A. ``pointer_ws_extra_set``: a tcgen05 warp-specialized pointer/pointer loop holds
@@ -1088,10 +1089,22 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
     a_es = args["A"].element_size()
     ws = k.get("WARP_SPEC")
     tma_a, tma_b = tma_operands(c)
-    tc = tcgen05_dot(bm, c.num_warps)
+    swap = k.get("SWAP_AB")
+    tc = tcgen05_dot(rows if swap else bm, c.num_warps)
     native_scaled = tc and bm >= 128 and getattr(args.get("As"), "dtype", None) == torch.uint8
     b_sets = stages if tc and not native_scaled else stages - 1
     a_sets = b_sets if a_es == 1 else stages - 1
+
+    if not pointer_ws_extra_set and not ws:
+        buffers = a_sets * bm * bk * a_es + b_sets * rows * bk
+        if tc:
+            # A tcgen05 loop combines the descriptor copies' ready barriers.
+            # The swapped raw-A dot also retains a separate quantized operand.
+            barriers = (8 * b_sets, 16) if tma_a or tma_b else (16,)
+            quantized = bm * bk if swap and a_es > 1 else 0
+            return shared_memory_end(buffers + quantized, barriers, 16)
+        barriers = (8 * b_sets,) * (tma_a + tma_b)
+        return shared_memory_end(buffers, barriers, 16)
 
     if ws and not tc and not (tma_a or tma_b):
         a_sets, b_sets = 1, (1 if a_es == 1 else 0)

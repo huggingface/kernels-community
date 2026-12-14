@@ -25,8 +25,10 @@ from .shared import (
     config_filter,
     FP4_STORAGE,
     k_bytes,
+    shared_memory_end,
     tcgen05_dot,
     tma_operands,
+    token_row_stages,
     weight_rows,
 )
 
@@ -157,17 +159,41 @@ def single_row_tile_pruner():
     return config_filter(ok, when=lambda args: is_sm10x())
 
 
-def tensor_batched_smem(c, args) -> int:
-    """``w8a8_tensor_dynamic_fp8_matmul_batched_kernel`` (one token row per program): the weight tile, buffered
-    ``num_stages`` deep when the swapped dot (weight rows on M) runs on tcgen05, else ``num_stages - 1``; the token row
-    at its launch width (a raw bf16 row on the calibrated arm), ``num_stages - 1`` deep; and the swapped dot's 16-row
-    FP8 operand. Measured fit verdicts: 9120 compiled configs over 8 launches, none mispredicted."""
+def tensor_batched_buffers(c, args):
+    """Operand tiles, barriers, and layout conversion scratch for the per-expert FP8 dot."""
     k = c.kwargs
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
-    bk, stages = k["BLOCK_SIZE_K"], c.num_stages
+    bk, stages, warps = k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
     swap = k.get("SWAP_AB")
-    weight_sets = stages if swap and tcgen05_dot(rows, c.num_warps) else stages - 1
-    return weight_sets * rows * bk + (stages - 1) * bk * args["A"].element_size() + (16 * bk if swap else 0)
+    tcgen = swap and tcgen05_dot(rows, warps)
+    weight_stages = stages if tcgen else stages - 1
+    row_bytes = bk * args["A"].element_size()
+    raw_token = row_bytes != bk
+    token_stages = token_row_stages(row_bytes, warps, stages)
+    tiles = (weight_stages * rows * bk,)
+    if token_stages:
+        tiles += (token_stages * row_bytes,)
+    scratch = 0
+    if swap:
+        tiles += (MMA_N_ATOM_WIDTH * bk,)
+        # Quantization or a synchronous token load leaves a row for the lane exchange before padding.
+        if tcgen and bk > MMA_N_ATOM_WIDTH * warps and (raw_token or not token_stages):
+            scratch = bk
+    elif raw_token:
+        # A full warp's K tile converts through FP16 before the warp MMA.
+        tiles += (row_bytes if bk >= 32 * warps else bk,)
+    elif not token_stages:
+        tiles += (bk,)
+    _, tma_b = tma_operands(c)
+    barriers = (8 * weight_stages,) if tma_b else ()
+    if tcgen:
+        barriers += (16,)
+    return tiles, barriers, scratch
+
+
+def tensor_batched_smem(c, args) -> int:
+    tiles, barriers, scratch = tensor_batched_buffers(c, args)
+    return shared_memory_end(sum(tiles) + scratch, barriers, 16)
 
 
 def mx_batched_smem(c, args) -> int:

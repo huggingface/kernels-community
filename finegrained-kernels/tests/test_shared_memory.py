@@ -1,4 +1,4 @@
-"""Check the shared-memory model against compiled dense FP8 kernels."""
+"""Check the shared-memory models against compiled GEMMs."""
 
 from concurrent.futures import ThreadPoolExecutor
 from itertools import repeat
@@ -9,6 +9,7 @@ import torch
 
 from shared_memory import (
     EPILOGUES,
+    assert_shared_allocations,
     capture_launch,
     compile_config,
     configs_without_shared_memory_pruning,
@@ -37,10 +38,7 @@ from utils import WEIGHTS, internals
 @pytest.mark.parametrize("epilogue", EPILOGUES)
 def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
     launch = tensor_launch(*epilogue)
-    configs = [
-        config for config in configs_without_shared_memory_pruning(tensor_kernel, launch)
-        if dense.tensor_2d_uses_exact_smem(config, launch)
-    ]
+    configs = configs_without_shared_memory_pruning(tensor_kernel, launch)
     plain_k_loop = [config for config in configs if not config.kwargs["WARP_SPEC"]]
     assert {config.num_warps for config in plain_k_loop} == {2, 4, 8, 16}
     assert {config.kwargs["BLOCK_SIZE_N"] for config in plain_k_loop} == {32, 64, 128, 256}
@@ -50,7 +48,24 @@ def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
         allocations = executor.map(measure_tensor_shared, configs, repeat(launch))
         for config, compiled in zip(configs, allocations, strict=True):
             predicted = dense.tensor_2d_smem(config, launch)
-            assert predicted == compiled, (config, predicted, compiled)
+            assert predicted == compiled, (str(config), predicted, compiled)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="swapped FP8 allocation models require Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("m", (1, 16))
+@pytest.mark.parametrize("gate", (False, True))
+def test_tensor_2d_swapped_shared_matches_compiled_kernel(m, gate):
+    launch = tensor_launch(gate, False, torch.bfloat16, m=m)
+    configs = [c for c in configs_without_shared_memory_pruning(tensor_kernel, launch) if c.kwargs["SWAP_AB"]]
+    assert configs
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        for config, compiled in zip(configs, executor.map(measure_tensor_shared, configs, repeat(launch)), strict=True):
+            predicted = dense.tensor_2d_smem(config, launch)
+            assert predicted == compiled, (str(config), predicted, compiled)
 
 
 @pytest.mark.slow
@@ -59,13 +74,12 @@ def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
     reason="dense FP8 allocation model requires Triton 3.8+ on sm_10x",
 )
 @pytest.mark.parametrize("epilogue", ((False, False, torch.bfloat16), (True, True, torch.float32)))
-def test_tensor_2d_fallback_fit_matches_compiled_kernel(epilogue):
-    launch = tensor_launch(*epilogue, m=272)
+@pytest.mark.parametrize("weight_layout", ("row_major", "offset", "transposed"))
+def test_tensor_2d_pruning_matches_compiled_limit(epilogue, weight_layout):
+    launch = tensor_launch(*epilogue, m=272, weight_layout=weight_layout)
     limit = shared.sm_shared_memory_limit()
     nearest = {}
     for config in configs_without_shared_memory_pruning(tensor_kernel, launch):
-        if dense.tensor_2d_uses_exact_smem(config, launch):
-            continue
         meta = config.kwargs
         predicted = dense.tensor_2d_smem(config, launch)
         # Preserve distinct operand, pipeline, warp, and small/large MMA paths.
@@ -78,9 +92,134 @@ def test_tensor_2d_fallback_fit_matches_compiled_kernel(epilogue):
         if key not in nearest or distance < nearest[key][0]:
             nearest[key] = distance, predicted, config
     assert nearest
-    for _, predicted, config in nearest.values():
-        compiled = compile_config(tensor_kernel, config, launch).metadata.shared
-        assert (predicted <= limit) == (compiled <= limit), (config, predicted, compiled)
+    kept = {repr(c) for c in tensor_kernel.early_config_prune(tensor_kernel.configs, launch)}
+    candidates = [config for _, _, config in nearest.values()]
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        allocations = executor.map(measure_tensor_shared, candidates, repeat(launch))
+        for config, compiled in zip(candidates, allocations, strict=True):
+            predicted = dense.tensor_2d_smem(config, launch)
+            assert predicted == compiled, (str(config), predicted, compiled)
+            assert (repr(config) in kept) == (compiled <= limit), str(config)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="dense FP8 allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("row_padding", (1, 16))
+def test_tensor_2d_strided_shared_matches_compiled_kernel(row_padding):
+    launch = tensor_launch(False, True, torch.float32, m=33, n=1025, k=1024, row_padding=row_padding)
+    assert launch["stride_a_m"] == 1024 + row_padding
+    assert (launch["ADescriptor"] is not None) == (row_padding == 16)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(tensor_kernel, launch)
+        if c.num_stages in (2, 5) and c.kwargs["BLOCK_SIZE_N"] in (64, 256)
+        and c.kwargs["BLOCK_SIZE_K"] == 64
+    ]
+    assert configs
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        for config, compiled in zip(configs, executor.map(measure_tensor_shared, configs, repeat(launch)), strict=True):
+            predicted = dense.tensor_2d_smem(config, launch)
+            assert predicted == compiled, (str(config), predicted, compiled)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="batched FP8 allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("dtype", (torch.float8_e4m3fn, torch.bfloat16))
+@pytest.mark.parametrize("gate", (False, True))
+def test_tensor_batched_shared_matches_compiled_kernel(dtype, gate):
+    experts, m, n, k = 4, 32, 256, 512
+    rows = n * (1 + gate)
+    a = torch.empty((m, k), device="cuda", dtype=dtype)
+    b = torch.empty((experts, rows, k), device="cuda", dtype=torch.float8_e4m3fn)
+    a_scale = torch.ones(m if dtype == torch.float8_e4m3fn else experts, device="cuda")
+    b_scale = torch.ones((experts, rows, 1), device="cuda")
+    ids = torch.arange(m, device="cuda", dtype=torch.int32) % experts
+    kernel = internals.batched.w8a8_tensor_dynamic_fp8_matmul_batched_kernel
+    launch = capture_launch(
+        kernel, internals.batched.w8a8_tensor_dynamic_fp8_matmul_batched,
+        a, b, a_scale, b_scale, ids, gate=gate,
+    )
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.num_stages in (2, 6) and c.kwargs["BLOCK_SIZE_N"] in (32, 256)
+    ]
+    assert {c.kwargs["SWAP_AB"] for c in configs} == {False, True}
+    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    limit = shared.sm_shared_memory_limit()
+
+    def compile_shared(config):
+        compiled = compile_config(kernel, config, launch)
+        rings, barriers, _ = internals.pruning.batched.tensor_batched_buffers(config, launch)
+        assert_shared_allocations(compiled, config, rings, barriers)
+        return compiled.metadata.shared
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        for config, compiled in zip(configs, executor.map(compile_shared, configs), strict=True):
+            predicted = internals.pruning.batched.tensor_batched_smem(config, launch)
+            assert predicted == compiled, (config, predicted, compiled)
+            assert (repr(config) in kept) == (compiled <= limit), config
+
+
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="grouped FP8 tcgen05 allocation model requires Triton 3.8+",
+)
+@pytest.mark.parametrize("static", (False, True))
+def test_tensor_grouped_swapped_shared_matches_compiled_kernel(static):
+    problem = Problem(weights="fp8_tensor", static=static, S=64, N=1024, K=1024)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["SWAP_AB"] and c.kwargs["BLOCK_SIZE_M"] == 32 and c.kwargs["BLOCK_SIZE_N"] == 128
+    ]
+    assert configs
+    for config in configs:
+        compiled = compile_config(kernel, config, launch)
+        predicted = shared.fp8_dot_smem(config, launch)
+        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+
+
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.9")),
+    reason="narrow warp-specialized block FP8 tiles require Triton 3.9+ on sm_10x",
+)
+def test_block_fp8_tma_shared_matches_compiled_kernel():
+    problem = Problem(weights="fp8_128x128", gate=True, bias=True, S=64, N=1024, K=1024)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.matmul.w8a8_block_dynamic_fp8_matmul_kernel
+    launch = capture_launch(kernel, _op, problem, "matmul", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs.get("PIPELINE", "k_loop") == "k_loop" and c.kwargs["WARP_SPEC"]
+        and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+        and c.kwargs["BLOCK_SIZE_M"] == 32 and c.kwargs["BLOCK_SIZE_N"] == 256 and c.num_warps == 4
+    ]
+    assert configs
+    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    oversized = []
+    for c in configs:
+        compiled = compile_config(kernel, c, launch)
+        stages = c.num_stages
+        k = launch["block_k"]
+        assert_shared_allocations(compiled, c, (stages * 32 * k, stages * 512 * k), (8 * stages,) * 4)
+        predicted = dense.block_dynamic_2d_smem(c, launch)
+        assert predicted == compiled.metadata.shared, (str(c), predicted, compiled.metadata.shared)
+        fit = predicted <= shared.sm_shared_memory_limit()
+        assert (repr(c) in kept) == fit, str(c)
+        if not fit:
+            oversized.append(c)
+    assert 0 < len(oversized) < len(configs)
+    with pytest.raises(ValueError, match="no GEMM config fits shared and tensor memory"):
+        kernel.early_config_prune(oversized, launch)
 
 
 @pytest.mark.skipif(
