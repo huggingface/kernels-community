@@ -185,11 +185,10 @@ def test_incremental_default_gpu_archs(monkeypatch, capsys, tmp_path, kernel_bui
     assert sizing(entries["rocm"]) == (1, 14, 14)
 
 
-def test_incremental_gpu_archs_floor(tmp_path, kernel_builder):
-    build_toml = tmp_path / "build.toml"
-    build_toml.write_text('[kernel.a]\nlanguage = "cpp-cuda"\ncuda-capabilities = []\n')
-    assert gbm.count_gpu_archs(build_toml, kernel_builder, "cuda") == 1
-    assert gbm.count_gpu_archs(build_toml, kernel_builder, "rocm") == 1
+def test_incremental_gpu_archs_floor(kernel_builder):
+    kernels = [{"language": "cpp-cuda", "cuda-capabilities": []}]
+    assert gbm.count_gpu_archs(kernels, kernel_builder, "cuda") == 1
+    assert gbm.count_gpu_archs(kernels, kernel_builder, "rocm") == 1
 
 
 def test_non_incremental_matrix_is_unchanged(monkeypatch, capsys, tmp_path):

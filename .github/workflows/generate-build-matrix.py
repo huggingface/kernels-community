@@ -115,28 +115,20 @@ def resolve_concurrency(kernel_overrides: dict, backend: str, arch: str) -> dict
     }
 
 
-def count_gpu_archs(build_toml: str, kernel_builder: str, backend: str) -> int:
+def count_gpu_archs(kernels: list, kernel_builder: str, backend: str) -> int:
     key = GPU_ARCH_KEYS[backend]
-    defaults = Path(
-        kernel_builder, "kernel-builder", "src", f"{backend}_supported_archs.json"
-    )
-    with open(build_toml, "rb") as f:
-        kernels = tomllib.load(f).get("kernel", {}).values()
-    counts = [
-        len(k[key]) if key in k else len(json.loads(defaults.read_text()))
-        for k in kernels
-        if k.get("language", "").endswith(f"-{backend}")
-    ]
+    kernels = [k for k in kernels if k.get("language", "").endswith(f"-{backend}")]
+    counts = [len(k[key]) for k in kernels if key in k]
+    if len(counts) < len(kernels):
+        defaults = Path(
+            kernel_builder, "kernel-builder", "src", f"{backend}_supported_archs.json"
+        )
+        counts.append(len(json.loads(defaults.read_text())))
     return max([1, *counts])
 
 
-def resolve_incremental_concurrency(
-    backend: str, parallelism: int, build_toml: str, kernel_builder: str
-) -> dict:
+def resolve_incremental_concurrency(parallelism: int, gpu_archs: int) -> dict:
     # One job per compilation unit; cuda/rocm units use one thread per GPU arch.
-    gpu_archs = 1
-    if backend in GPU_ARCH_KEYS:
-        gpu_archs = count_gpu_archs(build_toml, kernel_builder, backend)
     return {
         "max_jobs": max(1, parallelism // gpu_archs),
         "cores": gpu_archs,
@@ -177,6 +169,15 @@ def main():
         print("BUILD_TOML must be set when KERNEL_BUILDER is set", file=sys.stderr)
         sys.exit(1)
 
+    gpu_archs = {}
+    if kernel_builder:
+        with open(build_toml, "rb") as f:
+            kernels = list(tomllib.load(f).get("kernel", {}).values())
+        gpu_archs = {
+            backend: count_gpu_archs(kernels, kernel_builder, backend)
+            for backend in GPU_ARCH_KEYS
+        }
+
     include = []
     for arch, runner, parallelism in ARCHES:
         for backend in backends_by_arch[arch]:
@@ -193,7 +194,7 @@ def main():
                 if entry["incremental"]:
                     entry.update(
                         resolve_incremental_concurrency(
-                            backend, parallelism, build_toml, kernel_builder
+                            parallelism, gpu_archs.get(backend, 1)
                         )
                     )
             include.append(entry)
