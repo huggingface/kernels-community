@@ -222,6 +222,7 @@ def mx_batched_smem(c, args) -> int:
     k = c.kwargs
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
     bk, stages, warps = k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
+    sets = stages - 1
     a, b = args["A"], args["B"]
     _, tma_b = tma_operands(c)
     b_k = k_bytes(b, bk)
@@ -232,29 +233,48 @@ def mx_batched_smem(c, args) -> int:
     if swap and b.dtype in FP4_STORAGE and not fp4_acts and tcgen05_dot(rows, warps):
         b_k = bk  # a mixed FP8 x FP4 tcgen05 MMA (kind::f8f6f4) reads FP4 padded to a byte per value
     sb = bk // args["SCALE_GROUP_K"]
+    raw_token = a.dtype in (torch.bfloat16, torch.float16)
     scale_tma = args.get("SWIZZLED_SCALES") and rows >= 128
-    scale_streams = scale_tma or affine_scales_stream(args["Bs"], rows, sb, warps)
+    # The four-scale layout at eight warps assigns the 32-row weight
+    # scale tile to an asynchronous copy independently of the value tile.
+    short_scale_layout = raw_token and not args.get("SWIZZLED_SCALES") and bk == 128 and sb == 4 and warps == 8
+    narrow_scale_ring = short_scale_layout and not swap and rows == 32 and (
+        b.dtype in FP4_STORAGE or is_triton_greater_or_equal("3.9")
+    )
+    scale_streams = (
+        scale_tma or narrow_scale_ring or affine_scales_stream(args["Bs"], rows, sb, warps)
+    )
     per_set = rows * b_k + (rows * sb if scale_streams else 0)
     act_operand = MMA_N_ATOM_WIDTH * (bk // 2 if fp4_acts else bk)
-    barriers = (8 * (stages - 1),) if tma_b or scale_tma else ()
+    barriers = (8 * sets,) if tma_b or scale_tma else ()
     scratch = 0
     if swap:
         row_bytes = k_bytes(a, bk)
-        streamed = token_row_stages(row_bytes, warps, stages) * row_bytes
+        row_stages = sets if short_scale_layout and fp4_acts else token_row_stages(row_bytes, warps, stages)
+        streamed = row_stages * row_bytes
         if scale_tma and args.get("As") is not None:
             # The native dot holds the activation scale ring next to the
             # weight transfer barrier. The allocator places the larger one first.
-            scale_ring = (stages - 1) * sb
+            scale_ring = sets * sb
             barriers = (8, *sorted((*barriers, scale_ring), reverse=True))
+        elif short_scale_layout and rows == 128 and not scale_streams:
+            # The completion barrier reuses the converted weight scales' slot.
+            scratch = rows * sb
         else:
             # The A scale exchange shares the one MMA completion barrier.
             barriers = (max(8, sb), *barriers)
     else:
-        streamed = (stages - 1) * k["BLOCK_SIZE_M"] * bk * a.element_size()
+        streamed = sets * k["BLOCK_SIZE_M"] * bk * a.element_size()
         if not is_triton_greater_or_equal("3.9"):
             # The older warp MMA lowers the scaled activation operand through BF16.
             act_operand = k["BLOCK_SIZE_M"] * bk * 2
         elif b.dtype == FP8_DTYPE and not (tma_b or scale_streams):
             # A synchronous scale load uses a shared conversion tile beside the FP8 operand.
             scratch = rows * sb
-    return shared_memory_end((stages - 1) * per_set + act_operand + streamed + scratch, barriers, 16)
+    size = sets * per_set + streamed
+    if swap and raw_token and fp4_acts and streamed > act_operand:
+        # The longer raw token ring is placed first. Align the padded FP4 MMA tile.
+        size = shared_memory_end(size, (act_operand,), act_operand // 2)
+    else:
+        size += act_operand
+    return shared_memory_end(size + scratch, barriers, 16)

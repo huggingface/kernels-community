@@ -1105,6 +1105,14 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
         return shared_memory_end(buffers, barriers, 16)
 
     if ws and not tc and not (tma_a or tma_b):
+        if not pointer_ws_extra_set and a_es == 1:
+            a_tile, b_tile = bm * bk, rows * bk
+            # The synchronous MMA converts A and B to registers in turn, so
+            # its two shared tiles normally occupy the same address range.
+            # A narrow A at 16 warps leaves B asynchronous on Triton 3.9.
+            if c.num_warps == 16 and a_tile < 4 * 32 * c.num_warps <= b_tile:
+                return a_tile + (stages - 1) * b_tile
+            return max(a_tile, b_tile)
         a_sets, b_sets = 1, (1 if a_es == 1 else 0)
     elif ws and tc and not (tma_a or tma_b) and pointer_ws_extra_set:
         a_sets = b_sets = stages + 1
