@@ -549,23 +549,34 @@ def persistent_tmem_pruner():
 
 
 def tensor_2d_uses_exact_smem(c, args):
-    """Select the exact allocation formula for the contiguous, unswapped row-wise FP8 K loop."""
+    """Select the allocation formulas for contiguous, unswapped row-wise FP8."""
     k = c.kwargs
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     ma, mb = k["A_MEMORY_MODE"], k["B_MEMORY_MODE"]
+    pipeline, ws = k["PIPELINE"], k.get("WARP_SPEC")
     if (
         not is_triton_greater_or_equal("3.8")
         or c.num_ctas != 1
         or k.get("SWAP_AB")
-        or k["PIPELINE"] != "k_loop"
         or ma != mb
         or ma not in ("pointer", "host_descriptor")
         or bm not in (32, 64, 128)
-        or (bm == 32 and k.get("WARP_SPEC") and ma == "pointer")
-        or bn not in (64, 128, 256)
-        or bk not in (128, 256)
-        or c.num_warps not in (4, 8)
+        or bn not in (32, 64, 128, 256)
+        or bk not in (64, 128, 256, 512)
+        or c.num_warps not in (2, 4, 8, 16)
         or c.num_stages < 2
+    ):
+        return False
+    if pipeline == "k_loop" and ws and (
+        (bm == 32 and ma == "pointer") or bn == 32 or bk not in (128, 256) or c.num_warps not in (4, 8)
+    ):
+        return False
+    if pipeline != "k_loop" and (
+        pipeline not in ("tile_loop", "flattened")
+        or not ws
+        or bm != 128
+        or ma != "host_descriptor"
+        or c.num_warps not in (4, 8)
     ):
         return False
     if (
@@ -603,15 +614,18 @@ def tensor_2d_uses_exact_smem(c, args):
 
 
 def tensor_2d_buffers(c, args):
-    """Byte sizes of the two operand rings and the individual mbarrier arrays in the K loop."""
+    """Byte sizes of the two operand rings and the individual mbarrier arrays."""
     k = c.kwargs
     stages = c.num_stages
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
-    tcgen = bm >= 64
+    tcgen = tcgen05_dot(bm, c.num_warps)
     ws = k.get("WARP_SPEC")
     # Below the tcgen05 M atom, mma.sync overlaps only the next stages' transfers.
     sets = stages if tcgen or ws else stages - 1
     ring = (sets * bm * bk, sets * weight_rows(args, bn) * bk)
+    if k["PIPELINE"] != "k_loop":
+        # Two operand-ring barrier arrays and two barriers for each of the two accumulator slots.
+        return ring, (8 * sets, 8 * sets, 16, 16)
     if k["A_MEMORY_MODE"] == "pointer":
         return ring, (16,) if tcgen else ()
     if not tcgen:
@@ -624,14 +638,25 @@ def tensor_2d_smem(c, args):
         return fp8_dot_smem(c, args)
 
     rings, barriers = tensor_2d_buffers(c, args)
-    # Shared mbarrier memdescs start at 16-byte boundaries. Layout conversions in the epilogue
-    # reuse the operand rings (verified on B200); the K loop determines the high-water mark.
     size = sum(rings)
-    if c.kwargs["A_MEMORY_MODE"] == "host_descriptor" and c.kwargs.get("WARP_SPEC"):
+    k = c.kwargs
+    if k["PIPELINE"] != "k_loop":
+        # The output tile loop overlaps the next dot with the store layout conversion. For the
+        # narrow BF16 tile with eight warps the conversion stages the full tile. Other store
+        # layouts reuse a quarter-tile buffer between conversion iterations.
+        bm, bn = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_N"]
+        out = args["C"]
+        tile = bm * bn * out.element_size()
+        scratch = tile if bn == 32 and c.num_warps == 8 and out.dtype == torch.bfloat16 else tile // 4
+        # The warp-specialize captures reuse scratch. Four worker warps leave a state byte each.
+        return shared_memory_end(size + scratch, barriers, 16) + 4
+
+    # Shared mbarrier memdescs start at 16-byte boundaries. A single tile's epilogue can reuse the operand rings.
+    if k["A_MEMORY_MODE"] == "host_descriptor" and k.get("WARP_SPEC"):
         # ttg.warp_specialize captures two rank-3 shared memdescs, two TMA descriptors and
         # three i32 loop values. A shared memdesc is an 8-byte base and a 4-byte offset per axis.
         captures = 2 * (8 + 3 * 4) + 2 * 8 + 3 * 4
-        if c.kwargs["BLOCK_SIZE_M"] < 64:
+        if k["BLOCK_SIZE_M"] < 64:
             captures += 4 * (8 + 2 * 4)  # ready and empty mbarrier memdescs for each input
         else:
             captures += 3 * (8 + 2 * 4) + 8  # two ring barriers, one MMA barrier and the TMEM handle

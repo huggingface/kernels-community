@@ -41,7 +41,11 @@ def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
         config for config in configs_without_shared_memory_pruning(tensor_kernel, launch)
         if dense.tensor_2d_uses_exact_smem(config, launch)
     ]
-    assert configs
+    plain_k_loop = [config for config in configs if not config.kwargs["WARP_SPEC"]]
+    assert {config.num_warps for config in plain_k_loop} == {2, 4, 8, 16}
+    assert {config.kwargs["BLOCK_SIZE_N"] for config in plain_k_loop} == {32, 64, 128, 256}
+    assert {config.kwargs["BLOCK_SIZE_K"] for config in plain_k_loop} == {64, 128, 256, 512}
+    assert {config.kwargs["PIPELINE"] for config in configs} == {"k_loop", "tile_loop", "flattened"}
     with ThreadPoolExecutor(max_workers=8) as executor:
         allocations = executor.map(measure_tensor_shared, configs, repeat(launch))
         for config, compiled in zip(configs, allocations, strict=True):
