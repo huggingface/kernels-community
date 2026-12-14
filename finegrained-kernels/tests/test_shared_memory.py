@@ -1,5 +1,7 @@
 """Check the shared-memory model against compiled dense FP8 kernels."""
 
+from concurrent.futures import ThreadPoolExecutor
+from itertools import repeat
 from unittest.mock import patch
 
 import pytest
@@ -13,7 +15,6 @@ from shared_memory import (
     dense,
     measure_tensor_shared,
     shared,
-    tensor_configs,
     tensor_kernel,
     tensor_launch,
 )
@@ -28,6 +29,7 @@ from test_ops import (
 from utils import WEIGHTS, internals
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
     reason="dense FP8 tcgen05 allocation model requires Triton 3.8+",
@@ -35,23 +37,16 @@ from utils import WEIGHTS, internals
 @pytest.mark.parametrize("epilogue", EPILOGUES)
 def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
     launch = tensor_launch(*epilogue)
-    limit = shared.sm_shared_memory_limit()
-    groups = {}
-    for config in tensor_configs(launch):
-        meta = config.kwargs
-        group = (meta["BLOCK_SIZE_M"], meta["A_MEMORY_MODE"], meta.get("WARP_SPEC", False))
-        predicted = dense.tensor_2d_smem(config, launch)
-        groups.setdefault(group, []).append((predicted, config))
-    assert groups
-    for configs in groups.values():
-        # Check both sides of the resource limit for each ring layout.
-        fitting = [entry for entry in configs if entry[0] <= limit]
-        overflowing = [entry for entry in configs if entry[0] > limit]
-        sampled = [max(fitting, key=lambda entry: entry[0])] if fitting else []
-        if overflowing:
-            sampled.append(min(overflowing, key=lambda entry: entry[0]))
-        for predicted, config in sampled:
-            assert predicted == measure_tensor_shared(config, launch), config
+    configs = [
+        config for config in configs_without_shared_memory_pruning(tensor_kernel, launch)
+        if dense.tensor_2d_uses_exact_smem(config, launch)
+    ]
+    assert configs
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        allocations = executor.map(measure_tensor_shared, configs, repeat(launch))
+        for config, compiled in zip(configs, allocations, strict=True):
+            predicted = dense.tensor_2d_smem(config, launch)
+            assert predicted == compiled, (config, predicted, compiled)
 
 
 @pytest.mark.slow
@@ -65,7 +60,7 @@ def test_tensor_2d_fallback_fit_matches_compiled_kernel(epilogue):
     limit = shared.sm_shared_memory_limit()
     nearest = {}
     for config in configs_without_shared_memory_pruning(tensor_kernel, launch):
-        if dense.tensor_2d_memory_modeled(config, launch):
+        if dense.tensor_2d_uses_exact_smem(config, launch):
             continue
         meta = config.kwargs
         predicted = dense.tensor_2d_smem(config, launch)

@@ -54,12 +54,6 @@ def tensor_launch(gate, with_bias, dtype, *, m=256, n=1024, k=2048):
         )
 
 
-def tensor_configs(launch):
-    for config in configs_without_shared_memory_pruning(tensor_kernel, launch):
-        if dense.tensor_2d_memory_modeled(config, launch):
-            yield config
-
-
 def configs_without_shared_memory_pruning(kernel, launch):
     """Keep production geometry and tensor-memory filters on during the allocation audit."""
     with patch.object(shared, "sm_shared_memory_limit", return_value=float("inf")):

@@ -548,8 +548,8 @@ def persistent_tmem_pruner():
     return config_filter(ok, when=lambda args: is_sm10x())
 
 
-def tensor_2d_memory_modeled(c, args):
-    """Whether the row-wise FP8 K loop uses the modeled TTGIR rings and barriers."""
+def tensor_2d_uses_exact_smem(c, args):
+    """Select the exact allocation formula for the contiguous, unswapped row-wise FP8 K loop."""
     k = c.kwargs
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     ma, mb = k["A_MEMORY_MODE"], k["B_MEMORY_MODE"]
@@ -620,7 +620,7 @@ def tensor_2d_buffers(c, args):
 
 
 def tensor_2d_smem(c, args):
-    if not tensor_2d_memory_modeled(c, args):
+    if not tensor_2d_uses_exact_smem(c, args):
         return fp8_dot_smem(c, args)
 
     rings, barriers = tensor_2d_buffers(c, args)
@@ -643,9 +643,9 @@ def tensor_2d_smem(c, args):
 
 def tensor_2d_memory_pruner():
     def on_empty(configs, args):
-        unmodeled = [c for c in configs if not tensor_2d_memory_modeled(c, args)]
-        if unmodeled:
-            return unmodeled
+        fallback_configs = [c for c in configs if not tensor_2d_uses_exact_smem(c, args)]
+        if fallback_configs:
+            return fallback_configs
         raise ValueError("no dense FP8 GEMM config fits shared and tensor memory")
 
     return exact_memory_pruner(
