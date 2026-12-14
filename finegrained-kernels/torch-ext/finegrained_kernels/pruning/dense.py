@@ -554,7 +554,7 @@ def tensor_2d_memory_modeled(c, args):
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     ma, mb = k["A_MEMORY_MODE"], k["B_MEMORY_MODE"]
     if (
-        not is_triton_greater_or_equal("3.9")
+        not is_triton_greater_or_equal("3.8")
         or c.num_ctas != 1
         or k.get("SWAP_AB")
         or k["PIPELINE"] != "k_loop"
@@ -686,7 +686,7 @@ def int_2d_descriptor_smem(c, args):
     """Weight-only INT K loops with the warp-specialized descriptor allocation layouts."""
     k = c.kwargs
     if (
-        not is_triton_greater_or_equal("3.9")
+        not is_triton_greater_or_equal("3.8")
         or c.num_ctas != 1
         or not k.get("WARP_SPEC")
         or k.get("B_MEMORY_MODE") != "host_descriptor"

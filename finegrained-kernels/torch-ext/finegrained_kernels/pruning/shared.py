@@ -1158,7 +1158,7 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
     if (
         not two_d
         and b.dtype == FP8_DTYPE
-        and is_triton_greater_or_equal("3.9")
+        and is_triton_greater_or_equal("3.8")
         and c.num_ctas == 1
         and k.get("PIPELINE", "k_loop") == "k_loop"
         and not k.get("PACKED_SCHEDULE")

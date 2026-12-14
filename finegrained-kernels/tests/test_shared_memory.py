@@ -29,8 +29,8 @@ from utils import WEIGHTS, internals
 
 
 @pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.9")),
-    reason="dense FP8 tcgen05 allocation model requires Triton 3.9+",
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="dense FP8 tcgen05 allocation model requires Triton 3.8+",
 )
 @pytest.mark.parametrize("epilogue", EPILOGUES)
 def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
@@ -56,8 +56,8 @@ def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
 
 @pytest.mark.slow
 @pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.9")),
-    reason="dense FP8 allocation model requires Triton 3.9+ on sm_10x",
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="dense FP8 allocation model requires Triton 3.8+ on sm_10x",
 )
 @pytest.mark.parametrize("epilogue", ((False, False, torch.bfloat16), (True, True, torch.float32)))
 def test_tensor_2d_fallback_fit_matches_compiled_kernel(epilogue):
@@ -85,8 +85,8 @@ def test_tensor_2d_fallback_fit_matches_compiled_kernel(epilogue):
 
 
 @pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.9")),
-    reason="weight-only allocation model requires Triton 3.9+ on sm_10x",
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="weight-only allocation model requires Triton 3.8+ on sm_10x",
 )
 @pytest.mark.parametrize(
     "weights, gate, op, kernel, model, axes",
@@ -103,6 +103,11 @@ def test_tensor_2d_fallback_fit_matches_compiled_kernel(epilogue):
         ),
         (
             "int8", False, "matmul", int_weight_only_matmul_2d_kernel, dense.weight_only_2d_smem,
+            {"SWAP_AB": True, "A_MEMORY_MODE": "host_descriptor", "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64,
+             "BLOCK_SIZE_K": 512},
+        ),
+        (
+            "int8", False, "matmul", int_weight_only_matmul_2d_kernel, dense.weight_only_2d_smem,
             {"SWAP_AB": False, "A_MEMORY_MODE": "pointer", "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128,
              "BLOCK_SIZE_K": 512},
         ),
@@ -114,6 +119,8 @@ def test_tensor_2d_fallback_fit_matches_compiled_kernel(epilogue):
     ),
 )
 def test_weight_only_shared_matches_compiled_kernel(weights, gate, op, kernel, model, axes):
+    if not axes["SWAP_AB"] and not shared.is_triton_greater_or_equal("3.9"):
+        pytest.skip("small unswapped warp-specialized tiles require Triton 3.9+")
     problem = Problem(
         weights=weights, gate=gate, S=64, N=2048, K=2048,
         activation_format="bf16" if weights == "fp8_tensor" else None,
