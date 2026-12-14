@@ -315,6 +315,66 @@ def test_mx_grouped_affine_shared_matches_compiled_kernel(weights):
 @pytest.mark.slow
 @pytest.mark.skipif(
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="dense MX TMA allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))
+@pytest.mark.parametrize("quantization", ("inline_quant", "offline_quant"))
+def test_mx_dense_affine_shared_matches_compiled_limit(weights, quantization):
+    problem = Problem(weights=weights, S=128, E=4, N=1024, K=2048)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.matmul.mx_dynamic_matmul_kernel
+    with patch.object(internals.matmul.mx_dynamic_matmul.paths, "forced", quantization):
+        launch = capture_launch(kernel, _op, problem, "matmul", a, ids, b, scales, global_scale)
+    assert (launch["A"].dtype == a.dtype) == (quantization == "inline_quant")
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs["WARP_SPEC"] and c.kwargs["COMPUTE_MODE"] == "dot_scaled"
+        and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+        and c.kwargs["BLOCK_SIZE_M"] in (32, 64, 128) and c.kwargs["BLOCK_SIZE_N"] in (32, 128)
+        and c.kwargs["BLOCK_SIZE_K"] in (128, 256, 512) and c.num_warps in (4, 8) and c.num_stages in (2, 5)
+    ]
+    kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
+    fits = set()
+    for config in configs:
+        compiled = compile_config(kernel, config, launch)
+        predicted = dense.mx_dynamic_2d_smem(config, launch)
+        actual = compiled.metadata.shared
+        assert predicted == actual, (str(config), predicted, actual)
+        fit = actual <= shared.sm_shared_memory_limit()
+        fits.add(fit)
+        assert (repr(config) in kept) == fit, config
+    assert fits == {False, True}
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="grouped weight-only MX allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))
+def test_mx_weight_only_grouped_shared_matches_compiled_kernel(weights):
+    problem = Problem(weights=weights, activation_format="bf16", gate=True, S=128, E=4, N=1024, K=1024)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.grouped.mx_weight_only_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs["WARP_SPEC"] and c.kwargs["COMPUTE_MODE"] != "scalar"
+        and c.kwargs["BLOCK_SIZE_M"] in (16, 64) and c.kwargs["BLOCK_SIZE_N"] == 32
+        and c.kwargs["BLOCK_SIZE_K"] == 128 and c.num_warps in (4, 8) and c.num_stages in (2, 5)
+    ]
+    assert configs
+    for config in configs:
+        compiled = compile_config(kernel, config, launch)
+        predicted = internals.pruning.grouped.mx_weight_only_grouped_smem(config, launch)
+        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
     reason="batched INT allocation model requires Triton 3.8+ on sm_10x",
 )
 def test_int_batched_dot_shared_matches_compiled_kernel():

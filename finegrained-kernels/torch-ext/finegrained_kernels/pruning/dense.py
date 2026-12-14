@@ -38,6 +38,7 @@ from .shared import (
     fp8_dot_smem,
     k_bytes,
     mbarrier_bytes,
+    mx_affine_smem,
     shared_memory_end,
     SM10X_SCALED_MMA_MAX_N,
     tcgen05_dot,
@@ -930,6 +931,13 @@ def mx_dynamic_2d_smem(c, args) -> int:
     if native and b.dtype in FP4_STORAGE and not fp4_acts:
         b_set += rows * bk // 2  # a mixed FP8 x FP4 tcgen05 MMA (kind::f8f6f4) reads FP4 padded to a byte per value
 
+    matched_mx_operands = fp4_acts == (b.dtype in FP4_STORAGE)
+    if (not swizzled and not ws and tma_a and tma_b and warps in (4, 8) and 16 <= bm <= 128
+            and (args["Bs"].dtype == torch.uint8 or native) and bk >= 128 and matched_mx_operands):
+        if raw:
+            return _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, a_set + b_set, fp4_acts)
+        return mx_affine_smem(c, args, bm, rows, bk, sb, a_set + b_set)
+
     if swizzled:
         scales = (bm + rows) * sb
     else:
@@ -961,3 +969,36 @@ def mx_dynamic_2d_smem(c, args) -> int:
 
     loop = a_sets * a_set + b_sets * b_set + (stages - 1) * scales + restaged + barriers
     return loop if tc else max(loop, bm * rows * 4)
+
+
+def _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, operands, fp4):
+    """Raw-A MX with two TMA rings and synchronous conversion of the activation."""
+    sets, warps = c.num_stages - 1, c.num_warps
+    older_lowering = not is_triton_greater_or_equal("3.9")
+    narrow_scales = rows == 32 and bk == 128 and sb == 4 and warps == 8
+    b_scale = rows * sb
+    scales_stream = affine_scales_stream(args["Bs"], rows, sb, warps) or (
+        narrow_scales and (fp4 or not older_lowering or bm >= 128) and args["Bs"].stride(-2) % 16 == 0
+    )
+    size = sets * (operands + scales_stream * b_scale)
+    transfer = (8 * sets, 8 * sets)
+
+    if bm >= 128:
+        # The native MMA's completion barrier uses the activation scale slot.
+        return shared_memory_end(size + bm * sb, transfer, 16)
+    if bm == 64:
+        b_copy = 0 if scales_stream else 2 * b_scale
+        if older_lowering:
+            scratch = 0 if narrow_scales and not fp4 else b_copy
+        else:
+            a_copy = 4 * bk if fp4 else min(4 * bk, 256 * warps)
+            scratch = max(a_copy, b_copy)
+        return shared_memory_end(size + 2 * rows * bk + scratch, (16, *transfer), 16)
+    if older_lowering:
+        staged_a = 2 * bm * bk
+    elif not fp4 and rows == 32 and bm == 8 * warps:
+        # Each warp retains its activation rows in registers. Only scales cross warps.
+        staged_a = max(256, bm * sb)
+    else:
+        staged_a = bm * (bk // 2 if fp4 else bk)
+    return shared_memory_end(size + staged_a, transfer, 16)

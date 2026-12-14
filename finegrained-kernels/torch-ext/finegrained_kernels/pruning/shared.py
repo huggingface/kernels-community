@@ -1051,6 +1051,48 @@ def affine_scales_stream(scales, rows: int, k_bytes: int, warps: int) -> bool:
     return scales is not None and scales.stride(-2) % 16 == 0 and rows * k_bytes >= 4 * 32 * warps
 
 
+def mx_affine_smem(c, args, bm, rows, bk, sb, operands):
+    """Live rings and reused conversion scratch for the affine MX scaled dot."""
+    sets, warps = c.num_stages - 1, c.num_warps
+    a_scale, b_scale = bm * sb, rows * sb
+    fp4 = args["B"].dtype in FP4_STORAGE
+    older_lowering = not is_triton_greater_or_equal("3.9")
+    narrow_scales = rows == 32 and bk == 128 and sb == 4 and warps == 8
+    a_ring = affine_scales_stream(args.get("As"), bm, sb, warps)
+    b_ring = affine_scales_stream(args["Bs"], rows, sb, warps) or (
+        narrow_scales and (fp4 or not older_lowering or bm >= 128) and args["Bs"].stride(-2) % 16 == 0
+    )
+    size = sets * (operands + a_ring * a_scale + b_ring * b_scale)
+    a_copy = a_scale if not a_ring and a_scale >= 32 * warps else 0
+    b_copy = b_scale if not b_ring and b_scale >= 128 else 0
+    tma_a, tma_b = tma_operands(c)
+    transfer = (8 * sets,) if tma_a or tma_b else ()
+
+    if bm >= 128:
+        scratch = max(a_copy, b_copy)
+        # The native MMA completion barrier shares the scale conversion slot.
+        if scratch:
+            return shared_memory_end(size + scratch, transfer, 16)
+        return shared_memory_end(size, transfer + (8,), 16)
+
+    if bm == 64:
+        if older_lowering:
+            a_copy = a_copy * (2 if a_scale <= 256 else 1) if warps == 8 else 0
+            scratch = max(a_copy, 2 * b_copy)
+        else:
+            a_copy = 4 * bk if fp4 else min(4 * bk, 256 * warps)
+            scratch = max(a_copy, 2 * b_copy)
+        if fp4:
+            transfer = (8 * sets,) * (tma_a + tma_b)
+        return shared_memory_end(size + 2 * rows * bk + scratch, (16, *transfer), 16)
+
+    if older_lowering and not fp4 and narrow_scales:
+        b_copy = 0  # the warp MMA can shuffle the four scales directly
+    if fp4 or older_lowering:
+        transfer = (8 * sets,) * (tma_a + tma_b)
+    return shared_memory_end(size + max(a_copy, b_copy), transfer, 16)
+
+
 def accumulator_buffers(c) -> int:
     """Accumulator copies in tensor memory: the persistent output-tile pipelines double-buffer it."""
     return 1 if c.kwargs.get("PIPELINE", "k_loop") == "k_loop" else 2

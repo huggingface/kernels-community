@@ -41,6 +41,7 @@ from .shared import (
     config_filter,
     FP4_STORAGE,
     k_bytes,
+    mx_affine_smem,
     shared_memory_end,
     tcgen05_dot,
     tma_operands,
@@ -781,7 +782,7 @@ def mx_grouped_smem(c, args) -> int:
 
     if (tc and not swap and not swizzled and not k.get("WARP_SPEC") and group == 32
             and args["A"].dtype == args["B"].dtype and 16 <= bm <= 128):
-        return _mx_grouped_affine_smem(c, args, bm, rows, bk, sb, per_set)
+        return mx_affine_smem(c, args, bm, rows, bk, sb, per_set)
 
     if swizzled:
         per_set += (bm + rows) * sb
@@ -793,48 +794,6 @@ def mx_grouped_smem(c, args) -> int:
     # its decoded weight tile and the scale-broadcast scratch (<= 8 B a thread, measured)
     upcast = 2 * bk * rows + 256 * warps if tc and not swap and bm == 64 else 0
     return sets * per_set + upcast
-
-
-def _mx_grouped_affine_smem(c, args, bm, rows, bk, sb, operands):
-    """Live rings and reused conversion scratch for the affine MX scaled dot."""
-    sets, warps = c.num_stages - 1, c.num_warps
-    a_scale, b_scale = bm * sb, rows * sb
-    fp4 = args["B"].dtype in FP4_STORAGE
-    old_allocator = not is_triton_greater_or_equal("3.9")
-    narrow_scales = rows == 32 and bk == 128 and warps == 8
-    a_ring = affine_scales_stream(args.get("As"), bm, sb, warps)
-    b_ring = affine_scales_stream(args["Bs"], rows, sb, warps) or (
-        narrow_scales and (fp4 or not old_allocator or bm >= 128) and args["Bs"].stride(-2) % 16 == 0
-    )
-    size = sets * (operands + a_ring * a_scale + b_ring * b_scale)
-    a_copy = a_scale if not a_ring and a_scale >= 32 * warps else 0
-    b_copy = b_scale if not b_ring and b_scale >= 128 else 0
-    tma_a, tma_b = tma_operands(c)
-    transfer = (8 * sets,) if tma_a or tma_b else ()
-
-    if bm >= 128:
-        scratch = max(a_copy, b_copy)
-        # The native MMA completion barrier shares the scale conversion slot.
-        if scratch:
-            return shared_memory_end(size + scratch, transfer, 16)
-        return shared_memory_end(size, transfer + (8,), 16)
-
-    if bm == 64:
-        if old_allocator:
-            a_copy = a_copy * (2 if a_scale <= 256 else 1) if warps == 8 else 0
-            scratch = max(a_copy, 2 * b_copy)
-        else:
-            a_copy = 4 * bk if fp4 else min(4 * bk, 256 * warps)
-            scratch = max(a_copy, 2 * b_copy)
-        if fp4:
-            transfer = (8 * sets,) * (tma_a + tma_b)
-        return shared_memory_end(size + 2 * rows * bk + scratch, (16, *transfer), 16)
-
-    if old_allocator and not fp4 and narrow_scales:
-        b_copy = 0  # the warp MMA can shuffle the four scales directly
-    if fp4 or old_allocator:
-        transfer = (8 * sets,) * (tma_a + tma_b)
-    return shared_memory_end(size + max(a_copy, b_copy), transfer, 16)
 
 
 def mx_weight_only_grouped_smem(c, args) -> int:
@@ -856,6 +815,37 @@ def mx_weight_only_grouped_smem(c, args) -> int:
     a_tile = bm * bk * a.element_size()
     scaled = k.get("COMPUTE_MODE") == "dot_scaled"
     tc = tcgen05_dot(rows if scaled else bm, c.num_warps)
+    b_tile = rows * k_bytes(args["B"], bk)
+    if not ws and c.num_warps in (4, 8) and args["Bs"].dtype == torch.uint8:
+        sets = stages - 1
+        size = sets * (a_tile + b_tile)
+        transfer = (8 * sets,) * (tma_a + tma_b)
+        older_lowering = not is_triton_greater_or_equal("3.9")
+        fp4 = args["B"].dtype in FP4_STORAGE
+        scale_tile = rows * (bk // 32)
+        if scaled:
+            size += a_tile
+            if not tma_b or older_lowering:
+                scratch = scale_tile * (2 if tc and (older_lowering or rows == 64) else 1)
+            else:
+                scratch = 8 if tc else 0  # the conversion itself reuses the staged A tile
+            if tma_b and tc:
+                # A shorter weight ring follows the conversion slot. Its
+                # swizzle determines the alignment of the ring.
+                alignment = min(1024, 8 * k_bytes(args["B"], bk)) if sets * b_tile < a_tile else 16
+                scratch = triton.cdiv(scratch, alignment) * alignment
+            return shared_memory_end(size + scratch, transfer, 16)
+
+        size += 2 * rows * bk if tc else a_tile
+        narrow_scales = rows == 32 and bk == 128 and c.num_warps == 8
+        scale_copy = (not tma_b or (not fp4 if tc else older_lowering)) and not narrow_scales
+        if scale_copy:
+            if tc:
+                size += min(2 * scale_tile, 512 * c.num_warps)
+            else:
+                size += min(rows, 32 * c.num_warps) * (bk // 32)
+        return shared_memory_end(size, ((16,) if tc else ()) + transfer, 16)
+
     if scaled:
         extra = a_tile + (4 * rows * bm if ws and (tma_a or tma_b) else 0)
     else:
@@ -867,7 +857,7 @@ def mx_weight_only_grouped_smem(c, args) -> int:
             extra += min(2 * rows * sb, 512 * c.num_warps) if tc else min(rows, 32 * c.num_warps) * sb
     a_sets = stages if ws and tma_a else stages - 1
     b_sets = stages if ws and tma_b else stages - 1
-    return a_sets * a_tile + b_sets * rows * k_bytes(args["B"], bk) + extra
+    return a_sets * a_tile + b_sets * b_tile + extra
 
 
 def mx_weight_only_grouped_tmem(c, args) -> int:

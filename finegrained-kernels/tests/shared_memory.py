@@ -1,4 +1,4 @@
-"""Compile the public dense FP8 launch and verify its explicit shared-memory buffers."""
+"""Capture public GEMM launches and verify their compiled shared-memory allocations."""
 
 import math
 import re
