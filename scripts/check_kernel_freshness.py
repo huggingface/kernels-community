@@ -68,6 +68,8 @@ KERNEL_SOURCE_MAPPING = {
     "deep-gemm": "https://github.com/deepseek-ai/DeepGEMM",
     "deep-ep": "https://github.com/deepseek-ai/DeepEP",
     "bitsandbytes-mps": "",
+    "bfl-mlx": "",
+    "bfl-torch": "",
     "aiter-flash-attn": "https://github.com/ROCm/aiter",
     "aiter-flash-attn-ck": "https://github.com/ROCm/aiter",
     "aiter-kernels": "https://github.com/ROCm/aiter",
