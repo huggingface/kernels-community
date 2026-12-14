@@ -93,3 +93,121 @@ def test_matrix_uses_per_arch_overrides(monkeypatch, capsys):
         for entry in json.loads(capsys.readouterr().out)["include"]
     }
     assert by_arch == {"x86_64-linux": (2, 16), "aarch64-linux": (1, 16)}
+
+
+BUILD_TOML = """
+[kernel.a]
+language = "cpp-cuda"
+cuda-capabilities = ["8.0", "9.0", "10.0"]
+
+[kernel.b]
+language = "cpp-cuda"
+cuda-capabilities = ["9.0"]
+
+[kernel.c]
+language = "cpp-cpu"
+cuda-capabilities = ["1", "2", "3", "4", "5"]
+
+[kernel.d]
+language = "cpp-rocm"
+rocm-archs = ["gfx90a", "gfx942"]
+"""
+
+
+@pytest.fixture
+def kernel_builder(tmp_path):
+    src = tmp_path / "kernel-builder" / "kernel-builder" / "src"
+    src.mkdir(parents=True)
+    (src / "cuda_supported_archs.json").write_text(json.dumps(["x"] * 12))
+    (src / "rocm_supported_archs.json").write_text(json.dumps(["x"] * 14))
+    return tmp_path / "kernel-builder"
+
+
+def run_matrix(monkeypatch, capsys, backends, build_toml=None, kernel_builder=None):
+    monkeypatch.setattr(gbm, "load_concurrency_overrides", lambda: {"k": OVERRIDES})
+    monkeypatch.setattr(
+        sys, "argv", ["generate-build-matrix.py", json.dumps(backends), "[]"]
+    )
+    monkeypatch.setenv("KERNEL", "k")
+    monkeypatch.delenv("BACKENDS_FILTER", raising=False)
+    for name, value in (("BUILD_TOML", build_toml), ("KERNEL_BUILDER", kernel_builder)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, str(value))
+    gbm.main()
+    return {
+        entry["backend"]: entry
+        for entry in json.loads(capsys.readouterr().out)["include"]
+    }
+
+
+def sizing(entry):
+    return entry["max_jobs"], entry["cores"], entry.get("gpu_archs")
+
+
+def test_incremental_sizing(monkeypatch, capsys, tmp_path, kernel_builder):
+    build_toml = tmp_path / "build.toml"
+    build_toml.write_text(BUILD_TOML)
+    entries = run_matrix(
+        monkeypatch,
+        capsys,
+        ["cpu", "cuda", "rocm", "tpu", "xpu"],
+        build_toml,
+        kernel_builder,
+    )
+    # cuda: largest explicit list, ignoring the cpu entry and the overrides.
+    assert sizing(entries["cuda"]) == (8, 3, 3)
+    assert sizing(entries["rocm"]) == (12, 2, 2)
+    assert sizing(entries["cpu"]) == (24, 1, 1)
+    assert sizing(entries["xpu"]) == (24, 1, 1)
+    assert sizing(entries["tpu"]) == (gbm.DEFAULT_MAX_JOBS, gbm.DEFAULT_CORES, None)
+    assert {b: e["incremental"] for b, e in entries.items()} == {
+        "cpu": True,
+        "cuda": True,
+        "rocm": True,
+        "tpu": False,
+        "xpu": True,
+    }
+    assert entries["cuda"]["parallelism"] == 24
+
+
+def test_incremental_default_gpu_archs(monkeypatch, capsys, tmp_path, kernel_builder):
+    build_toml = tmp_path / "build.toml"
+    build_toml.write_text(
+        BUILD_TOML
+        + '[kernel.e]\nlanguage = "cpp-cuda"\n[kernel.f]\nlanguage = "cpp-rocm"\n'
+    )
+    entries = run_matrix(
+        monkeypatch, capsys, ["cuda", "rocm"], build_toml, kernel_builder
+    )
+    assert sizing(entries["cuda"]) == (2, 12, 12)
+    assert sizing(entries["rocm"]) == (1, 14, 14)
+
+
+def test_incremental_gpu_archs_floor(kernel_builder):
+    kernels = [{"language": "cpp-cuda", "cuda-capabilities": []}]
+    assert gbm.count_gpu_archs(kernels, kernel_builder, "cuda") == 1
+    assert gbm.count_gpu_archs(kernels, kernel_builder, "rocm") == 1
+
+
+def test_non_incremental_matrix_is_unchanged(monkeypatch, capsys, tmp_path):
+    build_toml = tmp_path / "build.toml"
+    build_toml.write_text(BUILD_TOML)
+    entries = run_matrix(monkeypatch, capsys, ["cpu", "cuda"], build_toml)
+    assert entries == {
+        "cpu": {
+            "backend": "cpu",
+            "arch": "x86_64-linux",
+            "runner": "aws-highmemory-32-plus-nix",
+            "max_jobs": gbm.DEFAULT_MAX_JOBS,
+            "cores": gbm.DEFAULT_CORES,
+        },
+        "cuda": {
+            "backend": "cuda",
+            "arch": "x86_64-linux",
+            "runner": "aws-highmemory-32-plus-nix",
+            "max_jobs": 2,
+            "cores": 16,
+        },
+    }
