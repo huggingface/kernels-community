@@ -666,7 +666,7 @@ def tensor_2d_smem(c, args):
     return shared_memory_end(size, barriers, 16)
 
 
-def tensor_2d_memory_pruner():
+def _tensor_2d_memory_pruner():
     def on_empty(configs, args):
         fallback_configs = [c for c in configs if not tensor_2d_uses_exact_smem(c, args)]
         if fallback_configs:
