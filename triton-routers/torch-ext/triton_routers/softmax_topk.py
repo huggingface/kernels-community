@@ -23,6 +23,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .utils import device_context
+
 
 @triton.jit
 def _softmax_topk_forward(
@@ -166,21 +168,22 @@ class _SoftmaxTopK(torch.autograd.Function):
         selected = torch.empty(num_tokens, top_k, dtype=torch.float32, device=logits.device)
         indices = torch.empty(num_tokens, top_k, dtype=torch.int64, device=logits.device)
         block_t, launch = _launch(num_tokens, num_experts)
-        _softmax_topk_forward[(triton.cdiv(num_tokens, block_t),)](
-            logits,
-            values,
-            selected,
-            indices,
-            num_tokens,
-            num_experts,
-            K=top_k,
-            RENORMALIZE=renormalize,
-            KEY_64=logits.element_size() == 4,
-            BLOCK_T=block_t,
-            BLOCK_K=triton.next_power_of_2(top_k),
-            BLOCK_E=triton.next_power_of_2(num_experts),
-            **launch,
-        )
+        with device_context(logits.device):
+            _softmax_topk_forward[(triton.cdiv(num_tokens, block_t),)](
+                logits,
+                values,
+                selected,
+                indices,
+                num_tokens,
+                num_experts,
+                K=top_k,
+                RENORMALIZE=renormalize,
+                KEY_64=logits.element_size() == 4,
+                BLOCK_T=block_t,
+                BLOCK_K=triton.next_power_of_2(top_k),
+                BLOCK_E=triton.next_power_of_2(num_experts),
+                **launch,
+            )
         ctx.save_for_backward(logits, selected, indices)
         ctx.top_k, ctx.renormalize = top_k, renormalize
         return values, indices
@@ -191,21 +194,22 @@ class _SoftmaxTopK(torch.autograd.Function):
         num_tokens, num_experts = logits.shape
         grad_logits = torch.empty_like(logits)
         block_t, launch = _launch(num_tokens, num_experts)
-        _softmax_topk_backward[(triton.cdiv(num_tokens, block_t),)](
-            logits,
-            selected,
-            indices,
-            grad_values.contiguous(),
-            grad_logits,
-            num_tokens,
-            num_experts,
-            K=ctx.top_k,
-            RENORMALIZE=ctx.renormalize,
-            BLOCK_T=block_t,
-            BLOCK_K=triton.next_power_of_2(ctx.top_k),
-            BLOCK_E=triton.next_power_of_2(num_experts),
-            **launch,
-        )
+        with device_context(logits.device):
+            _softmax_topk_backward[(triton.cdiv(num_tokens, block_t),)](
+                logits,
+                selected,
+                indices,
+                grad_values.contiguous(),
+                grad_logits,
+                num_tokens,
+                num_experts,
+                K=ctx.top_k,
+                RENORMALIZE=ctx.renormalize,
+                BLOCK_T=block_t,
+                BLOCK_K=triton.next_power_of_2(ctx.top_k),
+                BLOCK_E=triton.next_power_of_2(num_experts),
+                **launch,
+            )
         return grad_logits, None, None
 
 

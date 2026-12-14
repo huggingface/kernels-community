@@ -17,15 +17,15 @@ launch-bound: one kernel instead of four is what makes it faster. It is the Trit
 ## Usage
 
 ```python
-import torch
-from kernels import get_kernel
+from kernels import LayerRepository, Mode, kernelize, use_kernel_mapping
 
-triton_routers = get_kernel("kernels-community/triton-routers", version=1)
-
-logits = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)  # one row of router logits per token
-
-# topk(softmax(logits)), renormalized to sum to one over the 8 selected experts
-weights, experts = triton_routers.softmax_topk(logits, 8, True)
+mapping = {
+    "SoftmaxTopKRouter": {
+        "cuda": LayerRepository(repo_id="kernels-community/triton-routers", layer_name="SoftmaxTopKRouter", version=1)
+    }
+}
+with use_kernel_mapping(mapping):
+    model = kernelize(model, mode=Mode.TRAINING)  # model: a transformers MoE model, e.g. Qwen3.5-MoE
 ```
 
 ## Layers
@@ -38,6 +38,6 @@ The layer renormalizes when the router's `norm_topk_prob` is set, and always whe
 
 ## Correctness
 
-In float32 the selected experts match `torch.topk` exactly and the values and gradients match the library calls.
-In bfloat16, two experts often get bit-identical probabilities, and `torch.topk` breaks such ties in an
-unspecified order, so a selected expert can differ only where it ties.
+The values and gradients match the library calls. Among experts with equal probabilities, which are common in
+bfloat16, the kernel picks the lowest index first, where `torch.topk` picks in an unspecified order. With ties broken
+that way (a stable sort), the selected experts match exactly in float32 and bfloat16.

@@ -5,20 +5,25 @@ from kernels.benchmark import Benchmark
 
 class SoftmaxTopKBenchmark(Benchmark):
     seed: int = 42
+    hidden: int = 2048
     experts: int = 128
     top_k: int = 8
 
     def _setup(self, rows):
-        self.logits = torch.randn(rows, self.experts, device=self.device, dtype=torch.bfloat16)
+        self.hidden_states = torch.randn(rows, self.hidden, device=self.device, dtype=torch.bfloat16)
+        self.router = self.kernel.layers.SoftmaxTopKRouter()
+        self.router.weight = torch.randn(self.experts, self.hidden, device=self.device, dtype=torch.bfloat16) * 0.02
+        self.router.hidden_dim, self.router.top_k = self.hidden, self.top_k
         self.out = torch.empty(rows, self.top_k, device=self.device, dtype=torch.bfloat16)
 
     def _softmax_topk(self):
-        self.out, _ = self.kernel.softmax_topk(self.logits, self.top_k, True)
+        _, self.out, _ = self.router(self.hidden_states)
 
     def _verify(self):
-        probs = torch.softmax(self.logits, dim=-1, dtype=torch.float32)
+        logits = torch.nn.functional.linear(self.hidden_states, self.router.weight)
+        probs = torch.softmax(logits, dim=-1, dtype=torch.float32)
         values = torch.topk(probs, self.top_k, dim=-1).values
-        return (values / values.sum(dim=-1, keepdim=True)).to(self.logits.dtype)
+        return (values / values.sum(dim=-1, keepdim=True)).to(logits.dtype)
 
     def setup_decode(self):
         self._setup(64)
