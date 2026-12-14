@@ -979,11 +979,9 @@ def smem_pruner(
 
 
 # ── exact shared-memory models (sm_10x, Triton 3.9) ──────────────────────────
-# Each model sums the TTGIR ``ttg.local_alloc`` buffers live across the K loop, per kernel family. ``metadata.shared``
-# is that sum plus <= ~1 KB of barriers and alignment: the epilogue's staging tiles and the UE8M0 affine scale copies
-# reuse space the loop already holds, so they add nothing. The term that decides a fit is the number of buffered
-# operand sets: ``num_stages`` when the dot runs on tcgen05 and its operands arrive by TMA (the MMA itself is
-# pipelined), ``num_stages - 1`` otherwise. Off sm_10x the kernels fall back to the lower-bound ``smem_pruner``.
+# The formulas follow each kernel's TTGIR operand rings, barriers and layout conversions. The allocator can reuse
+# storage between conversions and stages with disjoint lifetimes. The tests compare modeled sizes with the compiler
+# after shared-memory allocation.
 
 
 def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
@@ -1111,12 +1109,46 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
     elif ws and tc and not (tma_a or tma_b) and pointer_ws_extra_set:
         a_sets = b_sets = stages + 1
 
+    if not pointer_ws_extra_set and ws and tc and (tma_a or tma_b) and k.get("PIPELINE", "k_loop") == "k_loop":
+        size = a_sets * bm * bk * a_es + b_sets * rows * bk
+        # The load partition receives one i32 source row per token. When it
+        # quantizes A, it receives the calibrated FP32 scales alongside them.
+        gathered = args.get("GatherIdx") is not None
+        if gathered:
+            size += 4 * bm
+        if a_es > 1:
+            size += 4 * bm
+        ready_empty = (8 * stages,) * 2
+        if tma_a and tma_b:
+            # Two rank-3 rings, three rank-2 barriers, two TMA descriptors,
+            # a TMEM handle and three scalar arguments.
+            size += 2 * (8 + 3 * 4) + 3 * (8 + 2 * 4) + 3 * 8 + 3 * 4
+            if gathered:
+                size += 8 + 4  # shared rank-1 row-index memdesc
+            return shared_memory_end(size, ready_empty + (8, 8), 16) + 4
+        mma = (16,) if a_es == 1 else ()
+        worker_warps = 4 if tma_a and rows * bk < 8192 else 8
+        return shared_memory_end(size, ready_empty + mma + (8, 8), 16) + worker_warps
+
     barriers = mbarrier_bytes(a_sets, tma_a, b_sets, tma_b, tc)
     epilogue = 0
 
     if k.get("PIPELINE", "k_loop") != "k_loop":
         out = args["C"]
-        epilogue = bm * (config_dim(c, args, "BLOCK_SIZE_N") * out.shape[-1] // args["N"]) * out.element_size() // 4
+        store_cols = config_dim(c, args, "BLOCK_SIZE_N") * out.shape[-1] // args["N"]
+        if args.get("PreAct") is not None:
+            store_cols = rows
+        epilogue = bm * store_cols * out.element_size() // 4
+        if not pointer_ws_extra_set:
+            # The output-tile loop holds two operand rings while the previous
+            # tile converts its store layout. The gathered descriptor also
+            # exchanges half of the i32 row indices through shared memory.
+            size = a_sets * bm * bk * a_es + b_sets * rows * bk + epilogue
+            if args.get("GatherIdx") is not None:
+                size += 2 * bm
+            barriers = (8 * a_sets, 8 * b_sets, 16, 16)
+            schedule = () if k.get("PACKED_SCHEDULE") else (4 * args["NUM_EXPERTS_POW2"],) * 2
+            return shared_memory_end(size, barriers + schedule, 16) + 4
 
     return a_sets * bm * bk * a_es + b_sets * rows * bk + barriers + epilogue
 

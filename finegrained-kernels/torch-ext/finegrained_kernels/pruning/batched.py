@@ -17,7 +17,7 @@
 import torch
 import triton
 
-from ..compat import FP8_DTYPE, get_active_device_type, is_sm10x, sm_count
+from ..compat import FP8_DTYPE, get_active_device_type, is_sm10x, is_triton_greater_or_equal, sm_count
 from ..mma import MMA_N_ATOM_WIDTH
 from .shared import (
     affine_scales_stream,
@@ -34,18 +34,39 @@ from .shared import (
 
 
 def int_weight_only_batched_smem(c, args) -> int:
-    """``int_weight_only_matmul_batched_kernel`` (one token row per program, padded to BM MMA rows): ``num_stages - 1``
-    packed weight tiles and A tiles, plus the A tile the dot reads; the ``scalar`` reduce stages only an unbuffered
-    TMA weight tile. Measured fit verdicts: 11800 compiled configs over 3 launches, none mispredicted."""
+    """Shared staging for the batched integer-weight dot and scalar reduction."""
     k = c.kwargs
     rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
-    bk, stages = k["BLOCK_SIZE_K"], c.num_stages
+    bk, stages, warps = k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
     weight_tile = rows * (bk * 4 * args["B"].shape[-1] // args["K"])
     _, tma_b = tma_operands(c)
     if k.get("COMPUTE_MODE") == "scalar":
-        return weight_tile if tma_b else 0
-    a_tile = config_dim(c, args, "BLOCK_SIZE_M") * bk * args["A"].element_size()
-    return (stages - 1) * (weight_tile + a_tile + 8 * tma_b) + a_tile
+        return shared_memory_end(weight_tile, (8,), 16) if tma_b else 0
+    bm = config_dim(c, args, "BLOCK_SIZE_M")
+    a_tile = bm * bk * args["A"].element_size()
+    if args["A"].dtype not in (torch.bfloat16, torch.float16):
+        return (stages - 1) * (weight_tile + a_tile + 8 * tma_b) + a_tile
+    a_stages = token_row_stages(a_tile, warps, stages) if bm == 1 else stages - 1
+    groups = max(1, bk // args["SCALE_GROUP_K"])
+    group_tile = rows * groups
+    scratch = 0
+    accumulator_scratch = 0
+    if group_tile >= 32 * warps:
+        if k.get("SCALE_MODE") == "acc":
+            zero = args.get("Bz")
+            scratch = group_tile * zero.element_size() if zero is not None else 0
+            if bm == 1:
+                accumulator_scratch = 4 * rows
+        else:
+            scratch = group_tile * args["Bs"].element_size()
+            if groups >= 4:
+                scratch = min(scratch, 4 * 32 * warps)
+    # The 3.9 allocator reuses the staged A tile for the scale conversion
+    # in the TMA weight loop. The older allocator keeps both ranges.
+    reuse_a = tma_b and is_triton_greater_or_equal("3.9")
+    staging = max(a_tile, scratch) if reuse_a else a_tile + scratch
+    size = (stages - 1) * weight_tile + a_stages * a_tile + max(staging, accumulator_scratch)
+    return shared_memory_end(size, (8 * (stages - 1),), 16) if tma_b else size
 
 
 def gate_tile_cap_pruner(max_bn: int = 32):
@@ -197,11 +218,7 @@ def tensor_batched_smem(c, args) -> int:
 
 
 def mx_batched_smem(c, args) -> int:
-    """``mx_dynamic_matmul_batched_kernel`` (one token row per program): ``num_stages - 1`` weight tiles (FP4 packed,
-    byte-padded for a mixed FP8 x FP4 tcgen05 swap) with their scale tiles when ``affine_scales_stream``, plus the
-    quantized activation row padded to 16 MMA rows; unswapped, the raw activation tile streams too. The ``scalar``
-    reduce stages only an unbuffered TMA weight tile. Measured fit verdicts: 12720 compiled configs over 9 launches,
-    none mispredicted."""
+    """Weight and scale rings, token staging, and barriers in the batched scaled dot."""
     k = c.kwargs
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
     bk, stages, warps = k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
@@ -209,14 +226,35 @@ def mx_batched_smem(c, args) -> int:
     _, tma_b = tma_operands(c)
     b_k = k_bytes(b, bk)
     if k.get("COMPUTE_MODE") != "dot_scaled":
-        return rows * b_k if tma_b else 0
+        return shared_memory_end(rows * b_k, (8,), 16) if tma_b else 0
     fp4_acts = a.dtype in FP4_STORAGE or args.get("ACTIVATION_FORMAT") in ("mxfp4", "nvfp4")
     swap = k.get("SWAP_AB")
     if swap and b.dtype in FP4_STORAGE and not fp4_acts and tcgen05_dot(rows, warps):
         b_k = bk  # a mixed FP8 x FP4 tcgen05 MMA (kind::f8f6f4) reads FP4 padded to a byte per value
-    sb = bk // (16 if args["Bs"].dtype == torch.float8_e4m3fn else 32)
-    per_set = rows * b_k + (rows * sb if affine_scales_stream(args["Bs"], rows, sb, warps) else 0)
-    act_operand = 16 * (bk // 2 if fp4_acts else bk)  # the quantized activation row, padded to 16 MMA rows
+    sb = bk // args["SCALE_GROUP_K"]
+    scale_tma = args.get("SWIZZLED_SCALES") and rows >= 128
+    scale_streams = scale_tma or affine_scales_stream(args["Bs"], rows, sb, warps)
+    per_set = rows * b_k + (rows * sb if scale_streams else 0)
+    act_operand = MMA_N_ATOM_WIDTH * (bk // 2 if fp4_acts else bk)
+    barriers = (8 * (stages - 1),) if tma_b or scale_tma else ()
+    scratch = 0
     if swap:
-        return (stages - 1) * per_set + act_operand
-    return (stages - 1) * (per_set + k["BLOCK_SIZE_M"] * bk * a.element_size()) + act_operand
+        row_bytes = k_bytes(a, bk)
+        streamed = token_row_stages(row_bytes, warps, stages) * row_bytes
+        if scale_tma and args.get("As") is not None:
+            # The native dot holds the activation scale ring next to the
+            # weight transfer barrier. The allocator places the larger one first.
+            scale_ring = (stages - 1) * sb
+            barriers = (8, *sorted((*barriers, scale_ring), reverse=True))
+        else:
+            # The A scale exchange shares the one MMA completion barrier.
+            barriers = (max(8, sb), *barriers)
+    else:
+        streamed = (stages - 1) * k["BLOCK_SIZE_M"] * bk * a.element_size()
+        if not is_triton_greater_or_equal("3.9"):
+            # The older warp MMA lowers the scaled activation operand through BF16.
+            act_operand = k["BLOCK_SIZE_M"] * bk * 2
+        elif b.dtype == FP8_DTYPE and not (tma_b or scale_streams):
+            # A synchronous scale load uses a shared conversion tile beside the FP8 operand.
+            scratch = rows * sb
+    return shared_memory_end((stages - 1) * per_set + act_operand + streamed + scratch, barriers, 16)

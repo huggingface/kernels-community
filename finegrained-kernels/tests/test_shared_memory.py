@@ -187,6 +187,78 @@ def test_tensor_grouped_swapped_shared_matches_compiled_kernel(static):
         assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
 
 
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="warp-specialized grouped FP8 allocation model requires Triton 3.8+",
+)
+def test_tensor_grouped_tma_shared_matches_compiled_kernel():
+    problem = Problem(weights="fp8_rowwise", gate=True, bias=True, S=64, N=1024, K=2048)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["WARP_SPEC"] and c.kwargs["BLOCK_SIZE_M"] == 128
+        and c.kwargs["BLOCK_SIZE_N"] == c.kwargs["BLOCK_SIZE_K"] == 128
+        and "host_descriptor" in (c.kwargs["A_MEMORY_MODE"], c.kwargs["B_MEMORY_MODE"])
+        and c.num_stages in (3, 4)
+    ]
+    assert {c.kwargs["PIPELINE"] for c in configs} == {"k_loop", "tile_loop", "flattened"}
+    for config in configs:
+        compiled = compile_config(kernel, config, launch)
+        predicted = shared.fp8_dot_smem(config, launch)
+        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="batched scaled MMA shared allocation model requires Triton 3.8+",
+)
+@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))
+def test_mx_batched_scaled_shared_matches_compiled_kernel(weights):
+    problem = Problem(weights=weights, gate=True, swizzled=weights == "nvfp4", S=32, N=512, K=1024)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.batched.mx_dynamic_matmul_batched_kernel
+    launch = capture_launch(kernel, _op, problem, "batched", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["COMPUTE_MODE"] == "dot_scaled" and c.num_stages in (2, 5)
+        and c.kwargs["BLOCK_SIZE_N"] in (32, 128) and c.kwargs["BLOCK_SIZE_K"] in (256, 512)
+    ]
+    assert configs
+    for config in configs:
+        compiled = compile_config(kernel, config, launch)
+        predicted = internals.pruning.batched.mx_batched_smem(config, launch)
+        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="batched INT allocation model requires Triton 3.8+ on sm_10x",
+)
+def test_int_batched_dot_shared_matches_compiled_kernel():
+    problem = Problem(weights="int4", zero_points=True, S=32, N=512, K=1024)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.batched.int_weight_only_matmul_batched_kernel
+    launch = capture_launch(kernel, _op, problem, "batched", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["COMPUTE_MODE"] == "dot" and c.num_stages in (2, 5) and c.num_warps in (4, 16)
+        and c.kwargs["BLOCK_SIZE_N"] == 128 and c.kwargs["BLOCK_SIZE_K"] in (64, 512)
+    ]
+    assert configs
+    for config in configs:
+        compiled = compile_config(kernel, config, launch)
+        predicted = internals.pruning.batched.int_weight_only_batched_smem(config, launch)
+        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+
+
 @pytest.mark.skipif(
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.9")),
     reason="narrow warp-specialized block FP8 tiles require Triton 3.9+ on sm_10x",
