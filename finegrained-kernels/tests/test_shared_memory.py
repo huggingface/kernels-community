@@ -1091,8 +1091,9 @@ def test_block_fp8_tma_shared_matches_compiled_kernel():
 
 
 @requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (89, 100, 120, sm121))
 @pytest.mark.parametrize("epilogue", EPILOGUES)
-def test_block_fp8_persistent_shared_matches_compiled_limit(epilogue):
+def test_block_fp8_persistent_shared_matches_compiled_limit(cuda_arch, epilogue):
     gate, bias, dtype = epilogue
     problem = Problem(weights="fp8_128x128", gate=gate, bias=bias, dtype=dtype, S=256, N=2048, K=2048)
     a, ids = _routed(problem)
@@ -1111,8 +1112,9 @@ def test_block_fp8_persistent_shared_matches_compiled_limit(epilogue):
         bm, rows = meta["BLOCK_SIZE_M"], shared.weight_rows(launch, meta["BLOCK_SIZE_N"])
         bk = launch["block_k"]
         compiled = allocate_config(kernel, config, launch)
-        assert_shared_allocations(compiled, config, (stages * bm * bk, stages * rows * bk),
-                                  (8 * stages, 8 * stages, 16, 16))
+        if cuda_arch != 89:
+            barriers = (8 * stages, 8 * stages, 16, 16) if cuda_arch == 100 else (8 * stages,) * 4
+            assert_shared_allocations(compiled, config, (stages * bm * bk, stages * rows * bk), barriers)
         assert dense.block_dynamic_2d_smem(config, launch) == compiled.shared, str(config)
         assert (repr(config) in kept) == (compiled.shared <= limit), str(config)
 

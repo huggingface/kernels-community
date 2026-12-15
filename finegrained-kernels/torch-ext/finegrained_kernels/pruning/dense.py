@@ -1090,15 +1090,29 @@ def block_static_2d_tmem(c, args) -> int:
     return columns * (2 if pipelined and c.kwargs.get("WARP_SPEC") else 1)
 
 
-def block_dynamic_2d_smem(c, args) -> int:
+def block_dynamic_2d_smem(c, args) -> int | None:
     """Shared allocations for the block-scaled FP8 dot."""
-    if not is_sm10x():
-        raise UnsupportedSharedMemoryTarget
-
     k = c.kwargs
     bm, bn, stages = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_N"], c.num_stages
     rows = weight_rows(args, bn)
-    if is_triton_greater_or_equal("3.8") and k.get("PIPELINE", "k_loop") != "k_loop":
+    persistent = k.get("PIPELINE", "k_loop") != "k_loop"
+    if not is_sm10x():
+        arch = _tensor_2d_cuda_arch()
+        if arch not in (89, 120, 121) or not is_triton_greater_or_equal("3.8"):
+            raise UnsupportedSharedMemoryTarget
+        if not persistent:
+            return None
+        bk = args["block_k"]
+        if arch == 89:
+            # Emulated descriptor loads are synchronous and reuse one B exchange.
+            return bm * bk + min(rows * bk, 8192 * c.num_warps)
+        width = args["C"].element_size()
+        scratch = mma_v2_store_smem(bm, rows, bn, c.num_warps, width)
+        rings = stages * (bm + rows) * bk
+        # The output exchange shares capacity with the partition's captures.
+        return shared_memory_end(rings + max(scratch, 132), (8 * stages,) * 4) + 4
+
+    if is_triton_greater_or_equal("3.8") and persistent:
         rings = stages * (bm + rows) * args["block_k"]
         store_scratch = epilogue_store_scratch(c, args)
         # The previous tile's store conversion overlaps the next tile's operands.
