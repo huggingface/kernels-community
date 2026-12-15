@@ -17,8 +17,15 @@
 import torch
 import triton
 
-from ..compat import is_sm10x, is_triton_greater_or_equal
-from .shared import UnsupportedSharedMemoryTarget, persistent_store_smem, shared_memory_end, tcgen05_dot, tma_operands
+from ..compat import is_nvidia, is_sm10x, is_triton_greater_or_equal
+from .shared import (
+    UnsupportedSharedMemoryTarget,
+    mma_v2_store_smem,
+    persistent_store_smem,
+    shared_memory_end,
+    tcgen05_dot,
+    tma_operands,
+)
 
 
 def warp_partition_warps(default_warps, register_counts, minimum_warps):
@@ -246,14 +253,84 @@ def _specialized_tcgen05(c, a, b, indices, cast_a, cast_b, offset_a, grouped, ne
     return (sets if cast_a else stages) * a + (1 if cast_b else 2) * b + 16 * subtiles
 
 
+def _mma_sync_smem(c, args) -> int:
+    """Shared memory of the emulated-descriptor and pointer paths on SM8x."""
+    meta = c.kwargs
+    bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    stages, warps = c.num_stages, c.num_warps
+    tma_a, tma_b = tma_operands(c)
+    ws = meta.get("WARP_SPEC")
+    subtiles = meta.get("N_SUBTILES", 1)
+    grouped = "STORE" in args
+    split = meta.get("SPLIT_K", 1) > 1
+    k_slices = meta.get("K_SLICES", 1)
+    output_width = args["C"].element_size()
+    cast_a = args["A"].dtype == torch.float16
+    a, b = 2 * bm * bn, 2 * bn * bk
+    legacy_ws = ws and warps == 16 and not is_triton_greater_or_equal("3.9")
+    synchronous = ws and not legacy_ws
+    a_stream = not (tma_a or synchronous) and args["A"].data_ptr() % 16 == 0 and a >= 128 * warps
+    b_stream = args["B"].stride(-1) != 1 and not synchronous
+    a_live = (stages - 1) * a if a_stream else a
+    b_exchange = min(b, 512 * warps * (2 if bn >= 64 and bk == 8 * warps else 1))
+    b_live = (stages - 1) * b if b_stream else b_exchange if grouped and tma_b else b
+
+    if k_slices > 1:
+        # An asynchronously loaded activation ring can double as the layout
+        # exchange after the reduction. With an emulated A descriptor, the
+        # exchange shares its scratch with the synchronous activation instead.
+        if b_stream:
+            exchange = a if output_width == 4 else 2 * a // k_slices
+            scratch = a_live if a_stream else min(exchange, 1024 * warps)
+            return b_live + scratch
+        loop = (a_live if a_stream else 0) + 32 * min(bk, 128)
+        return max(loop, output_width * min(bm, 16) * min(bk, 64))
+    if meta.get("SWAP_AB") and not b_stream:
+        # The weight enters the swapped dot through an exchange sized
+        # for the active warps, instead of a shared-memory operand tile.
+        b_exchange = 4 * min(bm, 8) * min(bk, 32 if warps <= 2 else 64)
+        width = 4 if split else output_width
+        if output_width == 4:
+            store = width * min(bm * bk, 2048 * warps)
+        else:
+            rows = min(bm, 8) if split else bm
+            cols = bk if split or warps >= 4 else min(bk, 256)
+            store = width * rows * cols
+        return max((a_live if a_stream else 0) + b_exchange, store)
+    # A cast from synchronous FP16 reuses the weight staging region.
+    if legacy_ws:
+        # The older pipeliner keeps a separate ring for each async operand subtile.
+        if a_stream:
+            a_live *= subtiles
+        if b_stream:
+            b_live *= subtiles
+    loop = (max(a_live, b_live) if cast_a and not (a_stream or b_stream) else a_live + b_live) // subtiles
+    if output_width == 4:
+        store = mma_v2_store_smem(bm, bk, bk, warps, output_width, chained=subtiles > 1)
+    else:
+        store = output_width * min(bm, 64) * min(bk, 64)
+        if legacy_ws:
+            # A full warp of vectorized stores holds 256 BF16 or FP16 values.
+            # A wider two-subtile dot reuses one half of that exchange.
+            cols = min(bk, 256)
+            rows = min(bm, 64) if subtiles > 1 and bk >= 256 else bm
+            store = output_width * rows * cols
+    return max(loop, store)
+
+
 def dgrad_mma_smem(c, args):
     """Shared allocation of the full-precision dense and grouped dgrad loops."""
+    a, b = args["A"], args["B"]
     if (
-        not is_sm10x() or not is_triton_greater_or_equal("3.8") or args["Bs"] is not None
-        or args["A"].dtype not in (torch.bfloat16, torch.float16)
-        or args["B"].dtype not in (torch.bfloat16, torch.float16)
-        or not (args["A"].is_contiguous() and args["B"].is_contiguous())
+        not is_triton_greater_or_equal("3.8") or args["Bs"] is not None
+        or a.dtype not in (torch.bfloat16, torch.float16)
+        or b.dtype not in (torch.bfloat16, torch.float16) or not a.is_contiguous()
     ):
+        raise UnsupportedSharedMemoryTarget
+    if is_nvidia() and torch.cuda.get_device_capability()[0] == 8:
+        if b.is_contiguous() or b.stride(-2) == 1 and b.data_ptr() % 16 == 0 and "STORE" not in args:
+            return _mma_sync_smem(c, args)
+    if not is_sm10x() or not b.is_contiguous():
         raise UnsupportedSharedMemoryTarget
 
     k = c.kwargs

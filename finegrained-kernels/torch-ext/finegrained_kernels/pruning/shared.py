@@ -1009,6 +1009,40 @@ def weight_only_grouped_tmem(c, args) -> int:
     return accumulator_buffers(c) * rows
 
 
+def mma_v2_store_smem(bm, mma_cols, store_cols, warps, width, *, chained=False):
+    # Triton's MMA v2 warp layout balances 16x8 instruction tiles. For
+    # chained dots, AccelerateMatmul puts the warps on the longer axis.
+    mma_m, mma_n = 16, 8
+    if chained:
+        if bm >= mma_cols:
+            mma_m *= warps
+        else:
+            mma_n *= warps
+    else:
+        while mma_m * mma_n < 16 * 8 * warps:
+            if bm // mma_m >= mma_cols // mma_n:
+                mma_m *= 2
+            else:
+                mma_n *= 2
+
+    values_per_lane = min(16 // width, bm * store_cols // (32 * warps))
+    n_lanes = min(32, store_cols // values_per_lane)
+    n_warps = min(warps, store_cols // (n_lanes * values_per_lane))
+    blocked_n = n_lanes * values_per_lane * n_warps
+    blocked_m = min(bm, 32 // n_lanes * (warps // n_warps))
+
+    # The exchange repeats register-local rows and columns common to both layouts.
+    # MMA's second group of eight rows is also register-local.
+    split_gate = store_cols != mma_cols
+    rows = min(bm, max(mma_m, blocked_m))
+    if blocked_m <= 8:
+        rows //= 2
+    cols = max(mma_n // (2 if split_gate else 1), blocked_n)
+    # The bank layout retains one additional repetition for vectorization.
+    retain_rep = (split_gate and (blocked_n < 256 or mma_m == blocked_m)) if width == 2 else not split_gate
+    return min(bm * store_cols, rows * cols * (2 if retain_rep else 1)) * width
+
+
 def _grouped_fp8_sm12x_smem(c, args, a, b):
     """The grouped MMA v2 loop stages both dot operands on SM12x."""
     stages = c.num_stages

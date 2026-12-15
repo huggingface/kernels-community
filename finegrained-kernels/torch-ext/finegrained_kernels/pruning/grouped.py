@@ -26,6 +26,7 @@ from ..compat import (
     get_accelerator_autotuning_configs,
     get_active_device_type,
     int_scale_mode_configs,
+    is_nvidia,
     is_sm10x,
     is_sm90,
     is_triton_greater_or_equal,
@@ -722,6 +723,13 @@ def dgrad_grouped_warps_pruner():
     }
 
     def ok(c, args):
+        # A100 and RTX 4090, Triton 3.8 and 3.9: all 118 full-precision WS probes failed in the pipeliner.
+        if (
+            c.kwargs.get("WARP_SPEC") and args.get("Bs") is None
+            and is_nvidia() and torch.cuda.get_device_capability()[0] == 8
+            and is_triton_greater_or_equal("3.8")
+        ):
+            return False
         # B200, Triton 3.8 and 3.9: descriptor gathers failed relayout outside 128-row, four-warp tiles.
         if (
             args.get("ScatterIdx") is not None and c.kwargs.get("WARP_SPEC")

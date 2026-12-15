@@ -566,12 +566,16 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
 
 
 @requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (80, 89, 100))
 @pytest.mark.parametrize(
-    "layout,offset",
-    (("dense", ""), ("sorted", ""), ("scattered", ""), ("accumulate", ""), ("dense", "A"), ("scattered", "B")),
+    "layout,offset,output_dtype",
+    (
+        ("dense", "", None), ("sorted", "", None), ("scattered", "", None), ("accumulate", "", None),
+        ("dense", "A", None), ("scattered", "B", None), ("dense", "A", torch.float32),
+    ),
 )
 @pytest.mark.parametrize("cast", ("none", "activation", "weight", "both"))
-def test_full_precision_dgrad_matches_compiled_memory(layout, offset, cast):
+def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dtype, cast, cuda_arch):
     n = k = 1024
     grouped = layout != "dense"
     backward = internals.backward
@@ -596,7 +600,7 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, cast):
         launch = capture_launch(kernel, backward.dgrad_matmul_grouped, dy, weight, None, expert_start, 32, 1, **indices)
     else:
         kernel = backward.dgrad_matmul_2d_kernel
-        launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, weight, None, 32, 1)
+        launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, weight, None, 32, 1, output_dtype=output_dtype)
     limit = shared.sm_shared_memory_limit()
     with patch.object(shared, "TMEM_COLUMNS", float("inf")):
         configs = configs_without_shared_memory_pruning(kernel, launch)
