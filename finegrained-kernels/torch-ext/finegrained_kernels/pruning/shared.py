@@ -1054,6 +1054,48 @@ def mma_v2_store_smem(bm, mma_cols, store_cols, warps, width, *, chained=False):
     return min(bm * store_cols, rows * cols * (2 if retain_rep else 1)) * width
 
 
+def _grouped_fp8_ada_smem(c, args, bm, rows, bk):
+    """Shared operand tiles and epilogue exchange for Ada's emulated descriptors."""
+    warps = c.num_warps
+    tma_a, tma_b = tma_operands(c)
+    raw_a = args["A"].element_size() != 1
+    b = rows * bk
+    offset_a = args["A"].data_ptr() % 16 != 0
+    offset_b = args["B"].data_ptr() % 16 != 0
+    # Ada's ordered schedule pipelines the already quantized activation.
+    ordered_ws = c.kwargs.get("WARP_SPEC") and not c.kwargs.get("PACKED_SCHEDULE")
+    packed_ws = c.kwargs.get("WARP_SPEC") and c.kwargs.get("PACKED_SCHEDULE") and warps < 16
+    a = bm * bk * (1 if ordered_ws else args["A"].element_size())
+
+    if tma_b:
+        # The emulated descriptor converts a slice of the weight tile into
+        # the warp MMA layout. Narrow warpgroups reuse the exchange across rows.
+        if warps == 2:
+            copy_limit = min(16384, max(8192, 128 * rows)) if bm == 128 else 16384
+        else:
+            copy_limit = b if warps == 4 and rows == 512 else 8192 * warps
+            if warps == 4 and (packed_ws and offset_a and rows >= 256 or ordered_ws and not tma_a and rows >= 128):
+                copy_limit = max(copy_limit, 128 * bk)
+        b = min(b, copy_limit)
+    elif not (packed_ws or offset_b):
+        b *= c.num_stages - 1
+
+    if not (tma_a or packed_ws or offset_a):
+        a *= c.num_stages - 1
+    loop = max(a, b) if raw_a and (packed_ws or offset_a and tma_b and not ordered_ws) else a + b
+
+    width = args["C"].element_size()
+    if args.get("GATE"):
+        store_cols = rows if args.get("ACT_FN") is None else rows // 2
+        store = mma_v2_store_smem(bm, rows, store_cols, warps, width)
+        preact = args.get("PreAct")
+        if preact is not None:
+            store = max(store, mma_v2_store_smem(bm, rows, rows, warps, preact.element_size()))
+    else:
+        store = width * min(bm * rows, 2048 * warps) if warps == 16 else 0
+    return max(loop, store)
+
+
 def _grouped_fp8_sm12x_smem(c, args, a, b):
     """The grouped MMA v2 loop stages both dot operands on SM12x."""
     stages = c.num_stages
@@ -1089,7 +1131,11 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
         grouped and is_nvidia() and torch.cuda.get_device_capability()[0] == 12
         and is_triton_greater_or_equal("3.8")
     )
-    if not (is_sm10x() or hopper_grouped or consumer_grouped):
+    ada_grouped = (
+        grouped and is_nvidia() and torch.cuda.get_device_capability() == (8, 9)
+        and is_triton_greater_or_equal("3.8")
+    )
+    if not (is_sm10x() or hopper_grouped or consumer_grouped or ada_grouped):
         raise UnsupportedSharedMemoryTarget
 
     k = c.kwargs
@@ -1098,6 +1144,8 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
     a_es = args["A"].element_size()
     ws = k.get("WARP_SPEC")
     tma_a, tma_b = tma_operands(c)
+    if ada_grouped:
+        return _grouped_fp8_ada_smem(c, args, bm, rows, bk)
     if consumer_grouped:
         return _grouped_fp8_sm12x_smem(c, args, bm * bk * a_es, rows * bk)
     if hopper_grouped:

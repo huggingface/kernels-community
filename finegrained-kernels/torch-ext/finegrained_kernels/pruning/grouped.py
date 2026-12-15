@@ -310,13 +310,19 @@ def tensor_grouped_configs():
 
 
 def tensor_grouped_warp_spec_pruner():
-    # H100 target, Triton 3.9: WS failed TaskIdPropagation in 24/24 packed or M-major schedule probes.
-    return config_filter(
-        lambda c, args: not (
-            c.kwargs.get("WARP_SPEC") and (c.kwargs.get("PACKED_SCHEDULE") or c.kwargs.get("GROUP_SIZE_M") == 1)
-        ),
-        when=lambda args: is_sm90() and is_triton_greater_or_equal("3.9"),
-    )
+    def ok(c, args):
+        if not c.kwargs.get("WARP_SPEC"):
+            return True
+        packed = c.kwargs.get("PACKED_SCHEDULE")
+        # RTX 4090, Triton 3.8 and 3.9: 80 row-major unpacked WS probes failed in NVGPUWarpSpecialization.
+        if is_nvidia() and torch.cuda.get_device_capability() == (8, 9) and is_triton_greater_or_equal("3.8"):
+            return packed or c.kwargs.get("GROUP_SIZE_M") != 1
+        # H100, Triton 3.9: 24 packed or M-major WS probes failed in TaskIdPropagation.
+        if is_sm90() and is_triton_greater_or_equal("3.9"):
+            return not (packed or c.kwargs.get("GROUP_SIZE_M") == 1)
+        return True
+
+    return config_filter(ok)
 
 
 def mx_weight_only_grouped_configs():
