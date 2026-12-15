@@ -119,8 +119,20 @@ def dgrad_subtile_pruner(min_rows: int = 16):
             and args.get("INT_BITS") in (2, 4) and args.get("BsGlobal") is None and is_sm10x()
             and is_triton_greater_or_equal("3.8") and not is_triton_greater_or_equal("3.9")
         ):
-            # B200, Triton 3.8.0: mixed INT2/INT4 subtiles below 16,384 decoded values fail partition relayout.
-            return bn // sub * meta["BLOCK_SIZE_K"] >= 16384
+            bk, bm = meta["BLOCK_SIZE_K"], meta["BLOCK_SIZE_M"]
+            # B200, Triton 3.8.0: 147 mixed INT2/INT4 probes below this bound failed partition relayout.
+            if bn // sub * bk < 16384:
+                return False
+            symmetric = args.get("Bz") is None and args.get("Perm") is None
+            if symmetric and "STORE" in args and c.num_warps == 8 and args["A"].dtype == torch.bfloat16:
+                bits = args["INT_BITS"]
+                sorted_rows = args.get("ScatterIdx") is None and args.get("GatherIdx") is None
+                # B200, Triton 3.8.0: 16 sorted and three routed/sorted INT2/4 probes failed PTXAS allocation.
+                if sorted_rows and bn in (128, 256) and c.num_stages in (2, 5):
+                    if bm == 64 and bk == 512 or bits == 4 and bm in (64, 128) and bk == 256:
+                        return False
+                if bits == 2 and (bm, bn, bk) == (128, 128, 256) and c.num_stages == 5:
+                    return False
         return True
 
     return config_filter(ok)

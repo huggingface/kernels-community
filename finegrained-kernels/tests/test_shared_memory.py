@@ -815,6 +815,13 @@ def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):
     assert sample.keys() == ({128, 256} if shared.is_triton_greater_or_equal("3.9") else {256})
     for config in sample.values():
         assert compile_config(kernel, config, launch).metadata.shared <= shared.sm_shared_memory_limit()
+    if grouped:
+        # Isolate the partition legality check from the byte and column limits.
+        boundary = sample[256]
+        wide_decode = internals.compat.clone_config(boundary, num_warps=8, BLOCK_SIZE_K=512)
+        pruner = internals.pruning.grouped.dgrad_subtile_pruner()
+        kept = pruner([boundary, wide_decode], launch)
+        assert (wide_decode in kept) == shared.is_triton_greater_or_equal("3.9")
 
 
 @requires_triton_38
