@@ -243,8 +243,10 @@ jobs:
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
     runs-on:
       group: ${{ matrix.runner }}
-    # PR builds get 10h; release builds get 20h (more variants to compile).
-    timeout-minutes: ${{ inputs.mode == 'pr' && 600 || 1200 }}
+    # PR builds get 10h; release builds get 30h (more variants to compile).
+    # The 30h release timeout is needed for XPU flash-attn2 and is a temporary
+    # workaround until we have a better solution.
+    timeout-minutes: ${{ inputs.mode == 'pr' && 600 || 1800 }}
     # id-token: write is needed for Sigstore signing.
     permissions:
       contents: read
