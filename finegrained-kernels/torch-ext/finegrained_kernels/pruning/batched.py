@@ -17,7 +17,7 @@
 import torch
 import triton
 
-from ..compat import FP8_DTYPE, get_active_device_type, is_sm10x, is_triton_greater_or_equal, sm_count
+from ..compat import FP8_DTYPE, get_active_device_type, is_nvidia, is_sm10x, is_triton_greater_or_equal, sm_count
 from ..mma import MMA_N_ATOM_WIDTH
 from .shared import (
     affine_scales_stream,
@@ -36,7 +36,10 @@ from .shared import (
 
 def dgrad_batched_smem(c, args) -> int:
     """Shared layout exchange for the batched gradient's FP32 scalar reduction."""
-    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+    if not (is_nvidia() and is_triton_greater_or_equal("3.8")):
+        raise UnsupportedSharedMemoryTarget
+    major, _ = torch.cuda.get_device_capability()
+    if major not in (8, 9, 10, 12):
         raise UnsupportedSharedMemoryTarget
 
     bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "NK")
@@ -52,11 +55,16 @@ def dgrad_batched_smem(c, args) -> int:
         store = 8 * bk if permuted and bk >= 8 * threads else 0
         return max(unpack, store)
 
-    store = 0
-    if bk > threads:
-        store = (4 + width) * bk if permuted else min(width * bk, 16 * threads)
+    # The indexed store exchanges its i32 indices and FP32 values before
+    # rounding the output. Before Hopper the contiguous store moves all BK values.
+    store = width * bk if major < 9 else min(width * bk, 16 * threads)
+    if permuted:
+        store = 8 * bk
+    if bk <= threads:
+        store = 0
     reduction = 4 * threads if bk < threads else 0
-    dy_tile = 4 * min(bn, threads * max(1, threads // bk)) if bn >= threads else 0
+    dy_rows = 4 * threads if major < 9 else threads * max(1, threads // bk)
+    dy_tile = 4 * min(bn, dy_rows) if bn >= threads else 0
     if args["INT_BITS"] == 8:
         # Four int8 values come from each word. A warp covers up to 128
         # columns before the reduction hands partials across warps.
@@ -66,7 +74,8 @@ def dgrad_batched_smem(c, args) -> int:
             store = 8 * bk
         else:
             store = width * bk if width == 2 and bk > 4 * threads else 0
-        return max(reduction, dy_tile, store, 2 * min(bn * groups, 2 * threads))
+        scale_columns = (8 if major < 9 else 2) * threads
+        return max(reduction, dy_tile, store, 2 * min(bn * groups, scale_columns))
     if args["B"].dtype == torch.uint32:
         reduction = 2 * warps * min(bk, 256)
         if bk >= 512 and warps <= 4:
@@ -76,13 +85,28 @@ def dgrad_batched_smem(c, args) -> int:
         decoded = 2 * bn * bk if bn * 16 <= threads and bk * 8 <= threads else 0
         return max(reduction, store, decoded, 2 * min(bn * groups, 8 * threads))
 
+    if args["B"].dtype == torch.uint8:
+        # The software FP4 unpack on pre-Blackwell uses two FP32 partials
+        # per thread until K spans the two values in a packed byte.
+        reduction = 8 * threads if bk < 2 * threads else 0
+        if major == 9 and bk == threads == 64 and bn >= threads:
+            dy_tile = 4 * min(bn, 2 * threads)
+        store = width * bk if bk >= 256 and bk != 2 * threads else 0
+        scale_tile = bn * groups
+        if args["Bs"].dtype == torch.float8_e4m3fn:
+            scale = min(scale_tile, 16 * threads)
+        else:
+            scale = 4 * min(scale_tile, 4 * threads) if scale_tile >= threads else 0
+        return max(reduction, store, dy_tile, scale)
+
     scale = 0
     if args["Bs"] is not None:
         if args["SCALE_ROW_DIV"] == 1:
             # The FP32 scale exchange can move four scale values per thread.
             scale = 4 * min(bn * groups, 4 * threads)
         elif bn * groups >= threads:
-            scale = 4 * min(bn * groups, threads * (groups if warps >= 8 else 1))
+            scale_lanes = max(4 if major < 9 else 1, groups if warps >= 8 else 1)
+            scale = 4 * min(bn * groups, threads * scale_lanes)
     return max(reduction, store, dy_tile, scale)
 
 

@@ -551,15 +551,18 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
 
 
 @pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="batched gradient allocation model requires Triton 3.8+ on sm_10x",
+    not (shared.is_nvidia() and shared.is_triton_greater_or_equal("3.8")
+         and torch.cuda.get_device_capability()[0] in (8, 9, 10, 12)),
+    reason="batched gradient allocation model requires Triton 3.8+ on a modeled CUDA target",
 )
 @pytest.mark.parametrize(
     "weights,permute",
     [(weights, False) for weights in ("bf16", "fp8_128x128", "mxfp8", "mxfp4", "nvfp4", "int2", "int4", "int8")]
-    + [(weights, True) for weights in ("int2", "int4", "int8")],
+    + [(weights, True) for weights in ("bf16", "int2", "int4", "int8")],
 )
 def test_dgrad_batched_shared_matches_compiled_kernel(weights, permute):
+    if weights in ("fp8_128x128", "mxfp8", "nvfp4") and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("E4M3 requires SM89 or later")
     e, n, k = 4, 1024, 1024
     b, scales, global_scale = WEIGHTS[weights]["make"](n, k, e)
     bits = int(weights.removeprefix("int")) if weights.startswith("int") else 0

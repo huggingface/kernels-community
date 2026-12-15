@@ -4,8 +4,8 @@
 The model takes the launch arguments and the candidate config and returns shared-memory bytes. Tensor-memory columns,
 where applicable, have their own formula. Keep compilation and inspection in the tests. Production pruning uses
 the formula directly and the device's shared-memory limit. The formula selects the lowering for the active GPU and
-Triton release. If that lowering has no byte formula, it raises `UnsupportedSharedMemoryTarget`, and the pruner
-uses the kernel's existing compatibility filter.
+Triton release. Add its allocation formula and regression probe whenever an optimization introduces a different
+lowering.
 
 TTGIR is target-specific. Check its `ttg.target` attribute before comparing allocations. The same `tl.dot`
 can lower to `mma.sync` on Ada, `warp_group_dot` on Hopper, or `tc_gen5_mma` on datacenter Blackwell, with
@@ -58,7 +58,9 @@ alongside the byte check. [Allocation tests](tests/test_shared_memory.py)
   attributes when the explicit allocations alone cannot explain the total. Trace where the conversions run
   relative to the live buffers. The epilogue can reuse storage from the main loop. Count simultaneous live
   regions and alignment, using a maximum for regions that reuse the same space. Include the physical store
-  width for FP32 raw gate output and packed output formats.
+  width for FP32 raw gate output and packed output formats. An indexed dgrad store can exchange FP32 values
+  before casting to BF16, so count the conversion's operand type. Packed FP4 on pre-Blackwell CUDA targets can
+  also exchange a different layout from the Blackwell word-decoding path.
 - **Tensor memory.** On Blackwell, also inspect the `ttng.tmem_alloc` operations and `metadata.tmem_size`.
   A warp-specialized FP8 dot can double-buffer its accumulator. An inline activation cast can live in tensor
   memory alongside that accumulator. Test both limits when the kernel uses both memory spaces.
