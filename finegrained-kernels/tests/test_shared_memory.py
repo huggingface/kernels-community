@@ -367,6 +367,24 @@ def test_mx_batched_short_scale_shared_matches_compiled_kernel(weights):
         assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
+@requires_triton_38
+@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))
+@pytest.mark.parametrize("swizzled", (False, True))
+@pytest.mark.parametrize("gate", (False, True))
+def test_mx_batched_scalar_shared_matches_compiled_limit(weights, swizzled, gate):
+    problem = Problem(
+        weights=weights, activation_format=weights, swizzled=swizzled, gate=gate, S=32, N=1024, K=2048,
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.batched.mx_dynamic_matmul_batched_kernel
+    launch = capture_launch(kernel, _op, problem, "batched", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch) if c.kwargs["COMPUTE_MODE"] == "scalar"
+    ]
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.batched.mx_batched_smem, configs=configs)
+
+
 @pytest.mark.slow
 @requires_triton_38
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))

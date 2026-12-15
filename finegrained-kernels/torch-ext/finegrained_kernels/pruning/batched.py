@@ -26,6 +26,7 @@ from .shared import (
     FP4_STORAGE,
     k_bytes,
     shared_memory_end,
+    swizzled_scale_tma,
     tcgen05_dot,
     tma_operands,
     UnsupportedSharedMemoryTarget,
@@ -555,21 +556,42 @@ def _mx_batched_scalar_smem(c, args, rows, bk, weight_row_bytes, tma_b):
     if tma_b:
         return shared_memory_end(rows * weight_row_bytes, (8,))
 
-    threads = 32 * c.num_warps
+    warps = c.num_warps
+    threads = 32 * warps
     groups = bk // args["SCALE_GROUP_K"]
     scale_tile = rows * groups
     store = rows * (4 if args.get("GATE") else args["C"].element_size())
     activation_format = args.get("ACTIVATION_FORMAT")
-    if args["A"].dtype in FP4_STORAGE:
-        if args.get("SWIZZLED_SCALES") and rows >= 128:
-            # With pointer weights the swizzled scales have their own TMA buffer.
-            return shared_memory_end(scale_tile, (8,))
+    packed_a = args["A"].dtype in FP4_STORAGE
+    swizzled = args.get("SWIZZLED_SCALES")
+    if swizzled and swizzled_scale_tma(rows, groups):
+        # A pointer weight can still use a separate descriptor for its scales.
+        scale_buffer = shared_memory_end(scale_tile, (8,))
+        reduced = 0
+        swap = c.kwargs.get("SWAP_AB")
+        if activation_format == "mxfp8" and groups // 2 <= warps <= groups:
+            reduced = 4 * scale_tile
+        elif activation_format == "mxfp4" and not packed_a and groups >= warps:
+            if not swap or is_triton_greater_or_equal("3.9"):
+                reduced = 4 * min(scale_tile, 4 * threads)
+        return max(scale_buffer, reduced)
+
+    if activation_format == "nvfp4":
+        token = 2 * bk if threads <= bk * rows // 32 else 0
+        # The affine exchange can share one register repetition at eight
+        # values per thread. The swizzled load keeps the full eight-value panel.
+        panel = 8
+        if not swizzled and (groups == 8 or groups > 4 and scale_tile == 8 * threads):
+            panel = 4
+        values = min(scale_tile, panel * threads)
+        reduced = 4 * values if scale_tile >= 4 * threads else 0
+    elif packed_a:
         token = 2 * bk if bk <= threads <= bk * rows // 32 else 0
         reduced = 4 * min(scale_tile, 8 * threads) if scale_tile >= 4 * threads else 0
     elif activation_format == "mxfp4":
         token = 4 * threads if bk >= threads else 2 * bk if threads <= 4 * bk else 0
         # A two-group layout exchanges twice as many rows per warp as the wider layouts.
-        groups_per_thread = 8 if groups == 2 else groups
+        groups_per_thread = 4 if swizzled else 8 if groups == 2 else groups
         reduced = 4 * min(scale_tile, groups_per_thread * threads) if scale_tile >= 2 * threads else 0
     else:
         # FP8 uses word products and exchanges the reduced scale groups.
