@@ -9,6 +9,7 @@ from .shared import (
     shared_memory_end,
     tma_operands,
     warp_partition_state,
+    warp_partition_warps,
     warp_shared_memory_end,
     wgmma_store_smem,
 )
@@ -167,6 +168,35 @@ def _fp8_weight_descriptor_subtile_smem(c, args, rings, scale_bytes):
     return warp_shared_memory_end(rings + scale_bytes, state, queues + (16,) + (8,) * 9)
 
 
+def _mxfp4_descriptor_subtile_smem(c, args, rings, scale_tile):
+    """Decode partitions for two affine MXFP4 subtiles fed by TMA."""
+    bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    stages, warps = c.num_stages, c.num_warps
+    gathered = args.get("ScatterIdx") is not None
+    grouped = "STORE" in args
+    rings += 4 * bm * gathered
+    decode = bn * bk // 4  # One BF16 weight subtile.
+    queues = (8 * stages,) * 8
+    if is_triton_greater_or_equal("3.9"):
+        workers = warp_partition_warps(warps, (decode, 0, 0), (1, 1, 2))
+        captures = 392 + 4 * grouped + 8 * gathered
+        # Relayout within a partial warp group exchanges the exponent tile.
+        decoded_warps = workers[0]
+        exchange = 0
+        if decoded_warps == 1:
+            exchange = scale_tile
+        elif decoded_warps < warps == 8:
+            exchange = 4 * scale_tile
+        queues += (8,) * 6
+    else:
+        workers = warp_partition_warps(warps, (decode, bm * bk, 0, 0), (1, 4, 1, 2))
+        captures = 448 + (8 if gathered else 4 * grouped)
+        exchange = warps * scale_tile if 1 < workers[0] < warps else 0
+        queues += (8,) * 8
+    state = 4 * triton.cdiv(sum(workers), 4)
+    return warp_shared_memory_end(rings + max(captures, exchange), state, queues)
+
+
 def hopper_fp8_dgrad_smem(c, args, wgmma):
     """Operand staging for Hopper's register-decoded FP8 dgrad dot."""
     meta = c.kwargs
@@ -230,6 +260,9 @@ def quantized_dgrad_smem(c, args, tcgen):
     scale = 4 * full_scale * sets if fp32_scales else 0
     subtiles = m.get("N_SUBTILES", 1)
     if subtiles > 1:
+        if fp4 and not e4m3_scales and tma_a and tma_b:
+            rings = stages * (a_tile + packed) + decoded
+            return _mxfp4_descriptor_subtile_smem(c, args, rings, full_scale)
         if fp32_scales and tma_b:
             rings = stages * (a_tile + packed) + decoded
             if tma_a:

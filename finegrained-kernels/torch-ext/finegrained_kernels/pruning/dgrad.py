@@ -441,7 +441,14 @@ def dgrad_mma_smem(c, args):
             aligned = a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
             single_descriptor = aligned and (descriptors[1] or not args["INT_BITS"])
             subtiles = c.kwargs.get("N_SUBTILES", 1)
-            separate_queues = descriptors[1] and args["Bs"].dtype == torch.float32 and not args["INT_BITS"]
+            affine_mxfp4 = (
+                args["WEIGHT_VALUES_PER_BYTE"] > 1 and args["Bs"].dtype == torch.uint8
+                and not args["INT_BITS"] and not args["SWIZZLED_SCALES"]
+            )
+            separate_queues = (
+                descriptors[1] and args["Bs"].dtype == torch.float32 and not args["INT_BITS"]
+                or all(descriptors) and affine_mxfp4
+            )
             modeled_workers = all(descriptors) or single_descriptor
             if any(descriptors) and not (
                 tcgen and modeled_workers and (subtiles == 1 or separate_queues) and a.dtype == torch.bfloat16
