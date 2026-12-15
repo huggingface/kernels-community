@@ -66,16 +66,18 @@ def configs_without_shared_memory_pruning(kernel, launch):
     return sweep_configs(configs)
 
 
-def tensor_allocation_cases(configs, launch, limit=None):
+def allocation_cases(configs, launch, model, limit=None):
     """Take two tiles per lowering, covering the allocation range or the fit boundary."""
     cases = defaultdict(list)
     for config in configs:
         meta = config.kwargs
-        m_side = shared.weight_rows(launch, meta["BLOCK_SIZE_N"]) if meta["SWAP_AB"] else meta["BLOCK_SIZE_M"]
+        m_side = (shared.weight_rows(launch, meta["BLOCK_SIZE_N"]) if meta.get("SWAP_AB")
+                  else meta["BLOCK_SIZE_M"])
         mma = shared.tcgen05_dot(m_side, config.num_warps)
         choices = tuple((name, value) for name, value in sorted(meta.items()) if type(value) not in (int, float))
-        size = dense.tensor_2d_smem(config, launch)
-        cases[choices, mma, config.num_ctas].append((size, config))
+        split = (meta.get("K_SLICES", 1) > 1, meta.get("SPLIT_K", 1) > 1)
+        size = model(config, launch)
+        cases[choices, mma, config.num_ctas, split].append((size, config))
 
     for tiles in cases.values():
         smallest = min(tiles, key=lambda tile: tile[0])
@@ -109,7 +111,7 @@ def assert_shared_allocations(compiled, config, rings, barriers):
         match = re.search(r"-> !ttg\.memdesc<((?:\d+x)+)(\w+),", op)
         assert match is not None, op
         shape, dtype = match.groups()
-        width = {"f8E4M3FN": 1, "f16": 2, "bf16": 2, "i64": 8}[dtype]
+        width = {"i8": 1, "f8E4M3FN": 1, "f16": 2, "bf16": 2, "i32": 4, "f32": 4, "i64": 8}[dtype]
         kind = "barrier" if dtype == "i64" else "operand"
         actual[kind, math.prod(map(int, shape.rstrip("x").split("x"))) * width] += 1
     assert actual == expected, f"{config}: TTGIR {actual} != modeled {expected}"

@@ -9,6 +9,7 @@ import torch
 
 from shared_memory import (
     EPILOGUES,
+    allocation_cases,
     assert_shared_allocations,
     capture_launch,
     compile_config,
@@ -16,7 +17,6 @@ from shared_memory import (
     dense,
     measure_tensor_shared,
     shared,
-    tensor_allocation_cases,
     tensor_kernel,
     tensor_launch,
 )
@@ -45,7 +45,7 @@ def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
     assert {config.kwargs["BLOCK_SIZE_N"] for config in plain_k_loop} == {32, 64, 128, 256}
     assert {config.kwargs["BLOCK_SIZE_K"] for config in plain_k_loop} == {64, 128, 256, 512}
     assert {config.kwargs["PIPELINE"] for config in configs} == {"k_loop", "tile_loop", "flattened"}
-    configs = list(tensor_allocation_cases(configs, launch))
+    configs = list(allocation_cases(configs, launch, dense.tensor_2d_smem))
     with ThreadPoolExecutor(max_workers=8) as executor:
         allocations = executor.map(measure_tensor_shared, configs, repeat(launch))
         for config, compiled in zip(configs, allocations, strict=True):
@@ -64,7 +64,7 @@ def test_tensor_2d_swapped_shared_matches_compiled_kernel(m, gate):
     launch = tensor_launch(gate, False, torch.bfloat16, m=m)
     configs = [c for c in configs_without_shared_memory_pruning(tensor_kernel, launch) if c.kwargs["SWAP_AB"]]
     assert configs
-    configs = list(tensor_allocation_cases(configs, launch))
+    configs = list(allocation_cases(configs, launch, dense.tensor_2d_smem))
     with ThreadPoolExecutor(max_workers=8) as executor:
         for config, compiled in zip(configs, executor.map(measure_tensor_shared, configs, repeat(launch)), strict=True):
             predicted = dense.tensor_2d_smem(config, launch)
@@ -82,7 +82,7 @@ def test_tensor_2d_pruning_matches_compiled_limit(epilogue, weight_layout):
     launch = tensor_launch(*epilogue, m=272, weight_layout=weight_layout)
     limit = shared.sm_shared_memory_limit()
     configs = configs_without_shared_memory_pruning(tensor_kernel, launch)
-    candidates = list(tensor_allocation_cases(configs, launch, limit))
+    candidates = list(allocation_cases(configs, launch, dense.tensor_2d_smem, limit))
     assert candidates
     kept = {repr(c) for c in tensor_kernel.early_config_prune(tensor_kernel.configs, launch)}
     with ThreadPoolExecutor(max_workers=8) as executor:
@@ -334,24 +334,52 @@ def test_mx_grouped_swapped_shared_matches_compiled_kernel(weights, swizzled):
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
     reason="grouped swizzled scales require Triton 3.8+ on sm_10x",
 )
-def test_mx_grouped_swizzled_shared_matches_compiled_kernel():
+@pytest.mark.parametrize("weights, gate, quantize, raw_gate", (
+    ("mxfp8", False, False, False),
+    ("mxfp8", True, False, False),
+    ("mxfp8", True, False, True),
+    ("mxfp8", True, True, False),
+    ("mxfp4", True, True, False),
+    ("nvfp4", True, True, False),
+))
+def test_mx_grouped_swizzled_shared_matches_compiled_kernel(weights, gate, quantize, raw_gate):
     problem = Problem(
-        weights="mxfp8", activation_format="mxfp8", swizzled=True, gate=True, quantize_output=True,
+        weights=weights, activation_format=weights, swizzled=True, gate=gate, quantize_output=quantize,
+        act_fn=None if raw_gate else "silu",
         S=64, E=4, N=1024, K=2048,
     )
     a, ids = _routed(problem)
     b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
     kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
-    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    launch = capture_launch(
+        kernel, _op, problem, "grouped", a, ids, b, scales, global_scale,
+        output_dtype=torch.float32 if raw_gate else None,
+    )
     configs = [
         config for config in configs_without_shared_memory_pruning(kernel, launch)
         if not config.kwargs["SWAP_AB"] and config.kwargs["BLOCK_SIZE_M"] == 128
         and config.kwargs["BLOCK_SIZE_N"] == config.kwargs["BLOCK_SIZE_K"] == 128
-        and (config.num_warps, config.num_stages) in ((2, 2), (4, 5), (16, 2))
+        and (config.num_warps, config.num_stages) in ((2, 2), (4, 4 if raw_gate else 5), (16, 2))
     ]
     assert {config.kwargs["PIPELINE"] for config in configs} == {"k_loop", "tile_loop", "flattened"}
     for config in configs:
         compiled = compile_config(kernel, config, launch)
+        meta = config.kwargs
+        if meta["PIPELINE"] != "k_loop" and meta["PACKED_SCHEDULE"]:
+            bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+            rows = shared.weight_rows(launch, bn)
+            stages = config.num_stages
+            scale_cols = bk // launch["SCALE_GROUP_K"]
+            assert_shared_allocations(
+                compiled, config,
+                (
+                    stages * bm * shared.k_bytes(launch["A"], bk),
+                    stages * rows * shared.k_bytes(launch["B"], bk),
+                    stages * bm * scale_cols,
+                    stages * rows * scale_cols,
+                ),
+                (8 * stages, 8 * stages, 8 if gate else 16, 8 if gate else 16),
+            )
         predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
         assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
 
@@ -502,6 +530,67 @@ def test_block_fp8_tma_shared_matches_compiled_kernel():
     assert 0 < len(oversized) < len(configs)
     with pytest.raises(ValueError, match="no GEMM config fits shared and tensor memory"):
         kernel.early_config_prune(oversized, launch)
+
+
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="persistent block FP8 allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("epilogue", EPILOGUES)
+def test_block_fp8_persistent_shared_matches_compiled_limit(epilogue):
+    gate, bias, dtype = epilogue
+    problem = Problem(weights="fp8_128x128", gate=gate, bias=bias, dtype=dtype, S=256, N=2048, K=2048)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.matmul.w8a8_block_dynamic_fp8_matmul_kernel
+    launch = capture_launch(kernel, _op, problem, "matmul", a, ids, b, scales, global_scale)
+    configs = [
+        config for config in configs_without_shared_memory_pruning(kernel, launch)
+        if config.kwargs.get("PIPELINE", "k_loop") != "k_loop"
+    ]
+    assert {config.kwargs["PIPELINE"] for config in configs} == {"tile_loop", "flattened"}
+    limit = shared.sm_shared_memory_limit()
+    kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
+    for config in allocation_cases(configs, launch, dense.block_dynamic_2d_smem, limit):
+        meta, stages = config.kwargs, config.num_stages
+        bm, rows = meta["BLOCK_SIZE_M"], shared.weight_rows(launch, meta["BLOCK_SIZE_N"])
+        bk = launch["block_k"]
+        compiled = compile_config(kernel, config, launch)
+        assert_shared_allocations(compiled, config, (stages * bm * bk, stages * rows * bk),
+                                  (8 * stages, 8 * stages, 16, 16))
+        assert dense.block_dynamic_2d_smem(config, launch) == compiled.metadata.shared, str(config)
+        assert (repr(config) in kept) == (compiled.metadata.shared <= limit), str(config)
+
+
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="FP8 weight-only allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("weights", ("fp8_tensor", "fp8_128x128"))
+@pytest.mark.parametrize("op", ("matmul", "grouped"))
+def test_block_fp8_weight_only_tile_shared_matches_compiled_limit(weights, op):
+    problem = Problem(weights=weights, activation_format="bf16", S=16, N=2048, K=2048)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    if op == "matmul":
+        kernel = internals.matmul.block_fp8_weight_only_matmul_2d_kernel
+        model = dense.weight_only_2d_smem
+    else:
+        kernel = block_fp8_weight_only_matmul_grouped_kernel
+        model = shared.weight_only_grouped_smem
+    launch = capture_launch(kernel, _op, problem, op, a, ids, b, scales, global_scale)
+    limit = shared.sm_shared_memory_limit()
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs["WARP_SPEC"] and c.kwargs["SCALE_MODE"] == "tile"
+    ]
+    assert configs
+    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    for config in allocation_cases(configs, launch, model, limit):
+        compiled = compile_config(kernel, config, launch)
+        predicted = model(config, launch)
+        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+        assert (repr(config) in kept) == (compiled.metadata.shared <= limit), str(config)
 
 
 @pytest.mark.skipif(

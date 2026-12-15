@@ -41,7 +41,7 @@ def int_weight_only_batched_smem(c, args) -> int:
     weight_tile = rows * (bk * 4 * args["B"].shape[-1] // args["K"])
     _, tma_b = tma_operands(c)
     if k.get("COMPUTE_MODE") == "scalar":
-        transfer = shared_memory_end(weight_tile, (8,), 16) if tma_b else 0
+        transfer = shared_memory_end(weight_tile, (8,)) if tma_b else 0
         if args["A"].dtype == args["Bs"].dtype == torch.bfloat16:
             scratch = _int_scalar_bf16_scratch(rows, bk, warps, args["INT_BITS"], args["SCALE_GROUP_K"])
             return max(transfer, scratch)
@@ -70,7 +70,7 @@ def int_weight_only_batched_smem(c, args) -> int:
     reuse_a = tma_b and is_triton_greater_or_equal("3.9")
     staging = max(a_tile, scratch) if reuse_a else a_tile + scratch
     size = (stages - 1) * weight_tile + a_stages * a_tile + max(staging, accumulator_scratch)
-    return shared_memory_end(size, (8 * (stages - 1),), 16) if tma_b else size
+    return shared_memory_end(size, (8 * (stages - 1),)) if tma_b else size
 
 
 def _int_scalar_bf16_scratch(rows, bk, warps, bits, scale_group):
@@ -236,13 +236,13 @@ def tensor_batched_buffers(c, args):
 
 def tensor_batched_smem(c, args) -> int:
     tiles, barriers, scratch = tensor_batched_buffers(c, args)
-    return shared_memory_end(sum(tiles) + scratch, barriers, 16)
+    return shared_memory_end(sum(tiles) + scratch, barriers)
 
 
 def _mx_batched_scalar_smem(c, args, rows, bk, weight_row_bytes, tma_b):
     """Shared staging in the scalar reduction and its output conversion."""
     if tma_b:
-        return shared_memory_end(rows * weight_row_bytes, (8,), 16)
+        return shared_memory_end(rows * weight_row_bytes, (8,))
 
     threads = 32 * c.num_warps
     groups = bk // args["SCALE_GROUP_K"]
@@ -252,7 +252,7 @@ def _mx_batched_scalar_smem(c, args, rows, bk, weight_row_bytes, tma_b):
     if args["A"].dtype in FP4_STORAGE:
         if args.get("SWIZZLED_SCALES") and rows >= 128:
             # With pointer weights the swizzled scales have their own TMA buffer.
-            return shared_memory_end(scale_tile, (8,), 16)
+            return shared_memory_end(scale_tile, (8,))
         token = 2 * bk if bk <= threads <= bk * rows // 32 else 0
         reduced = 4 * min(scale_tile, 8 * threads) if scale_tile >= 4 * threads else 0
     elif activation_format == "mxfp4":
@@ -324,7 +324,7 @@ def mx_batched_smem(c, args) -> int:
     size = sets * per_set + streamed
     if swap and raw_token and fp4_acts and streamed > act_operand:
         # The longer raw token ring is placed first. Align the padded FP4 MMA tile.
-        size = shared_memory_end(size, (act_operand,), min(1024, act_operand // 2))
+        size = shared_memory_end(size, (act_operand,), alignment=min(1024, act_operand // 2))
     else:
         size += act_operand
-    return shared_memory_end(size + scratch, barriers, 16)
+    return shared_memory_end(size + scratch, barriers)

@@ -60,14 +60,11 @@ def config_dim(c, all_args, name):
 
 
 def config_filter(ok, when=None, on_empty=None):
-    """Wrap a per-config predicate into an ``early_config_prune``: keeps the configs where
-    ``ok(config, all_args)`` (``all_args`` = launch args + autotune kwargs). Every pruner
-    below is one of these — the predicate is always named ``ok``, so the factories differ
-    only in their rule, not their plumbing. ``when(all_args)`` gates the whole filter —
-    hardware/launch-regime checks live there, per-config logic in ``ok``. When nothing
-    survives, the untouched grid is returned (guards are advisory) unless ``on_empty(configs,
-    all_args)`` is given — correctness vetoes pass one that raises, because falling back to
-    configs that compute wrong results must be loud."""
+    """Adapt a per-config predicate to Triton's early-config-prune callback.
+
+    ``when`` gates the filter for the launch. An empty result preserves the input
+    grid by default. Correctness and resource checks can raise via ``on_empty``.
+    """
 
     def prune(configs, named_args, **kwargs):
         all_args = {**named_args, **kwargs}
@@ -243,72 +240,11 @@ def warp_spec_compile_guard_pruner():
 
 
 def mx_config_pruner(k_arg: str, n_arg: str | None = None, block_within_k: bool = True):
-    """``early_config_prune`` for the MX kernels (2D, batched, grouped — their tile is always
-    tuned): a BK-within-K veto plus sm_10x MMA-shape guards (no-ops elsewhere and for scalar
-    configs). GATE-aware: under the GATE constexpr (read from the launch args) the kernel
-    computes gate|up as one stacked 2*BN extent, so the swapped dot_scaled lhs has ``2*BN``
-    rows and the no-swap combined dot is ``2*BN`` wide; a plain launch's counts are just
-    ``BN``.
+    """Compose the MX GEMM's dimension, dtype, scaled-MMA, and tuning guards.
 
-    ``block_within_k=False`` drops the BK veto for a caller whose K-loop masks or slides its
-    tail (the weight-only batched kernel); the MMA-shape guards still apply.
-
-    - ``BLOCK_SIZE_K`` not dividing the launch's contraction dim (``k_arg`` names it) →
-      dropped: the K-loop loads are unmasked, so any non-dividing BK's last trip reads
-      past the row — silently wrong results the tuner would happily time and pick (bit us when
-      BK=512 met a K=256 test problem).
-    - MXFP4 ``scalar`` configs are KEPT. They used to be dropped on sm_10x: fp4 scalar decode
-      was ALU-bound in the E2M1 unpack and measured 1.8x slower than dot_scaled. That verdict
-      was against the INTEGER unpack. Decoding E2M1 through the sm_100 CVT unit
-      (``ptx.e2m1x2_to_e4m3x2``) inverts it — on the dsv4 W4A8 decode, scalar+swap beats the
-      dot_scaled crown 20.7 vs 41.8us (gate_up) and 11.3 vs 22.0us (down), bit-identical —
-      because at BM=1 dot_scaled cannot reach the native microscaled MMA either (it needs an
-      M=128 operand) and emulates through the same upcast, while scalar skips the MMA
-      entirely. Re-fence only against a fresh measurement.
-    - Swapped ``dot_scaled`` rows < 128 → dropped: the native microscaled MMA gates on the M
-      operand being exactly 128, so smaller rows run the bf16-upcast fallback and never win —
-      the same poison mechanism (an earlier dsv4 gate_up tune shipped 63µs missing the 43µs
-      swap winner).
-    - No-swap ``dot_scaled`` width > ``SM10X_SCALED_MMA_MAX_N`` → dropped: Triton
-      miscompiles wider scaled MMAs into a sticky illegal-address device trap that poisons
-      the context mid-autotune.
-
-    Packed-E2M1 activations (a ``uint8`` activation tile, W4A4 — caller-packed or
-    quantized inline from a raw tile) are consumed by EVERY arm: dot_scaled natively
-    (the ``kind::mxf4`` MMA was probed bit-exact: BK down to 64, single-trip, and
-    BN=256 all clean; BM<128 falls back to the correct-but-slow f16 kind), and the
-    dot/scalar/swap arms column-unpack them to E4M3 (lossless) first — no arm is
-    structurally packed-incompatible, so W4A4 needs no shape gate of its own.
-
-    A weight-only launch whose raw activation is fp32 drops ``dot_scaled`` outright: the op's
-    lhs must be bf16/fp16, so the arm cannot compile at all there (arch-independent, unlike the
-    shape gates below).
-
-    The shape gates above are scoped to ``dot_scaled`` — they are native scaled-MMA bug
-    gates. The ``dot`` arm (BK structurally the UE8M0 group, 32) is CORRECT everywhere
-    probed (forced-config sweep 2026-07-14, GATE and plain, MXFP4/MXFP8, incl. width-512
-    stacked dots) but is fenced on sm_10x as TPE POISON: an A/B of fresh 100-trial tunes
-    (mx grouped, S=4096 E=32 N=1024 K=2048 MXFP8) shipped dot winners 2-3x SLOWER with the
-    dot rows in the grid (gate 0.297ms vs 0.095ms, plain 0.147ms vs 0.079ms) — the ~2x
-    larger grid dilutes the trial budget and the early-sampled dot basin hijacks the TPE
-    densities, so the native scaled-MMA winner is never found. dot never wins on sm_10x
-    (native dot_scaled owns prefill, scalar owns M=1 decode); other targets keep the arm.
-    Revisit if a dot win materializes (e.g. the batched decode BM=16 observation).
-
-    The fence applies only where the kernel carries an ``As`` activation-scale operand, so
-    the weight-only (W4A16/W8A16) kernels keep their dot rows while still getting the shape
-    gates. Their ``dot`` is a weight upcast + plain ``tl.dot`` over a free BK — with raw
-    activations there is no native microscaled MMA to lose to, so both arms upcast and this
-    one WINS the stacked gate|up tile (gpt-oss K=2880: dot 4645.7us vs dot_scaled 5011.3us,
-    while the down projection goes the other way, 2348.1us vs 2882.6us).
-
-    The gates are two classes with opposite empty-survivor policies, composed trap-first:
-    ``mma_trap_ok`` (miscompiles: swapped BK<128, single-trip, width, fp4 GATE zeros) raises
-    when nothing survives — falling back to configs that compute wrong results must be loud —
-    while the poison fences (dot/scalar arms, ``mma_poison_ok``) stay advisory, so emptying
-    one of them re-admits CORRECT-but-slow configs, never a miscompile. A contraction dim
-    smaller than every grid BK is a hard error: any config would over-read past the row and
-    return silently wrong results."""
+    Apply correctness checks before advisory performance filters. Weight-only
+    kernels can omit the K divisibility check when their loads handle the tail.
+    """
 
     def scaled_mma_available(args):
         # dot_scaled rows exist for this launch iff the grid's smallest BK (64)
@@ -384,7 +320,7 @@ def mx_config_pruner(k_arg: str, n_arg: str | None = None, block_within_k: bool 
             return False
         # no-swap width cap: Triton miscompiles a scaled MMA wider than 256 into a sticky
         # illegal-address device trap; the stacked 2*BN extent under GATE counts in full
-        rows = (2 if args.get("GATE") else 1) * config_dim(c, args, "BLOCK_SIZE_N")
+        rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
         return c.kwargs.get("SWAP_AB") or rows <= SM10X_SCALED_MMA_MAX_N
 
     def raise_all_mma_trapped(configs, args):
@@ -408,10 +344,11 @@ def mx_config_pruner(k_arg: str, n_arg: str | None = None, block_within_k: bool 
             return False
         # swapped rows < 128 run the bf16-upcast fallback (the native microscaled MMA
         # gates on the M operand being exactly 128) — correct, never wins, TPE poison
-        rows = (2 if args.get("GATE") else 1) * config_dim(c, args, "BLOCK_SIZE_N")
+        rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
         return not c.kwargs.get("SWAP_AB") or rows >= 128
 
     def dot_arm_ok(c, args):
+        # B200 MXFP8 grouped gate, S=4096: removing software dot from the 100-trial grid cut 297 to 95 us.
         return c.kwargs.get("COMPUTE_MODE") != "dot"
 
     def acts_are_scaled(args):
@@ -454,7 +391,7 @@ def mx_config_pruner(k_arg: str, n_arg: str | None = None, block_within_k: bool 
         if not 4 <= c.num_warps <= 8 and not is_triton_greater_or_equal("3.9"):
             return False
         if c.kwargs.get("SWAP_AB"):
-            return (2 if args.get("GATE") else 1) * config_dim(c, args, "BLOCK_SIZE_N") >= 128
+            return weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N")) >= 128
         return config_dim(c, args, "BLOCK_SIZE_M") >= 128
 
     def dot_scaled_act_dtype_ok(c, args):
@@ -880,38 +817,14 @@ def smem_pruner(
     ws_full_stages: bool = False,
     raw_a_staged: bool = False,
 ):
-    """``early_config_prune`` dropping configs whose shared memory certainly cannot fit: lower bounds on the TTGIR
-    ``local_alloc`` buffers (checked against ``metadata.shared``), so omitted storage only keeps borderline configs for
-    the compiler to check. Law per operand kind:
+    """Filter GEMMs using the operand-buffer lower bound on CUDA.
 
-    - unquantized (both operands >= 2-byte floats): ``stages`` sets of both tiles plus the fixed barrier terms at
-      their sampled minima (+16 base, +28 warp-spec, +32 host descriptor).
-    - quantized ``dot_scaled``: half of one set of packed operands and group-scale tiles (the pipeliner clamps stages
-      and the 2D NVFP4 arm can compile half a set); est <= actual over 1,099 ``metadata.shared`` samples.
-    - other quantized ``dot``/``scalar``: the raw-operand floor, ``stages`` sets of A (one byte a value) and the
-      packed weight tile.
-
-    ``stages`` is ``num_stages - 1`` (the K-loop pipeliner clamp), or ``num_stages`` when every stage stays live: a
-    persistent output-tile ``PIPELINE``, unquantized operands before Triton 3.9, or the flags below. Each flag drops
-    only configs that fail to compile in the tune logs it was fitted on (B200):
-
-    - ``full_stages``: every one of the ``num_stages`` raw-operand buffers (static block-FP8 grouped gate|up: drops
-      109 failed configs of ~4k trials, no compiling one).
-    - ``ws_full_stages``: ``full_stages`` for warp-specialized configs only (tensor-wide grouped gate|up, Mistral-4:
-      all 32 WS failures, none of 105 compiling).
-    - ``pointer_ws_extra_stage``: a warp-specialized pointer/pointer loop holds one more set (block-dynamic grouped:
-      all 155 failures, none of 3302 compiling; dense block-dynamic too). Off on the static kernel, whose WS s4
-      tiles compile.
-    - ``raw_a_staged``: A buffered at its launch width (a raw bf16 A the loop quantizes per tile) outside warp
-      specialization (per-tensor/row-wise FP8 2D and grouped, FP8 weight-only grouped: 300 of 887 overflows, none of
-      15,332 fitting configs).
-
-    Re-verify on a Triton bump and per arch (shared-memory capacity and allocator behaviour differ). Non-empty
-    fallback."""
+    Use kernel-specific formulas through ``exact_memory_pruner`` for byte-level
+    accounting. This bound is also used on targets without a verified model.
+    """
 
     def ok(c, args):
         a, b = args["A"], args["B"]
-        tiles = 2 if args.get("GATE") else 1
         bk = config_dim(c, args, k_dim)
         unquantized = a.element_size() >= 2 and b.element_size() >= 2
         # an output-tile pipeline keeps every stage live (no K-loop pipeliner clamp): 2D block-FP8
@@ -931,7 +844,7 @@ def smem_pruner(
             stages += 1
         packed = 2 if b.dtype == torch.uint8 else 1
         bm = config_dim(c, args, "BLOCK_SIZE_M")
-        bn = config_dim(c, args, "BLOCK_SIZE_N")
+        rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
         if unquantized:
             # sampled minima of the fixed allocations beside the operand buffers
             # (the barrier terms vary by tens of bytes with warps; minima only ever
@@ -943,7 +856,7 @@ def smem_pruner(
             )
             # an integer weight is uint32 words of 32 // bits K values: bits / 8 bytes per K per row
             b_bytes_per_k = 4 * b.shape[-1] / args["K"] if b.dtype == torch.uint32 else b.element_size()
-            need = fixed + stages * bk * (a.element_size() * bm + b_bytes_per_k * tiles * bn)
+            need = fixed + stages * bk * (a.element_size() * bm + b_bytes_per_k * rows)
         elif c.kwargs.get("COMPUTE_MODE") == "dot_scaled":
             # KEEP-SIDE bound = HALF of one buffer set: operands stored PACKED (fp4 = 2
             # values/byte) plus both group scale tiles (BK/group cols; group 32 UE8M0, 16
@@ -966,19 +879,19 @@ def smem_pruner(
             # is, over all 1099 samples (largest remaining margin 68 B on a 4 KB decode tile,
             # covered by the halving). A config whose HALF set exceeds the limit cannot compile
             # in any observed form — everything else is kept and self-reports as a benign inf.
-            b_bytes = (bk // packed) * tiles * bn
-            need = (a_bytes + b_bytes + (bk // group) * bm + (bk // group) * tiles * bn) // 2
+            b_bytes = (bk // packed) * rows
+            need = (a_bytes + b_bytes + (bk // group) * bm + (bk // group) * rows) // 2
         else:
             # Other dot/scalar pipelines retain their raw-operand lower bound (A at its launch width
             # with ``raw_a_staged``).
             a_width = a.element_size() if raw_a_staged and not c.kwargs.get("WARP_SPEC") else 1
-            need = stages * (bk * bm * a_width + (bk // packed) * tiles * bn)
+            need = stages * (bk * bm * a_width + (bk // packed) * rows)
         return need <= sm_shared_memory_limit()
 
     return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
 
 
-# ── exact shared-memory models (sm_10x, Triton 3.9) ──────────────────────────
+# ── shared and tensor memory models for sm_10x ──────────────────────────────
 # The formulas follow each kernel's TTGIR operand rings, barriers and layout conversions. The allocator can reuse
 # storage between conversions and stages with disjoint lifetimes. The tests compare modeled sizes with the compiler
 # after shared-memory allocation.
@@ -991,22 +904,18 @@ def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
 
 
 def exact_memory_pruner(smem, tmem=None, fallback=None):
-    """``early_config_prune`` keeping the configs whose modeled shared memory (``smem(config, args)``, bytes) fits
-    the device and whose modeled tensor memory (``tmem(config, args)``, fp32 columns) fits ``TMEM_COLUMNS``, on sm_10x
-    where the models were derived; ``fallback`` elsewhere."""
-
-    def ok(c, args):
-        return smem(c, args) <= sm_shared_memory_limit() and (tmem is None or tmem(c, args) <= TMEM_COLUMNS)
-
-    def on_empty(configs, args):
-        raise ValueError("no GEMM config fits shared and tensor memory")
-
-    exact = config_filter(ok, when=lambda args: is_sm10x(), on_empty=on_empty)
+    """Filter by modeled shared-memory bytes and, when supplied, tensor-memory columns."""
 
     def prune(configs, named_args, **kwargs):
-        if fallback is None or is_sm10x():
-            return exact(configs, named_args, **kwargs)
-        return fallback(configs, named_args, **kwargs)
+        if not is_sm10x():
+            return configs if fallback is None else fallback(configs, named_args, **kwargs)
+
+        args = {**named_args, **kwargs}
+        limit = sm_shared_memory_limit()
+        kept = [c for c in configs if smem(c, args) <= limit and (tmem is None or tmem(c, args) <= TMEM_COLUMNS)]
+        if not kept:
+            raise ValueError("no GEMM config fits shared and tensor memory")
+        return kept
 
     return prune
 
@@ -1027,6 +936,15 @@ def weight_rows(args, bn: int) -> int:
     return (2 if args.get("GATE") else 1) * bn
 
 
+def epilogue_store_scratch(c, args):
+    """Quarter-tile layout exchange for the persistent output store."""
+    bm = config_dim(c, args, "BLOCK_SIZE_M")
+    bn = config_dim(c, args, "BLOCK_SIZE_N")
+    out = args["C"]
+    cols = weight_rows(args, bn) if args.get("PreAct") is not None else bn * out.shape[-1] // args["N"]
+    return bm * cols * out.element_size() // 4
+
+
 def tma_operands(c) -> tuple[bool, bool]:
     """Whether A and B arrive by TMA (any non-pointer memory mode)."""
     k = c.kwargs
@@ -1038,7 +956,7 @@ def mbarrier_bytes(a_sets: int, tma_a: bool, b_sets: int, tma_b: bool, tc: bool)
     return 8 * (a_sets * tma_a + b_sets * tma_b) + (16 if tc else 0)
 
 
-def shared_memory_end(size, buffers, alignment):
+def shared_memory_end(size, buffers, *, alignment=16):
     """End of consecutive, simultaneously live buffers with the same alignment."""
     for buffer in buffers:
         size = triton.cdiv(size, alignment) * alignment + buffer
@@ -1072,8 +990,8 @@ def mx_affine_smem(c, args, bm, rows, bk, sb, operands):
         scratch = max(a_copy, b_copy)
         # The native MMA completion barrier shares the scale conversion slot.
         if scratch:
-            return shared_memory_end(size + scratch, transfer, 16)
-        return shared_memory_end(size, transfer + (8,), 16)
+            return shared_memory_end(size + scratch, transfer)
+        return shared_memory_end(size, transfer + (8,))
 
     if bm == 64:
         if older_lowering:
@@ -1084,13 +1002,13 @@ def mx_affine_smem(c, args, bm, rows, bk, sb, operands):
             scratch = max(a_copy, 2 * b_copy)
         if fp4:
             transfer = (8 * sets,) * (tma_a + tma_b)
-        return shared_memory_end(size + 2 * rows * bk + scratch, (16, *transfer), 16)
+        return shared_memory_end(size + 2 * rows * bk + scratch, (16, *transfer))
 
     if older_lowering and not fp4 and narrow_scales:
         b_copy = 0  # the warp MMA can shuffle the four scales directly
     if fp4 or older_lowering:
         transfer = (8 * sets,) * (tma_a + tma_b)
-    return shared_memory_end(size + max(a_copy, b_copy), transfer, 16)
+    return shared_memory_end(size + max(a_copy, b_copy), transfer)
 
 
 def accumulator_buffers(c) -> int:
@@ -1142,9 +1060,9 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
             # The swapped raw-A dot also retains a separate quantized operand.
             barriers = (8 * b_sets, 16) if tma_a or tma_b else (16,)
             quantized = bm * bk if swap and a_es > 1 else 0
-            return shared_memory_end(buffers + quantized, barriers, 16)
+            return shared_memory_end(buffers + quantized, barriers)
         barriers = (8 * b_sets,) * (tma_a + tma_b)
-        return shared_memory_end(buffers, barriers, 16)
+        return shared_memory_end(buffers, barriers)
 
     if ws and not tc and not (tma_a or tma_b):
         if not pointer_ws_extra_set and a_es == 1:
@@ -1175,20 +1093,16 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
             size += 2 * (8 + 3 * 4) + 3 * (8 + 2 * 4) + 3 * 8 + 3 * 4
             if gathered:
                 size += 8 + 4  # shared rank-1 row-index memdesc
-            return shared_memory_end(size, ready_empty + (8, 8), 16) + 4
+            return shared_memory_end(size, ready_empty + (8, 8)) + 4
         mma = (16,) if a_es == 1 else ()
         worker_warps = 4 if tma_a and rows * bk < 8192 else 8
-        return shared_memory_end(size, ready_empty + mma + (8, 8), 16) + worker_warps
+        return shared_memory_end(size, ready_empty + mma + (8, 8)) + worker_warps
 
     barriers = mbarrier_bytes(a_sets, tma_a, b_sets, tma_b, tc)
     epilogue = 0
 
     if k.get("PIPELINE", "k_loop") != "k_loop":
-        out = args["C"]
-        store_cols = config_dim(c, args, "BLOCK_SIZE_N") * out.shape[-1] // args["N"]
-        if args.get("PreAct") is not None:
-            store_cols = rows
-        epilogue = bm * store_cols * out.element_size() // 4
+        epilogue = epilogue_store_scratch(c, args)
         if not pointer_ws_extra_set:
             # The output-tile loop holds two operand rings while the previous
             # tile converts its store layout. The gathered descriptor also
@@ -1198,7 +1112,7 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
                 size += 2 * bm
             barriers = (8 * a_sets, 8 * b_sets, 16, 16)
             schedule = () if k.get("PACKED_SCHEDULE") else (4 * args["NUM_EXPERTS_POW2"],) * 2
-            return shared_memory_end(size, barriers + schedule, 16) + 4
+            return shared_memory_end(size, barriers + schedule) + 4
 
     return a_sets * bm * bk * a_es + b_sets * rows * bk + barriers + epilogue
 
@@ -1207,13 +1121,13 @@ def _grouped_fp8_swapped_smem(bm, rows, bk, a_ring, b_ring, stages, warps):
     """Gathered per-tensor FP8 weights, TMA B and warp-specialized swapped tcgen05."""
     # TTGIR stages the accumulator and gathered row indices to hand them between partitions.
     size = a_ring + b_ring + 4 * bm * rows + 4 * bm
-    size = shared_memory_end(size, (8 * stages, 8 * stages), 16)  # ready and empty weight slots
+    size = shared_memory_end(size, (8 * stages, 8 * stages))  # ready and empty weight slots
     # Captures reuse the A ring. On the smaller token tile the compiler assigns eight worker warps
     # and puts their state after the barriers. On the larger tile it places the state before them.
     if bm * bk == 16 * 128:
-        return shared_memory_end(size, (8,) * 5, 16) + 8
-    size = shared_memory_end(size, (warps + 8,), 16)
-    return shared_memory_end(size, (8,) * 5, 16)  # two barrier pairs and the dot wait barrier
+        return shared_memory_end(size, (8,) * 5) + 8
+    size = shared_memory_end(size, (warps + 8,))
+    return shared_memory_end(size, (8,) * 5)  # two barrier pairs and the dot wait barrier
 
 
 def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
@@ -1313,8 +1227,24 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
         if swap and mode == "act":  # the scaled activation tile is restaged as the swapped MMA's operand
             decoded += bm * bk * a.element_size()
 
-    barriers = mbarrier_bytes(a_sets, tma_a, b_sets, tma_b, tc)
-    return a_sets * bm * bk * a.element_size() + weight_tiles + (stages - 1) * scales + decoded + barriers
+    buffers = a_sets * bm * bk * a.element_size() + weight_tiles + (stages - 1) * scales + decoded
+    if b.dtype == FP8_DTYPE and not ws and k.get("SCALE_MODE", "tile") == "tile" and is_triton_greater_or_equal("3.8"):
+        if tc and not swap:
+            # The separately pipelined A and B copies have their own ready barriers.
+            ready = tuple(8 * sets for enabled, sets in ((tma_a, a_sets), (tma_b, b_sets)) if enabled)
+            return shared_memory_end(buffers, ready + (16,))
+        if tc:
+            # The two transfers share a ready array when the decoded weight stays in TMEM.
+            ready = (8 * b_sets,) if tma_a or tma_b else ()
+            return shared_memory_end(buffers, ready + (8,))
+        ready_arrays = tma_a + tma_b
+        if not swap and k.get("K_SLICES", 1) == 1:
+            # The synchronous, unsliced dot combines its two ready arrays.
+            ready_arrays = min(1, ready_arrays)
+        ready = (8 * b_sets,) * ready_arrays
+        return shared_memory_end(buffers, ready)
+
+    return buffers + mbarrier_bytes(a_sets, tma_a, b_sets, tma_b, tc)
 
 
 def block_fp8_scale_mode_pruner():
@@ -1337,7 +1267,7 @@ def block_fp8_scale_mode_pruner():
         if mode == "act":
             # the N tile (2*BN interleaved rows under GATE) inside one scale block; separately
             # scaled gate/up rows alternate scale blocks within the tile
-            rows = (2 if args.get("GATE") else 1) * c.kwargs["BLOCK_SIZE_N"]
+            rows = weight_rows(args, c.kwargs["BLOCK_SIZE_N"])
             return not args.get("GATE_SCALES") and args["BLOCK_N"] % rows == 0
         return True
 

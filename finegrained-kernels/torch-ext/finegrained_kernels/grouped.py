@@ -2314,7 +2314,6 @@ def block_fp8_weight_only_matmul_grouped_kernel(
                 k * BLOCK_SIZE_K,
                 expert_id64,
                 offs_bn,
-                k * BLOCK_SIZE_K + offs_k,
                 stride_bs_e,
                 stride_bs_n,
                 stride_bs_k,

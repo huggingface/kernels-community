@@ -393,10 +393,11 @@ def dequant_block_fp8_weight_tile(
     Scales,
     expert,
     offs_n,
-    offs_k,
+    k_off,
     stride_scale_e,
     stride_scale_n,
     stride_scale_k,
+    TILE_K: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GATE_SCALES: tl.constexpr = False,
@@ -406,31 +407,30 @@ def dequant_block_fp8_weight_tile(
     """Rescale an FP8 tile to the raw activation dtype, retaining coarse block scales.
 
     Gate/up weight rows alternate per value; their scale rows alternate per block.
-    ``offs_k`` is a contiguous K tile starting at a multiple of its width.
+    ``k_off`` starts the contiguous K tile at a multiple of ``TILE_K``.
     """
     scale_n = weight_scale_rows(offs_n, BLOCK_N, GATE_SCALES)
-    tile_k: tl.constexpr = offs_k.shape[0]
-    first_k = tl.min(offs_k, 0)
-    tl.device_assert(first_k % tile_k == 0, "weight K tiles must start on their tile grid")
-    if BLOCK_K % tile_k == 0 or tile_k % BLOCK_K == 0:
+    tl.device_assert(k_off % TILE_K == 0, "weight K tiles must start on their tile grid")
+    if BLOCK_K % TILE_K == 0 or TILE_K % BLOCK_K == 0:
         # Broadcast compact K-group scales rather than staging a full FP32 tile.
-        groups: tl.constexpr = max(tile_k // BLOCK_K, 1)
+        groups: tl.constexpr = max(TILE_K // BLOCK_K, 1)
         ptrs = (
             Scales
             + expert * stride_scale_e
             + scale_n[:, None] * stride_scale_n
-            + (first_k // BLOCK_K + tl.arange(0, groups)[None, :]) * stride_scale_k
+            + (k_off // BLOCK_K + tl.arange(0, groups)[None, :]) * stride_scale_k
         )
         scales = decode_group_scale(tl.load(ptrs))
         if SWAP_AB:
-            w = (w.to(tl.float32).reshape(offs_n.shape[0], groups, tile_k // groups) * scales[:, :, None]).reshape(
-                offs_n.shape[0], tile_k
+            w = (w.to(tl.float32).reshape(offs_n.shape[0], groups, TILE_K // groups) * scales[:, :, None]).reshape(
+                offs_n.shape[0], TILE_K
             )
         else:
             w = (
-                w.to(tl.float32).reshape(groups, tile_k // groups, offs_n.shape[0]) * tl.trans(scales)[:, None, :]
-            ).reshape(tile_k, offs_n.shape[0])
+                w.to(tl.float32).reshape(groups, TILE_K // groups, offs_n.shape[0]) * tl.trans(scales)[:, None, :]
+            ).reshape(TILE_K, offs_n.shape[0])
     else:
+        offs_k = k_off + tl.arange(0, TILE_K)
         ptrs = (
             Scales
             + expert * stride_scale_e

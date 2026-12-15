@@ -1853,7 +1853,6 @@ def block_fp8_weight_only_matmul_batched_kernel(
             k * BLOCK_SIZE_K,
             expert_id,
             offs_bn,
-            k * BLOCK_SIZE_K + offs_k,
             stride_bs_e,
             stride_bs_n,
             stride_bs_k,

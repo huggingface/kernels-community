@@ -39,6 +39,7 @@ from .shared import (
     affine_scales_stream,
     config_dim,
     config_filter,
+    epilogue_store_scratch,
     FP4_STORAGE,
     k_bytes,
     mx_affine_smem,
@@ -627,7 +628,7 @@ def grouped_mx_swap_scope_pruner():
     def ok(c, args):
         if not c.kwargs.get("SWAP_AB"):
             return True
-        rows = (2 if args.get("GATE") else 1) * config_dim(c, args, "BLOCK_SIZE_N")
+        rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
         if args.get("SWIZZLED_SCALES"):
             # whole 128-row swizzled weight blocks: the gate|up tile is its two blocks (256 rows, two native MMAs)
             rows_ok = config_dim(c, args, "BLOCK_SIZE_N") % 128 == 0 and rows <= 256
@@ -796,12 +797,10 @@ def mx_grouped_smem(c, args) -> int:
         transfer = (8 * sets,) if any(tma_operands(c)) or swizzled else ()
         # The MMA completion barrier reuses a full shared conversion tile.
         completion = () if scratch >= 128 else (8,)
-        return shared_memory_end(size + scratch, transfer + completion, 16)
+        return shared_memory_end(size + scratch, transfer + completion)
 
     if swizzled and not swap and bm >= 128 and rows >= 128:
-        if not k.get("WARP_SPEC") or (
-            args.get("GatherIdx") is not None and args.get("OUTPUT_FORMAT") == "mxfp8"
-        ):
+        if not k.get("WARP_SPEC") or args.get("GatherIdx") is not None:
             return _mx_grouped_swizzled_smem(c, args, bm, rows, sb, per_set, tc)
 
     if swizzled:
@@ -822,25 +821,35 @@ def _mx_grouped_swizzled_smem(c, args, bm, rows, sb, values, tc):
     stages = c.num_stages
     tma_a, tma_b = tma_operands(c)
     scales = (bm + rows) * sb
+    fp4_store = c.num_warps == 16 and args.get("OUTPUT_FORMAT") in ("mxfp4", "nvfp4")
+    pack_scratch = 4 * bm * k["BLOCK_SIZE_N"] if fp4_store else 0
     if not k.get("WARP_SPEC"):
         sets = stages if tc else stages - 1
-        # The native MMA and the newer warp MMA pipeline fold the activation
-        # transfer into its scale barrier.
-        transfers = 2 + tma_b + (tma_a and not tc and not is_triton_greater_or_equal("3.9"))
+        # Native MMA and Triton 3.9's FP8 warp MMA share the activation and scale ready array.
+        fp4 = args["A"].dtype in FP4_STORAGE
+        separate_a = not tc and (fp4 or not is_triton_greater_or_equal("3.9"))
+        transfers = 2 + tma_b + (tma_a and separate_a)
         barriers = (8 * sets,) * transfers + ((16,) if tc else ())
-        return shared_memory_end(sets * (values + scales), barriers, 16)
+        loop = shared_memory_end(sets * (values + scales), barriers)
+        # FP4 output changes the accumulator's column layout before packing.
+        return max(loop, pack_scratch)
 
     if not tc:
         size = (stages - 1) * values + stages * scales
-        return shared_memory_end(size, (8 * stages,) * 4, 16) + 4
+        ready = (8 * stages,) * 4
+        if is_triton_greater_or_equal("3.9"):
+            return shared_memory_end(max(size, pack_scratch), ready) + 4
+        return max(shared_memory_end(size, ready), pack_scratch) + 4
 
     size = stages * (values + scales)
     transfer = (8 * stages, 8 * stages)
     if k.get("PIPELINE", "k_loop") != "k_loop":
         # The output layouts overlap the scale rings. Gather exchanges half the i32 row indices.
-        size += bm * k["BLOCK_SIZE_N"] * args["C"].element_size() // 4 + 2 * bm
+        size += epilogue_store_scratch(c, args) + 2 * bm
         schedule = () if k.get("PACKED_SCHEDULE") else (4 * args["NUM_EXPERTS_POW2"],) * 2
-        return shared_memory_end(size, transfer + schedule + (8, 8), 16) + 4
+        # The ungated accumulator is double-buffered across output tiles.
+        mma_barrier = 8 if args.get("GATE") else 16
+        return shared_memory_end(size, transfer + schedule + (mma_barrier,) * 2) + 4
 
     size += 4 * bm
     if tma_a and tma_b:
@@ -848,10 +857,10 @@ def _mx_grouped_swizzled_smem(c, args, bm, rows, sb, values, tc):
         # rank-one row-index memdesc. Also four descriptors, a TMEM handle
         # and five scalar arguments.
         captures = 2 * (8 + 3 * 4) + 2 * (8 + 6 * 4) + 3 * (8 + 2 * 4) + 12 + 5 * 8 + 5 * 4
-        return shared_memory_end(size + captures, transfer + (8, 8), 16) + 4
+        return shared_memory_end(size + captures, transfer + (8, 8)) + 4
     if not tma_b:
         size += 4 * rows
-    return shared_memory_end(size, transfer + (16, 8, 8), 16) + 2 * c.num_warps
+    return shared_memory_end(size, transfer + (16, 8, 8)) + 2 * c.num_warps
 
 
 def mx_weight_only_grouped_smem(c, args) -> int:
@@ -892,7 +901,7 @@ def mx_weight_only_grouped_smem(c, args) -> int:
                 # swizzle determines the alignment of the ring.
                 alignment = min(1024, 8 * k_bytes(args["B"], bk)) if sets * b_tile < a_tile else 16
                 scratch = triton.cdiv(scratch, alignment) * alignment
-            return shared_memory_end(size + scratch, transfer, 16)
+            return shared_memory_end(size + scratch, transfer)
 
         size += 2 * rows * bk if tc else a_tile
         threads = 32 * c.num_warps
@@ -903,7 +912,7 @@ def mx_weight_only_grouped_smem(c, args) -> int:
             else:
                 size += min(rows, threads) * (bk // 32)
         barriers = ((16,) if tc else ()) + transfer
-        return shared_memory_end(size, sorted(barriers, reverse=True), 16)
+        return shared_memory_end(size, sorted(barriers, reverse=True))
 
     if scaled:
         extra = a_tile + (4 * rows * bm if ws and (tma_a or tma_b) else 0)

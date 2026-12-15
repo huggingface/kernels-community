@@ -34,6 +34,7 @@ from .shared import (
     affine_scales_stream,
     config_dim,
     config_filter,
+    epilogue_store_scratch,
     FP4_STORAGE,
     fp8_dot_smem,
     k_bytes,
@@ -307,7 +308,7 @@ def block_dynamic_mma_width_pruner():
         native_m = "BLOCK_SIZE_N" if c.kwargs.get("SWAP_AB") else "BLOCK_SIZE_M"
         if config_dim(c, args, native_m) < 128 or c.kwargs.get("SWAP_AB"):
             return True
-        width = (2 if args.get("GATE") else 1) * config_dim(c, args, "BLOCK_SIZE_N")
+        width = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
         return width <= SM10X_SCALED_MMA_MAX_N
 
     def raise_all_too_wide(configs, args):
@@ -613,7 +614,7 @@ def _tensor_2d_swap_allocation(c, args, rows, bk):
     narrow_handoff = worker_bytes and bk == warps * MMA_N_ATOM_WIDTH and rows == 64
     scratch = bk if not has_new_layout and tcgen and (wide_k or narrow_handoff) and not token_stages else 0
     size = sum(rings) if stream_weight or tcgen else max(padded_token, weight_tile) + token_stages * bk
-    return rings, barriers, shared_memory_end(size + scratch, barriers, 16) + worker_bytes
+    return rings, barriers, shared_memory_end(size + scratch, barriers) + worker_bytes
 
 
 def tensor_2d_buffers(c, args):
@@ -697,7 +698,7 @@ def tensor_2d_smem(c, args):
         if not scalar_store and bn == 32 and c.num_warps == 8 and half_store:
             scratch = max(scratch, bm * bn * out.element_size())
         # The warp-specialize captures reuse scratch. Four worker warps leave a state byte each.
-        return shared_memory_end(size + scratch, barriers, 16) + 4
+        return shared_memory_end(size + scratch, barriers) + 4
 
     stream_act = _tensor_2d_streams_activation(args)
     stream_weight = _tensor_2d_streams_weight(args)
@@ -718,7 +719,7 @@ def tensor_2d_smem(c, args):
             size = max(size, store_scratch)
     elif not tma and tcgen05_dot(bm, c.num_warps):
         _, worker_bytes = _tensor_2d_pointer_handoff(c, max(bm, weight_rows(args, bn)), k["BLOCK_SIZE_K"])
-    staged = shared_memory_end(size, barriers, 16)
+    staged = shared_memory_end(size, barriers)
 
     if c.num_warps == 16:
         # The store reuses the operand allocations. Under WS the two unpipelined
@@ -751,6 +752,15 @@ def tensor_2d_smem(c, args):
 def block_dynamic_2d_smem(c, args) -> int:
     """Shared allocations for the block-scaled FP8 dot."""
     k = c.kwargs
+    bm, bn, stages = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_N"], c.num_stages
+    rows = weight_rows(args, bn)
+    if is_triton_greater_or_equal("3.8") and k.get("PIPELINE", "k_loop") != "k_loop":
+        rings = stages * (bm + rows) * args["block_k"]
+        store_scratch = epilogue_store_scratch(c, args)
+        # The previous tile's store conversion overlaps the next tile's operands.
+        # The two TMA ready arrays and the MMA ready and empty pairs follow that slot.
+        barriers = (8 * stages, 8 * stages, 16, 16)
+        return shared_memory_end(rings + store_scratch, barriers) + 4
     if (
         is_triton_greater_or_equal("3.8")
         and k.get("WARP_SPEC")
@@ -759,8 +769,6 @@ def block_dynamic_2d_smem(c, args) -> int:
         and args["As"].dtype == torch.float32
         and args["block_n"] == 128
     ):
-        bm, rows = k["BLOCK_SIZE_M"], weight_rows(args, k["BLOCK_SIZE_N"])
-        stages = c.num_stages
         rings = stages * (bm + rows) * args["block_k"]
         barrier_tile = 8 * stages
         tcgen = tcgen05_dot(bm, c.num_warps)
@@ -774,7 +782,7 @@ def block_dynamic_2d_smem(c, args) -> int:
         if args.get("GATE") and (rows > 128 or c.num_warps == 4):
             scale_rows = rows // 2 if bm == 128 and c.num_warps == 4 and rows > 128 else rows
             scale_scratch = scale_rows * args["Bs"].element_size()
-        return shared_memory_end(rings + max(captures, scale_scratch), barriers, 16) + 4
+        return shared_memory_end(rings + max(captures, scale_scratch), barriers) + 4
     return fp8_dot_smem(c, args, pointer_ws_extra_set=True)
 
 
@@ -838,7 +846,7 @@ def int_2d_descriptor_smem(c, args):
         captures += 4 * bool(args.get("GATE") or not scales) + 5 * 4 * decoded
         size += max(scales, captures)
         # Each descriptor has ready/empty slots; the two TMEM operands each have a barrier pair.
-        return shared_memory_end(size, (barrier,) * 4 + (8,) * 4, 16) + 4
+        return shared_memory_end(size, (barrier,) * 4 + (8,) * 4) + 4
     if (
         not k.get("SWAP_AB") and k.get("A_MEMORY_MODE") == "pointer"
         and bm == 16 and rows >= 128 and bits in (2, 8)
@@ -851,7 +859,7 @@ def int_2d_descriptor_smem(c, args):
         scale_sets = stages - 1 if affine_scales_stream(args["Bs"], rows, scale_width, c.num_warps) else 0
         scratch = min(scale_tile, 16 * 32 * c.num_warps)
         size = (stages - 1) * a_tile + b_ring + scale_sets * scale_tile + scratch
-        return shared_memory_end(size, (barrier, barrier), 16) + 4
+        return shared_memory_end(size, (barrier, barrier)) + 4
     return None
 
 
@@ -985,7 +993,7 @@ def _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, operands, fp4):
 
     if bm >= 128:
         # The native MMA's completion barrier uses the activation scale slot.
-        return shared_memory_end(size + bm * sb, transfer, 16)
+        return shared_memory_end(size + bm * sb, transfer)
     if bm == 64:
         b_copy = 0 if scales_stream else 2 * b_scale
         if older_lowering:
@@ -993,7 +1001,7 @@ def _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, operands, fp4):
         else:
             a_copy = 4 * bk if fp4 else min(4 * bk, 256 * warps)
             scratch = max(a_copy, b_copy)
-        return shared_memory_end(size + 2 * rows * bk + scratch, (16, *transfer), 16)
+        return shared_memory_end(size + 2 * rows * bk + scratch, (16, *transfer))
     if older_lowering:
         staged_a = 2 * bm * bk
     elif not fp4 and rows == 32 and bm == 8 * warps:
@@ -1001,4 +1009,4 @@ def _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, operands, fp4):
         staged_a = max(256, bm * sb)
     else:
         staged_a = bm * (bk // 2 if fp4 else bk)
-    return shared_memory_end(size + staged_a, transfer, 16)
+    return shared_memory_end(size + staged_a, transfer)
