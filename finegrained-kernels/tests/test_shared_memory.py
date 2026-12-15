@@ -551,6 +551,43 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
 
 
 @pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="dgrad descriptor warp specialization requires SM10x and Triton 3.8+",
+)
+@pytest.mark.parametrize("bits", (2, 4))
+@pytest.mark.parametrize("grouped", (False, True))
+def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):
+    n = k = 1024
+    experts = 4 if grouped else 1
+    weights, scales, _ = WEIGHTS[f"int{bits}"]["make"](n, k, experts)
+    dy = torch.zeros((256, n), device=weights.device, dtype=torch.bfloat16)
+    backward = internals.backward
+    group_k = k // scales.shape[-1]
+    if grouped:
+        expert_start = torch.arange(experts + 1, dtype=torch.int32, device=dy.device) * (dy.shape[0] // experts)
+        kernel = backward.dgrad_matmul_grouped_kernel
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_grouped, dy, weights, scales, expert_start, group_k, 1, int_bits=bits,
+        )
+    else:
+        kernel = backward.dgrad_matmul_2d_kernel
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_2d, dy, weights[0], scales[0], group_k, 1, int_bits=bits,
+        )
+    sample = {
+        config.kwargs["BLOCK_SIZE_K"]: config
+        for config in configs_without_shared_memory_pruning(kernel, launch)
+        if config.num_warps == 4 and config.num_stages == 2 and config.kwargs["WARP_SPEC"]
+        and config.kwargs.get("N_SUBTILES") == 2 and config.kwargs["BLOCK_SIZE_M"] == 64
+        and config.kwargs["BLOCK_SIZE_N"] == 128 and config.kwargs["BLOCK_SIZE_K"] in (128, 256)
+        and config.kwargs["A_MEMORY_MODE"] == "pointer" and config.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+    }
+    assert sample.keys() == ({128, 256} if shared.is_triton_greater_or_equal("3.9") else {256})
+    for config in sample.values():
+        assert compile_config(kernel, config, launch).metadata.shared <= shared.sm_shared_memory_limit()
+
+
+@pytest.mark.skipif(
     not (shared.is_nvidia() and shared.is_triton_greater_or_equal("3.8")
          and torch.cuda.get_device_capability()[0] in (8, 9, 10, 12)),
     reason="batched gradient allocation model requires Triton 3.8+ on a modeled CUDA target",

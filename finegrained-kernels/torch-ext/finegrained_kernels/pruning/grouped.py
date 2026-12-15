@@ -82,14 +82,22 @@ def dgrad_subtile_pruner(min_rows: int = 16):
       under warp specialization is wrong; the swapped pair, matched modes and one sub-step run correct."""
 
     def ok(c, args):
-        sub = c.kwargs.get("N_SUBTILES", 1)
+        meta = c.kwargs
+        sub = meta.get("N_SUBTILES", 1)
         if sub == 1:
             return True
-        mixed = (
-            c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
-            and c.kwargs.get("B_MEMORY_MODE", "pointer") == "pointer"
-        )
-        return bool(c.kwargs.get("WARP_SPEC")) and not mixed and config_dim(c, args, "BLOCK_SIZE_N") // sub >= min_rows
+        tma_a, tma_b = tma_operands(c)
+        bn = config_dim(c, args, "BLOCK_SIZE_N")
+        if not meta.get("WARP_SPEC") or tma_a and not tma_b or bn // sub < min_rows:
+            return False
+        if (
+            tma_b and not tma_a and c.num_warps in (4, 8) and meta["BLOCK_SIZE_M"] >= 64
+            and args.get("INT_BITS") in (2, 4) and args.get("BsGlobal") is None and is_sm10x()
+            and is_triton_greater_or_equal("3.8") and not is_triton_greater_or_equal("3.9")
+        ):
+            # B200, Triton 3.8.0: mixed INT2/INT4 subtiles below 16,384 decoded values fail partition relayout.
+            return bn // sub * meta["BLOCK_SIZE_K"] >= 16384
+        return True
 
     return config_filter(ok)
 
