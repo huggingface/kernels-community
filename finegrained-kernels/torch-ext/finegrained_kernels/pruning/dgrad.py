@@ -508,13 +508,16 @@ def dgrad_mma_smem(c, args):
             meta = c.kwargs
             if meta.get("WARP_SPEC") or meta.get("SWAP_AB"):
                 return None
-            if any(meta.get(axis, 1) > 1 for axis in ("K_SLICES", "N_SUBTILES", "SPLIT_K")):
+            if any(meta.get(axis, 1) > 1 for axis in ("K_SLICES", "N_SUBTILES")):
                 return None
-            if (
-                any(args.get(tensor) is not None for tensor in ("Bz", "Perm"))
-                or integer and args.get("BsGlobal") is not None
-            ):
+            if not integer and meta.get("SPLIT_K", 1) > 1:
                 return None
+            if integer:
+                zeros = args.get("Bz")
+                if zeros is not None and (zeros.dtype not in (torch.uint8, torch.int32) or not zeros.is_contiguous()):
+                    return None
+                if args.get("BsGlobal") is not None and minor != 9:
+                    return None
             return dgrad_mma_v2_quantized_smem(c, args)
         if major in (9, 12) and b.is_contiguous():
             meta = c.kwargs
@@ -546,10 +549,9 @@ def dgrad_mma_smem(c, args):
         meta = c.kwargs
         subtiles = meta.get("N_SUBTILES", 1)
         descriptors = tma_operands(c)
-        fp4_subtiles = (
-            subtiles > 1 and all(descriptors) and args["WEIGHT_VALUES_PER_BYTE"] > 1
-            and not integer and not args["SWIZZLED_SCALES"]
-        )
+        affine_subtiles = subtiles > 1 and all(descriptors) and not integer and not args["SWIZZLED_SCALES"]
+        fp4_subtiles = affine_subtiles and args["WEIGHT_VALUES_PER_BYTE"] > 1
+        mxfp8_subtiles = affine_subtiles and args["Bs"].dtype == torch.uint8 and args["SCALE_GROUP_K"] == 32
         integer_subtiles = subtiles > 1 and all(descriptors) and integer in (2, 4)
         if subtiles > 1 or meta.get("WARP_SPEC") and any(descriptors):
             if not tcgen or a.dtype != torch.bfloat16:
@@ -562,7 +564,7 @@ def dgrad_mma_smem(c, args):
                 return None
             if any(descriptors):
                 separate_queues = (
-                    fp4_subtiles or integer_subtiles
+                    fp4_subtiles or mxfp8_subtiles or integer_subtiles
                     or descriptors[1] and args["Bs"].dtype == torch.float32 and not integer
                 )
                 supported_workers = all(descriptors) or aligned and (descriptors[1] or not integer)

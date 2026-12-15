@@ -29,9 +29,15 @@ def dgrad_mma_v2_quantized_smem(c, args):
     decoded = 2 * values
     if bits:
         packed = sets * values * bits // 8
-        if bits in (2, 4):
-            # A 16-element K span per warp preserves a second decoded register repetition.
-            decoded = min(decoded, (2048 if bk == 16 * warps else 1024) * warps)
+        zeros = args.get("Bz")
+        rounded = bits == 4 and args.get("BsGlobal") is not None
+        if zeros is not None and zeros.element_size() == 4:
+            packed += 4 * sets * bn * max(1, bk // args["SCALE_GROUP_K"])
+        if bits in (2, 4) and not rounded:
+            # The byte zero point changes the K span of the decoded register repetition.
+            byte_zeros = zeros is not None and zeros.element_size() == 1
+            k_span = 8 if byte_zeros else 16
+            decoded = min(decoded, (2048 if bk == k_span * warps else 1024) * warps)
     else:
         fp4 = args["WEIGHT_VALUES_PER_BYTE"] > 1
         packed = 0
@@ -54,6 +60,10 @@ def dgrad_mma_v2_quantized_smem(c, args):
             # Emulated A descriptor exchange and decoded B reuse the same slot.
             activation, decoded = max(activation, decoded), 0
     width = args["C"].element_size()
+    split = c.kwargs.get("SPLIT_K", 1) > 1
+    if bits and (split or zeros is not None or rounded or args.get("Perm") is not None):
+        store = _integer_output_smem(bm, bk, warps, args, split=split, matrix_store=False)
+        return max(activation + packed + decoded, store)
     if width == 2 and (warps == 16 or not bits and warps == 8 and bk >= 128 and bm >= 256):
         store = 2 * bm * min(bk, 256)
     else:
@@ -260,22 +270,67 @@ def _fp4_descriptor_subtile_smem(c, args, rings, scale_tile, e4m3):
     return warp_shared_memory_end(rings + max(captures, exchange), state, queues)
 
 
+def _mxfp8_descriptor_subtile_smem(c, args, rings, scale_tile):
+    """Scale layout exchanges in the two independently fed MXFP8 subtiles."""
+    bm = c.kwargs["BLOCK_SIZE_M"]
+    stages, warps = c.num_stages, c.num_warps
+    rings += 4 * bm if args.get("ScatterIdx") is not None else 0
+    newer = is_triton_greater_or_equal("3.9")
+    queues = _descriptor_subtile_queues(stages, newer)
+    captures = _descriptor_subtile_captures(args, newer)
+    if newer or "STORE" in args and args.get("ScatterIdx") is None:
+        # MXFP8 passes one fewer scalar to the decode worker.
+        captures -= 4
+    if scale_tile <= 256:
+        # The captures alias both short scale panels.
+        workers = _descriptor_subtile_workers(c, newer)
+        state = 4 * triton.cdiv(sum(workers), 4)
+        return warp_shared_memory_end(rings + captures, state, queues)
+
+    if scale_tile == 512 and (newer or warps == 4):
+        # The second decode reuses part of the first worker's scale exchange.
+        reuse = scale_tile // (4 if newer and warps == 4 else 2)
+        exchange = scale_tile + reuse
+        if newer:
+            state = 8 if warps == 8 and stages == 2 else 0
+        else:
+            state = 12
+        # Long ready arrays cross the first trailing allocation's alignment boundary.
+        padding = (16 if newer and warps == 4 else 32) if stages > 4 else 0
+        return warp_shared_memory_end(rings + exchange, state, queues) + padding
+
+    if newer:
+        if scale_tile == 1024 and warps == 8:
+            return warp_shared_memory_end(rings + 3 * scale_tile // 2, 8, queues)
+        exchange = min(2 * scale_tile, 1024 * warps)
+        state = 12 if warps == 8 else 8
+    else:
+        exchange = min(2 * scale_tile, 1024 * warps)
+        workers = _descriptor_subtile_workers(c, newer)
+        state = 4 * triton.cdiv(sum(workers), 4)
+        if state > 16 and stages % 2:
+            # The extra warp ID word fits into padding in the odd-sized ready arrays.
+            state -= 4
+    return warp_shared_memory_end(rings + exchange, state, queues)
+
+
 def _warp_mma_scale_panel(rows, bk, group, warps):
     """Bytes exchanged after removing register repetitions common to both layouts."""
     panel_rows = max(64, 128 * group * warps // bk) if warps <= 4 else rows
     return min(rows, panel_rows) * max(1, bk // group)
 
 
-def _integer_output_smem(bm, bk, warps, args, *, split, wgmma=False):
+def _integer_output_smem(bm, bk, warps, args, *, split, wgmma=False, matrix_store=True):
     permuted = args.get("Perm") is not None
     width = args["C"].element_size()
     vector = 1 if permuted else min(16 // width, bm * bk // (32 * warps))
     exchange = wgmma_output_scratch if wgmma else mma_v2_output_scratch
-    store = exchange(bm, bk, warps, width, vector=vector)
+    options = {} if wgmma else {"matrix_store": matrix_store}
+    store = exchange(bm, bk, warps, width, vector=vector, **options)
     if split:
         # Split-K writes an independently vectorized FP32 tile before the output.
         partial_vector = min(4, bm * bk // (32 * warps))
-        store = max(store, exchange(bm, bk, warps, 4, vector=partial_vector))
+        store = max(store, exchange(bm, bk, warps, 4, vector=partial_vector, **options))
     # The column-index exchange and the accumulator exchange have disjoint lifetimes.
     return max(store, 4 * bk) if permuted else store
 
@@ -456,6 +511,9 @@ def quantized_dgrad_smem(c, args, tcgen):
         if integer in (2, 4) and tma_a and tma_b:
             rings = stages * (a_tile + packed) + decoded
             return _integer_descriptor_subtile_smem(c, args, rings)
+        if mx_exponents and not args["SWIZZLED_SCALES"] and tma_a and tma_b:
+            rings = stages * (a_tile + packed) + decoded
+            return _mxfp8_descriptor_subtile_smem(c, args, rings, full_scale)
         if fp4 and not args["SWIZZLED_SCALES"] and tma_a and tma_b:
             rings = stages * (a_tile + packed) + decoded
             return _fp4_descriptor_subtile_smem(c, args, rings, full_scale, e4m3_scales)

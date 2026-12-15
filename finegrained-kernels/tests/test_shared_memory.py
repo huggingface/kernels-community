@@ -831,7 +831,7 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled, use_
                 for c in descriptor_subtiles
             )
             assert wide_worker == shared.is_triton_greater_or_equal("3.9")
-    if bits in (2, 4) or weights in ("mxfp4", "nvfp4") and not swizzled:
+    if bits in (2, 4) or weights in ("mxfp4", "mxfp8", "nvfp4") and not swizzled:
         dual_descriptor = [
             c for c in configs if c.kwargs.get("N_SUBTILES", 1) == 2
             and dgrad.dgrad_tcgen05(c) and all(shared.tma_operands(c))
@@ -914,6 +914,25 @@ def test_dgrad_integer_dequantization_shared_matches_compiled_limit(cuda_arch, w
     )
 
 
+@requires_triton_38
+@pytest.mark.parametrize(
+    "cuda_arch,weights,zero_dtype,act_order",
+    (
+        (80, "int2", torch.uint8, False),
+        (80, "int4", torch.int32, True),
+        (89, "int2", torch.uint8, False),
+        (89, "int8", torch.int32, True),
+        (89, "int4", None, False),
+    ),
+)
+@pytest.mark.parametrize("layout", ("dense", "scattered"))
+def test_sm8x_dgrad_integer_qparams_shared_matches_compiled_limit(cuda_arch, weights, zero_dtype, act_order, layout):
+    _assert_quantized_dgrad_shared(
+        cuda_arch, weights, False, layout, zero_group=128 if zero_dtype is not None else None,
+        zero_dtype=zero_dtype, act_order=act_order, round_to_fp8=zero_dtype is None,
+    )
+
+
 def _assert_quantized_dgrad_shared(
     cuda_arch, weights, offset, layout, *, zero_group=None, zero_dtype=torch.int32, act_order=False, round_to_fp8=False,
 ):
@@ -953,7 +972,7 @@ def _assert_quantized_dgrad_shared(
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)
         if not c.kwargs.get("WARP_SPEC")
-        and (cuda_arch >= 90 or c.kwargs.get("SPLIT_K", 1) == 1)
+        and (cuda_arch >= 90 or bits or c.kwargs.get("SPLIT_K", 1) == 1)
         and (
             cuda_arch >= 120 and weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4")
             or not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1
