@@ -484,14 +484,28 @@ def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
     a_sets = int(not cast) if offset_a else sets
     b_sets = 1 if offset_b else sets
     if c.kwargs.get("WARP_SPEC"):
-        if major != 12 or dynamic:
+        if major != 12:
             return None
+        warps = c.num_warps
+        if dynamic and args["As"].dtype == torch.uint8 and bm >= 128 and not c.kwargs.get("SWAP_AB"):
+            # The scaled MMA carries an FP32 accumulator through shared.
+            tiles = a_sets * a + b_sets * b + 4 * bm * rows
+            scale_copy = bm if warps == 4 else 0
+            return shared_memory_end(tiles + scale_copy, (8 * sets,) * int(tma_a or tma_b)) + warps
+
         loop = (stages if tma_a else a_sets) * a + (stages if tma_b else b_sets) * b + cast
+        scale_copy = 4 * bm if dynamic and bm >= 128 and warps == 4 else 0
+        if offset_a or offset_b:
+            # Software scaling can reuse the synchronous operand exchange.
+            scale_copy = scale_reduction = 0
         if tma_a and tma_b:
-            return shared_memory_end(loop + 132, (8 * stages,) * 4) + 4
+            return shared_memory_end(loop + max(132, scale_copy), (8 * stages,) * 4) + 4
         if tma_a or tma_b:
-            return shared_memory_end(loop, (8 * stages,) * 2) + 4
-        return loop
+            size = shared_memory_end(loop + scale_copy, (8 * stages,) * 2)
+            if scale_reduction and not scale_copy:
+                size = shared_memory_end(size, (scale_reduction,), alignment=128)
+            return size + 4
+        return loop + max(scale_copy, scale_reduction)
 
     if emulated:
         a_live = a if tma_a else a_sets * a

@@ -1085,7 +1085,7 @@ def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, 
     launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
     model = internals.pruning.grouped.block_dynamic_grouped_smem
     configs = configs_without_shared_memory_pruning(kernel, launch)
-    if cuda_arch != 100:
+    if cuda_arch in (89, 90):
         configs = [c for c in configs if not c.kwargs["WARP_SPEC"]]
     assert_compiled_shared_limit(kernel, launch, model, configs=configs)
 
