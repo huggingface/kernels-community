@@ -9,6 +9,7 @@ import torch
 
 from shared_memory import (
     EPILOGUES,
+    allocate_config,
     allocation_cases,
     assert_compiled_shared_limit,
     assert_shared_allocations,
@@ -30,6 +31,29 @@ from test_ops import (
     int_weight_only_matmul_2d_kernel,
 )
 from utils import WEIGHTS, finegrained_kernels, internals
+
+
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="checks allocation-only metadata on SM10x with Triton 3.8+",
+)
+@pytest.mark.parametrize("ws", (False, True))
+def test_allocation_passes_match_full_compilation(ws):
+    launch = tensor_launch(False, False, torch.bfloat16)
+    candidates = [
+        conf for conf in configs_without_shared_memory_pruning(tensor_kernel, launch)
+        if conf.kwargs["WARP_SPEC"] == ws and not conf.kwargs.get("SWAP_AB")
+        and shared.tcgen05_dot(conf.kwargs["BLOCK_SIZE_M"], conf.num_warps)
+        and conf.kwargs["A_MEMORY_MODE"] == conf.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+        and conf.kwargs.get("PIPELINE", "k_loop") == "k_loop"
+    ]
+    assert candidates
+    config = min(candidates, key=lambda c: dense.tensor_2d_smem(c, launch))
+    allocation = allocate_config(tensor_kernel, config, launch)
+    compiled = compile_config(tensor_kernel, config, launch)
+    assert (allocation.shared, allocation.tmem) == (compiled.metadata.shared, compiled.metadata.tmem_size)
+    assert "allocation.offset" in allocation.ttgir
+    assert "tensor_memory_col_offset" in allocation.ttgir
 
 
 @pytest.mark.slow
@@ -169,10 +193,10 @@ def test_tensor_batched_shared_matches_compiled_kernel(dtype, gate):
     limit = shared.sm_shared_memory_limit()
 
     def compile_shared(config):
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         rings, barriers, _ = internals.pruning.batched.tensor_batched_buffers(config, launch)
         assert_shared_allocations(compiled, config, rings, barriers)
-        return compiled.metadata.shared
+        return compiled.shared
 
     with ThreadPoolExecutor(max_workers=8) as executor:
         for config, compiled in zip(configs, executor.map(compile_shared, configs), strict=True):
@@ -198,9 +222,9 @@ def test_tensor_grouped_swapped_shared_matches_compiled_kernel(static):
     ]
     assert configs
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         predicted = shared.fp8_dot_smem(config, launch)
-        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
 @pytest.mark.slow
@@ -223,9 +247,9 @@ def test_tensor_grouped_tma_shared_matches_compiled_kernel():
     ]
     assert {c.kwargs["PIPELINE"] for c in configs} == {"k_loop", "tile_loop", "flattened"}
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         predicted = shared.fp8_dot_smem(config, launch)
-        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
 @pytest.mark.skipif(
@@ -247,9 +271,9 @@ def test_tensor_grouped_synchronous_mma_shared_matches_compiled_kernel():
     ]
     assert {c.num_warps for c in configs} >= {4, 16}
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         predicted = shared.fp8_dot_smem(config, launch)
-        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
 @pytest.mark.skipif(
@@ -299,9 +323,9 @@ def test_mx_batched_scaled_shared_matches_compiled_kernel(weights):
     ]
     assert configs
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         predicted = internals.pruning.batched.mx_batched_smem(config, launch)
-        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
 @pytest.mark.slow
@@ -324,9 +348,9 @@ def test_mx_batched_short_scale_shared_matches_compiled_kernel(weights):
     ]
     assert {c.kwargs["SWAP_AB"] for c in configs} == {False, True}
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         predicted = internals.pruning.batched.mx_batched_smem(config, launch)
-        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
 @pytest.mark.slow
@@ -351,9 +375,9 @@ def test_mx_grouped_affine_shared_matches_compiled_kernel(weights):
     ]
     assert configs
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
-        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
 @pytest.mark.slow
@@ -377,9 +401,9 @@ def test_mx_grouped_swapped_shared_matches_compiled_kernel(weights, swizzled):
     ]
     assert configs
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
-        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
 @pytest.mark.slow
@@ -416,7 +440,7 @@ def test_mx_grouped_swizzled_shared_matches_compiled_kernel(weights, gate, quant
     ]
     assert {config.kwargs["PIPELINE"] for config in configs} == {"k_loop", "tile_loop", "flattened"}
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         meta = config.kwargs
         if meta["PIPELINE"] != "k_loop" and meta["PACKED_SCHEDULE"]:
             bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
@@ -434,7 +458,7 @@ def test_mx_grouped_swizzled_shared_matches_compiled_kernel(weights, gate, quant
                 (8 * stages, 8 * stages, 8 if gate else 16, 8 if gate else 16),
             )
         predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
-        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
 @pytest.mark.slow
@@ -462,9 +486,9 @@ def test_mx_dense_affine_shared_matches_compiled_limit(weights, quantization):
     kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
     fits = set()
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         predicted = dense.mx_dynamic_2d_smem(config, launch)
-        actual = compiled.metadata.shared
+        actual = compiled.shared
         assert predicted == actual, (str(config), predicted, actual)
         fit = actual <= shared.sm_shared_memory_limit()
         fits.add(fit)
@@ -492,9 +516,9 @@ def test_mx_weight_only_grouped_shared_matches_compiled_kernel(weights):
     ]
     assert configs
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         predicted = internals.pruning.grouped.mx_weight_only_grouped_smem(config, launch)
-        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
 @pytest.mark.slow
@@ -515,9 +539,9 @@ def test_int_batched_dot_shared_matches_compiled_kernel():
     ]
     assert configs
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         predicted = internals.pruning.batched.int_weight_only_batched_smem(config, launch)
-        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
 @pytest.mark.slow
@@ -546,8 +570,8 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
     ]
     assert {config.kwargs["B_MEMORY_MODE"] for config in configs} == {"pointer", "host_descriptor"}
     for config in configs:
-        compiled = compile_config(kernel, config, launch)
-        assert model(config, launch) == compiled.metadata.shared, str(config)
+        compiled = allocate_config(kernel, config, launch)
+        assert model(config, launch) == compiled.shared, str(config)
 
 
 @pytest.mark.skipif(
@@ -625,7 +649,7 @@ def test_dgrad_batched_shared_matches_compiled_kernel(weights, permute):
     assert sample
     kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
     for c in sample:
-        actual = compile_config(kernel, c, launch).metadata.shared
+        actual = allocate_config(kernel, c, launch).shared
         assert actual == model(c, launch), (str(c), actual, model(c, launch))
         assert (repr(c) in kept) == (actual <= shared.sm_shared_memory_limit())
 
@@ -660,7 +684,7 @@ def test_full_precision_batched_shared_matches_compiled_limit(weights, dtype, ga
     kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
     fit = set()
     for c in allocation_cases(configs, launch, model, limit):
-        actual = compile_config(kernel, c, launch).metadata.shared
+        actual = allocate_config(kernel, c, launch).shared
         assert model(c, launch) == actual, (str(c), actual)
         assert (repr(c) in kept) == (actual <= limit), str(c)
         fit.add(actual <= limit)
@@ -772,10 +796,10 @@ def test_block_fp8_batched_shared_matches_compiled_kernel(static, weights, gate)
     limit = shared.sm_shared_memory_limit()
     kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
     for c in configs:
-        compiled = compile_config(kernel, c, launch)
+        compiled = allocate_config(kernel, c, launch)
         predicted = model(c, launch)
-        assert predicted == compiled.metadata.shared, (str(c), predicted, compiled.metadata.shared)
-        assert (repr(c) in kept) == (compiled.metadata.shared <= limit), str(c)
+        assert predicted == compiled.shared, (str(c), predicted, compiled.shared)
+        assert (repr(c) in kept) == (compiled.shared <= limit), str(c)
 
 
 @pytest.mark.skipif(
@@ -798,12 +822,12 @@ def test_block_fp8_tma_shared_matches_compiled_kernel():
     kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
     oversized = []
     for c in configs:
-        compiled = compile_config(kernel, c, launch)
+        compiled = allocate_config(kernel, c, launch)
         stages = c.num_stages
         k = launch["block_k"]
         assert_shared_allocations(compiled, c, (stages * 32 * k, stages * 512 * k), (8 * stages,) * 4)
         predicted = dense.block_dynamic_2d_smem(c, launch)
-        assert predicted == compiled.metadata.shared, (str(c), predicted, compiled.metadata.shared)
+        assert predicted == compiled.shared, (str(c), predicted, compiled.shared)
         fit = predicted <= shared.sm_shared_memory_limit()
         assert (repr(c) in kept) == fit, str(c)
         if not fit:
@@ -836,11 +860,11 @@ def test_block_fp8_persistent_shared_matches_compiled_limit(epilogue):
         meta, stages = config.kwargs, config.num_stages
         bm, rows = meta["BLOCK_SIZE_M"], shared.weight_rows(launch, meta["BLOCK_SIZE_N"])
         bk = launch["block_k"]
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         assert_shared_allocations(compiled, config, (stages * bm * bk, stages * rows * bk),
                                   (8 * stages, 8 * stages, 16, 16))
-        assert dense.block_dynamic_2d_smem(config, launch) == compiled.metadata.shared, str(config)
-        assert (repr(config) in kept) == (compiled.metadata.shared <= limit), str(config)
+        assert dense.block_dynamic_2d_smem(config, launch) == compiled.shared, str(config)
+        assert (repr(config) in kept) == (compiled.shared <= limit), str(config)
 
 
 @pytest.mark.skipif(
@@ -871,9 +895,9 @@ def test_block_fp8_static_2d_shared_matches_compiled_limit(path, weights, gate):
             if c.kwargs["BLOCK_SIZE_M"] == 128 and c.kwargs["BLOCK_SIZE_N"] == 256
             and (c.num_warps, c.num_stages) == (4, 2)
         )
-        compiled = compile_config(kernel, config, launch)
-        assert compiled.metadata.shared <= shared.sm_shared_memory_limit()
-        assert dense.block_static_2d_tmem(config, launch) == compiled.metadata.tmem_size > shared.TMEM_COLUMNS
+        compiled = allocate_config(kernel, config, launch)
+        assert compiled.shared <= shared.sm_shared_memory_limit()
+        assert dense.block_static_2d_tmem(config, launch) == compiled.tmem > shared.TMEM_COLUMNS
         assert repr(config) not in {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
 
 
@@ -905,7 +929,7 @@ def test_block_fp8_static_2d_narrow_activation_shared(path):
     assert sample
     kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
     for c in sample:
-        actual = compile_config(kernel, c, launch).metadata.shared
+        actual = allocate_config(kernel, c, launch).shared
         assert actual == dense.block_static_2d_smem(c, launch), c
         assert (repr(c) in kept) == (actual <= shared.sm_shared_memory_limit())
 
@@ -1006,10 +1030,10 @@ def test_block_fp8_weight_only_tile_shared_matches_compiled_limit(weights, op):
     assert configs
     kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
     for config in allocation_cases(configs, launch, model, limit):
-        compiled = compile_config(kernel, config, launch)
+        compiled = allocate_config(kernel, config, launch)
         predicted = model(config, launch)
-        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
-        assert (repr(config) in kept) == (compiled.metadata.shared <= limit), str(config)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+        assert (repr(config) in kept) == (compiled.shared <= limit), str(config)
 
 
 @pytest.mark.skipif(
@@ -1076,7 +1100,7 @@ def test_weight_only_shared_matches_compiled_kernel(weights, gate, op, kernel, m
     fits = set()
     for config in stages.values():
         predicted = model(config, launch)
-        compiled = compile_config(kernel, config, launch).metadata.shared
+        compiled = allocate_config(kernel, config, launch).shared
         assert predicted == compiled, config
         fits.add(compiled <= shared.sm_shared_memory_limit())
     assert fits == {False, True}

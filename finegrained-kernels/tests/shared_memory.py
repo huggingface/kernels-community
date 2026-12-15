@@ -4,9 +4,16 @@ import math
 import re
 from collections import Counter, defaultdict
 from itertools import product
+from typing import NamedTuple
 from unittest.mock import patch
 
 import torch
+from triton import knobs
+from triton._C.libtriton import ir, nvidia, passes
+from triton.backends.nvidia.compiler import get_ptx_version_from_options
+from triton.compiler import ASTSource, make_backend
+from triton.runtime.driver import driver
+from triton.runtime.jit import create_function_from_signature
 
 from utils import finegrained_kernels, internals, sweep_configs
 
@@ -19,6 +26,12 @@ EPILOGUES = tuple(product((False, True), (False, True), (torch.bfloat16, torch.f
 
 class CaptureLaunch(Exception):
     pass
+
+
+class Allocation(NamedTuple):
+    shared: int
+    tmem: int
+    ttgir: str
 
 
 def capture_launch(kernel, op, *args, **kwargs):
@@ -91,11 +104,76 @@ def allocation_cases(configs, launch, model, limit=None):
             yield largest[1]
 
 
-def compile_config(kernel, config, launch):
+def config_args(kernel, config, launch):
     full = {**kernel.launch_snapshot(launch), **config.all_kwargs()}
     if config.pre_hook:
         config.pre_hook(full)
-    return kernel.fn.run(**full, grid=(1,), warmup=True)
+    return full
+
+
+def compile_config(kernel, config, launch):
+    return kernel.fn.run(**config_args(kernel, config, launch), grid=(1,), warmup=True)
+
+
+def allocate_config(kernel, config, launch, *, target=None):
+    """Run the CUDA allocation passes and return annotated TTGIR and resource totals."""
+    full = config_args(kernel, config, launch)
+    fn = kernel.fn
+    target = target or driver.active.get_current_target()
+    backend = make_backend(target)
+    full["debug"] = full.get("debug", fn.debug) or knobs.runtime.debug
+    full["instrumentation_mode"] = knobs.compilation.instrumentation_mode
+    if hasattr(knobs.compilation, "fpsan_homomorphic_casts"):
+        full["fpsan_homomorphic_casts"] = knobs.compilation.fpsan_homomorphic_casts
+    binder = create_function_from_signature(fn.signature, fn.params, backend)
+    bound_args, specialization, options = binder(**full)
+    options, signature, constants, attrs = fn._pack_args(backend, full, bound_args, specialization, options)
+    src = ASTSource(fn, signature, constants, attrs)
+    ctx = ir.context()
+    ir.load_dialects(ctx)
+    backend.load_dialects(ctx)
+    mod = src.make_ir(target, options, backend.get_codegen_implementation(options), backend.get_module_map(), ctx)
+    metadata = {}
+    stages = {}
+    backend.add_stages(stages, options, src.language)
+    for name, stage in stages.items():
+        if name == "llir":
+            break
+        mod = stage(mod, metadata)
+
+    # Follow the CUDA backend through the allocation passes and the later
+    # barrier passes that can still change the shared-memory total.
+    arch = target.arch
+    ptx = get_ptx_version_from_options(options, arch)
+    pm = ir.pass_manager(mod.context)
+    instrumentation = options.instrumentation_mode
+    consan = "consan" in instrumentation
+    if "gsan" in instrumentation:
+        passes.ttgpuir.add_global_sanitizer(pm)
+    passes.ttgpuir.add_combine_tensor_select_and_if(pm)
+    if shared.is_triton_greater_or_equal("3.8"):
+        passes.ttgpuir.add_allocate_warp_groups(pm, consan)
+    else:
+        passes.ttgpuir.add_allocate_warp_groups(pm)
+    passes.convert.add_scf_to_cf(pm)
+    passes.gluon.add_inliner(pm)
+    if consan and shared.is_triton_greater_or_equal("3.8"):
+        passes.ttgpuir.add_prepare_consan_captures(pm, "nvidia")
+    nvidia.passes.ttgpuir.add_allocate_shared_memory_nv(pm, arch, ptx)
+    nvidia.passes.ttnvgpuir.add_allocate_tensor_memory(pm)
+    if not shared.is_triton_greater_or_equal("3.9"):
+        nvidia.passes.ttnvgpuir.add_check_matmul_two_cta(pm)
+    nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, arch)
+    if shared.is_triton_greater_or_equal("3.8"):
+        nvidia.passes.ttnvgpuir.add_tmem_barrier_insertion(pm)
+    if shared.is_triton_greater_or_equal("3.9"):
+        nvidia.passes.ttgpuir.add_membar(pm, arch, ptx)
+        nvidia.passes.ttnvgpuir.add_tmem_wait_insertion(pm)
+        nvidia.passes.ttnvgpuir.add_cluster_barrier_mbar_allocator(pm)
+        if options.min_shared_mem is not None:
+            nvidia.passes.ttgpuir.add_set_minimum_shared_memory(pm, options.min_shared_mem)
+    pm.run(mod, "gemm_allocation")
+    return Allocation(mod.get_int_attr("ttg.shared") or 0, mod.get_int_attr("ttg.tensor_memory_size") or 0, str(mod))
 
 
 def assert_compiled_shared_limit(kernel, launch, model):
@@ -105,23 +183,23 @@ def assert_compiled_shared_limit(kernel, launch, model):
     kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
     assert sampled
     for config in sampled:
-        actual = compile_config(kernel, config, launch).metadata.shared
+        actual = allocate_config(kernel, config, launch).shared
         predicted = model(config, launch)
         assert predicted == actual, (str(config), predicted, actual)
         assert (repr(config) in kept) == (actual <= limit), str(config)
 
 
 def measure_tensor_shared(config, launch):
-    compiled = compile_config(tensor_kernel, config, launch)
+    compiled = allocate_config(tensor_kernel, config, launch)
     rings, barriers = dense.tensor_2d_buffers(config, launch)
     assert_shared_allocations(compiled, config, rings, barriers)
-    return compiled.metadata.shared
+    return compiled.shared
 
 
 def assert_shared_allocations(compiled, config, rings, barriers):
     expected = Counter([("operand", size) for size in rings] + [("barrier", size) for size in barriers])
     actual = Counter()
-    for op in re.findall(r"ttg\.local_alloc[^\n]*", compiled.asm["ttgir"]):
+    for op in re.findall(r"ttg\.local_alloc[^\n]*", compiled.ttgir):
         match = re.search(r"-> !ttg\.memdesc<((?:\d+x)+)(\w+),", op)
         assert match is not None, op
         shape, dtype = match.groups()

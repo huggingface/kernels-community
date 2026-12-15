@@ -37,9 +37,10 @@ Use the [allocation test helpers](tests/shared_memory.py).
    scale placement, bias, and fused versus raw gate output when they change the generated operations. For tile
    sizes, warps, and stages, pick points that distinguish the formulas. Include a point on each side of a known
    lowering threshold or of the device limit when the grid spans it.
-4. Use `compile_config` for each selected config. It runs the production pre-hook to rebind descriptor boxes and
-   prepare the schedule, then calls Triton with `warmup=True`. Save the failing config, Triton version, target,
-   `compiled.asm["ttgir"]`, and `compiled.metadata.shared` when a byte count disagrees.
+4. Use `allocate_config` for each selected config. It runs the production pre-hook, lowers the specialization
+   to TTGIR, and runs the CUDA allocator stages. It returns the TTGIR with allocation offsets, the shared-memory
+   bytes, and the tensor-memory columns. Save those with the config, Triton version, and target when a count
+   disagrees. Use `compile_config` for checks that need full code generation.
 
 ## Translate the allocation into a formula
 
@@ -121,12 +122,12 @@ and the hardware allocation limit. [Triton tensor-memory allocator](https://gith
 For each compiled probe, require both of these equalities in the regression test.
 
 ```python
-assert model(config, launch) == compiled.metadata.shared
-assert (repr(config) in kept) == (compiled.metadata.shared <= device_limit)
+assert model(config, launch) == allocation.shared
+assert (repr(config) in kept) == (allocation.shared <= device_limit)
 ```
 
 Build `kept` with the production early pruner and `device_limit` with `sm_shared_memory_limit()`. When the grid
-spans the limit, assert that the test compiled examples that fit and examples that exceed it. Report byte
+spans the limit, verify examples that fit and examples that exceed it. Report byte
 mismatches, false keeps, and false drops separately, with the GPU and Triton version. A byte mismatch still
 requires investigation when the fit decision agrees.
 
