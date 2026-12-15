@@ -80,12 +80,14 @@ from .compat import (
 from .descriptors import maybe_descriptor, rebind_dgrad_descriptors, rebind_dgrad_grouped_descriptors, weight_descriptor
 from . import batched, grouped, matmul, moe
 from .matmul import split_k_reduce, split_k_workspace
+from .pruning.batched import dgrad_batched_smem
 from .pruning.shared import (
     PATH_ANCHOR_AXES,
     block_within_dim_pruner,
     compose_pruners,
     config_filter,
     descriptor_support_pruner,
+    exact_memory_pruner,
     group_size_m_pruner,
     int_split_k_pruner,
     k_slices_pruner,
@@ -1167,10 +1169,7 @@ def _weighted_reduce_dgrad(ctx, dY, rows, top_k_index, top_k_weights, num_expert
     n_trials=100,
     path_anchor_axes=PATH_ANCHOR_AXES,
     finite_check_args=("C",),
-    # No pruners. The smem model is fit to MMA loops — ``num_stages`` buffers of an A tile and a B
-    # tile, keyed on BLOCK_SIZE_M — and this loop has neither: the activation is a ``[BN]`` vector
-    # and the reduce is FMA, so there is no M dimension for it to reason about. A config that
-    # genuinely will not fit raises OutOfResources, which the tuner already inf-forgives.
+    prune_configs_by={"early_config_prune": exact_memory_pruner(dgrad_batched_smem)},
 )
 @triton.jit
 def dgrad_matmul_batched_kernel(

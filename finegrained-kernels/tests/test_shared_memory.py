@@ -551,6 +551,46 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
 
 
 @pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="batched gradient allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize(
+    "weights,permute",
+    [(weights, False) for weights in ("bf16", "fp8_128x128", "mxfp8", "mxfp4", "nvfp4", "int2", "int4", "int8")]
+    + [(weights, True) for weights in ("int2", "int4", "int8")],
+)
+def test_dgrad_batched_shared_matches_compiled_kernel(weights, permute):
+    e, n, k = 4, 1024, 1024
+    b, scales, global_scale = WEIGHTS[weights]["make"](n, k, e)
+    bits = int(weights.removeprefix("int")) if weights.startswith("int") else 0
+    if bits:
+        block_k, block_n = k // scales.shape[-1], 1
+    else:
+        b, scales, block_k, block_n = internals.backward._dgrad_operands(b, scales)
+    dy = torch.zeros((16, n), device=b.device, dtype=torch.bfloat16)
+    ids = torch.arange(dy.shape[0], device=b.device, dtype=torch.int32) % e
+    perm = torch.arange(k, device=b.device, dtype=torch.int32).expand(e, k).contiguous() if permute else None
+    kernel = internals.backward.dgrad_matmul_batched_kernel
+    launch = capture_launch(
+        kernel, internals.backward.dgrad_matmul_batched, dy, b, scales, ids, block_k, block_n,
+        output_dtype=torch.bfloat16 if permute else torch.float32,
+        w_global_scale=global_scale, int_bits=bits, perm=perm,
+    )
+    model = internals.pruning.batched.dgrad_batched_smem
+    configs = configs_without_shared_memory_pruning(kernel, launch)
+    sample = [
+        c for c in configs if c.num_stages == 2
+        and (c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) in ((32, 64), (256, 512))
+    ]
+    assert sample
+    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    for c in sample:
+        actual = compile_config(kernel, c, launch).metadata.shared
+        assert actual == model(c, launch), (str(c), actual, model(c, launch))
+        assert (repr(c) in kept) == (actual <= shared.sm_shared_memory_limit())
+
+
+@pytest.mark.skipif(
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.7")),
     reason="batched full-precision allocation model requires Triton 3.7+ on sm_10x",
 )
