@@ -1132,7 +1132,7 @@ def test_block_fp8_persistent_shared_matches_compiled_limit(cuda_arch, epilogue)
 @requires_triton_38
 @pytest.mark.parametrize("cuda_arch", (89, 90, 120, sm121))
 @pytest.mark.parametrize("gate,offset", ((False, False), (True, False), (False, True), (True, True)))
-def test_block_fp8_dynamic_2d_shared_matches_compiled_limit(gate, offset):
+def test_block_fp8_dynamic_2d_shared_matches_compiled_limit(cuda_arch, gate, offset):
     problem = Problem(weights="fp8_128x128", gate=gate, bias=gate, S=256, N=1024, K=1024)
     a, ids = _routed(problem)
     b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
@@ -1141,6 +1141,17 @@ def test_block_fp8_dynamic_2d_shared_matches_compiled_limit(gate, offset):
     kernel = internals.matmul.w8a8_block_dynamic_fp8_matmul_kernel
     launch = capture_launch(kernel, _op, problem, "matmul", a, ids, b, scales, global_scale)
     assert_compiled_shared_limit(kernel, launch, dense.block_dynamic_2d_smem, tensor_memory=dense.fp8_dot_tmem)
+    if cuda_arch == 89 and not gate:
+        # The synchronous warp-specialized loop still exchanges wide scale groups.
+        wide = [
+            c for c in configs_without_shared_memory_pruning(kernel, launch)
+            if c.kwargs["WARP_SPEC"] and shared.tma_operands(c) == (False, False)
+            and c.kwargs["BLOCK_SIZE_M"] == 128 and c.kwargs["BLOCK_SIZE_N"] == 256
+            and c.num_warps == 4 and c.num_stages == 2 and c.kwargs.get("GROUP_SIZE_M") is None
+        ]
+        assert wide
+        for c in wide:
+            assert dense.block_dynamic_2d_smem(c, launch) == allocate_config(kernel, c, launch).shared, str(c)
 
 
 @requires_triton_38

@@ -1141,14 +1141,12 @@ def _block_dynamic_2d_warp_mma_smem(c, args, bm, bn, rows, arch):
     synchronous = ada and ws and warps == 4 and not gate
     a_sets, b_sets = (1 if synchronous else sets), (sets if b_stream and not synchronous else 1)
     ring = a_sets * a + b_sets * b
-    if not b_stream:
-        # The synchronous operand can reuse the scale scratch at one group.
+    if synchronous or not b_stream:
+        # Synchronous operands can reuse the scale scratch at one group.
         exchange = 0
         if not hopper and groups > 1:
             exchange = max(reduction, a_scales if is_triton_greater_or_equal("3.9") else 0)
         return max(ring + exchange, store)
-    if synchronous:
-        return max(ring, store)
     if not tma:
         return max(ring + max(reduction, a_scales, b_scales), store)
     ready = (8 * sets,) * (2 if hopper else 1)
