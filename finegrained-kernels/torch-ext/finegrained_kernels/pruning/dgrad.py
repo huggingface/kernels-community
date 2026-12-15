@@ -550,9 +550,7 @@ def dgrad_mma_smem(c, args):
             subtiles > 1 and all(descriptors) and args["WEIGHT_VALUES_PER_BYTE"] > 1
             and not integer and not args["SWIZZLED_SCALES"]
         )
-        integer_subtiles = (
-            subtiles > 1 and all(descriptors) and integer in (2, 4) and not is_triton_greater_or_equal("3.9")
-        )
+        integer_subtiles = subtiles > 1 and all(descriptors) and integer in (2, 4)
         if subtiles > 1 or meta.get("WARP_SPEC") and any(descriptors):
             if not tcgen or a.dtype != torch.bfloat16:
                 return None

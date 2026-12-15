@@ -116,13 +116,36 @@ def _descriptor_subtile_workers(c, newer):
 
 
 def _integer_descriptor_subtile_smem(c, args, rings):
-    """Two simultaneously live INT2/4 decode exchanges in Triton 3.8."""
-    bm = c.kwargs["BLOCK_SIZE_M"]
-    indices = 4 * bm if args.get("ScatterIdx") is not None else 0
-    workers = _descriptor_subtile_workers(c, False)
-    state = 4 * triton.cdiv(sum(workers), 4)
-    exchange = 2 * 1024 * c.num_warps
-    return warp_shared_memory_end(rings + indices + exchange, state, _descriptor_subtile_queues(c.num_stages, False))
+    """INT2/4 operand and decode exchanges in a two-subtile descriptor loop."""
+    bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    stages, warps = c.num_stages, c.num_warps
+    rings += 4 * bm if args.get("ScatterIdx") is not None else 0
+    newer = is_triton_greater_or_equal("3.9")
+    queues = _descriptor_subtile_queues(stages, newer)
+    if not newer:
+        workers = _descriptor_subtile_workers(c, False)
+        state = 4 * triton.cdiv(sum(workers), 4)
+        return warp_shared_memory_end(rings + 2 * 1024 * warps, state, queues)
+
+    values = bn * bk
+    exchange = min(values, 1024 * warps)
+    store = args["C"].element_size() * bm * bk // 4
+    if values >= 32768 or warps == 8 and values >= 16384:
+        # The two subtiles have independent scratch once the decode splits into two workers.
+        exchange += min(1024 * warps, values // 8)
+        state = 12 if warps == 8 and values >= 65536 else 8
+        return warp_shared_memory_end(max(rings + exchange, store), state, queues)
+
+    # A scale panel holds one BF16 value per group of each half of the weight tile.
+    panel = bn * max(1, bk // args["SCALE_GROUP_K"])
+    scale = min(128, panel) if panel >= 64 else 0
+    loop = rings + exchange + scale
+    if scale and loop >= store:
+        # The worker IDs reuse barrier padding. Beyond four stages the allocator
+        # leaves one or two extra alignment slots between the first two queues.
+        padding = 16 * (1 + (scale == 64)) if stages > 4 else 0
+        return shared_memory_end(loop, queues) + padding
+    return warp_shared_memory_end(max(loop, store), 4, queues)
 
 
 def _fp8_descriptor_subtile_smem(c, args, rings, scale_bytes, values):
@@ -430,7 +453,7 @@ def quantized_dgrad_smem(c, args, tcgen):
     scale = 4 * full_scale * sets if fp32_scales else 0
     subtiles = m.get("N_SUBTILES", 1)
     if subtiles > 1:
-        if integer in (2, 4) and tma_a and tma_b and not newer:
+        if integer in (2, 4) and tma_a and tma_b:
             rings = stages * (a_tile + packed) + decoded
             return _integer_descriptor_subtile_smem(c, args, rings)
         if fp4 and not args["SWIZZLED_SCALES"] and tma_a and tma_b:
