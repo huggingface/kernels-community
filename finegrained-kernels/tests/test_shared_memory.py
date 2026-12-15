@@ -568,16 +568,19 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
 
 
 @requires_triton_38
-@pytest.mark.parametrize("cuda_arch", (80, 89, 100, 120, sm121))
+@pytest.mark.parametrize("cuda_arch", (80, 89, 90, 100, 120, sm121))
 @pytest.mark.parametrize(
     "layout,offset,output_dtype",
     (
         ("dense", "", None), ("sorted", "", None), ("scattered", "", None), ("accumulate", "", None),
-        ("dense", "A", None), ("scattered", "B", None), ("dense", "A", torch.float32),
+        ("dense", "A", None), ("scattered", "B", None),
+        ("dense", "", torch.float32), ("dense", "A", torch.float32),
     ),
 )
 @pytest.mark.parametrize("cast", ("none", "activation", "weight", "both"))
 def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dtype, cast, cuda_arch):
+    if cuda_arch == 90 and offset == "A":
+        pytest.skip("Hopper WGMMA coverage uses aligned activations")
     n = k = 1024
     grouped = layout != "dense"
     backward = internals.backward
@@ -607,6 +610,8 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
     with patch.object(shared, "TMEM_COLUMNS", float("inf")):
         configs = configs_without_shared_memory_pruning(kernel, launch)
     kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
+    if cuda_arch == 90:
+        configs = [config for config in configs if dgrad.dgrad_mma_smem(config, launch) is not None]
     assert configs
     for config in allocation_cases(configs, launch, dgrad.dgrad_mma_smem, limit, mma_path=dgrad.dgrad_tcgen05):
         actual = allocate_config(kernel, config, launch)

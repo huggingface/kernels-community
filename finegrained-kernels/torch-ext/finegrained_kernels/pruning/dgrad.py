@@ -319,6 +319,41 @@ def _mma_sync_smem(c, args) -> int:
     return max(loop, store)
 
 
+def _hopper_wgmma_smem(c, args):
+    """Shared rings and register layouts of the Hopper warp-group dot."""
+    m = c.kwargs
+    bm, bn, bk = (m[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    swap = m.get("SWAP_AB", False)
+    stages, warps = c.num_stages, c.num_warps
+    cast_a, cast_b = (args[name].dtype == torch.float16 for name in ("A", "B"))
+    tma_a, tma_b = tma_operands(c)
+    a_tile, b_tile = 2 * bm * bn, 2 * bn * bk
+    grouped = "STORE" in args
+    split = m.get("SPLIT_K", 1) > 1
+    width = 4 if split or grouped else args["C"].element_size()
+    a_sets, b_sets = stages - int(cast_a), stages - int(cast_b)
+    a = a_tile if swap and not tma_a and a_tile < 128 * warps else (a_sets + int(cast_a and swap)) * a_tile
+    b = b_sets * b_tile if tma_b else 0
+    if not (tma_b and (not cast_b or swap)):
+        if swap and cast_b:
+            exchange = min(b_tile, (1024 if warps == 16 and bn > bk and bk > 64 else 512) * warps)
+            if not is_triton_greater_or_equal("3.9") and not cast_a and b_tile >= 65536:
+                exchange = b_tile // 2
+            b += exchange
+            if cast_a:
+                a -= min(a_tile, exchange)
+        else:
+            b += b_tile
+
+    ready_a, ready_b = 8 * a_sets * tma_a, 8 * b_sets * tma_b
+    split_queues = tma_a and tma_b and (cast_a != cast_b or cast_a and not swap)
+    queues = tuple(sorted((ready_a, ready_b), reverse=True)) if split_queues else (max(ready_a, ready_b),)
+    loop = _aligned_buffers(a + b, *queues)
+    # FP32 stores exchange one WGMMA layout across the participating warps.
+    store = 4 * min(bm, 16 * warps) * bk if width == 4 else 2 * min(bm, 64) * min(bk, 256)
+    return max(loop, store)
+
+
 def dgrad_mma_smem(c, args):
     """Shared allocation of the dense and grouped dgrad loops."""
     a, b = args["A"], args["B"]
@@ -333,6 +368,15 @@ def dgrad_mma_smem(c, args):
     if b.dtype not in (torch.bfloat16, torch.float16):
         raise UnsupportedSharedMemoryTarget
     major = torch.cuda.get_device_capability()[0] if is_nvidia() else 0
+    if major == 9 and b.is_contiguous():
+        m = c.kwargs
+        bm, bk = m["BLOCK_SIZE_M"], m["BLOCK_SIZE_K"]
+        rows, cols = (bk, bm) if m.get("SWAP_AB") else (bm, bk)
+        wgmma = rows >= 64 and cols >= 8 and c.num_warps >= 4 and m.get("K_SLICES", 1) == 1
+        aligned_a = a.data_ptr() % 16 == 0
+        ws = m.get("WARP_SPEC")
+        use_wgmma = wgmma and aligned_a and not ws
+        return _hopper_wgmma_smem(c, args) if use_wgmma else None
     if major == 8:
         if b.is_contiguous() or b.stride(-2) == 1 and b.data_ptr() % 16 == 0 and "STORE" not in args:
             return _mma_sync_smem(c, args)
