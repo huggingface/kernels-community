@@ -291,7 +291,7 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     return max(loop, store)
 
 
-def sm12_mxfp8_dgrad_smem(c, args):
+def sm12_exponent_dgrad_smem(c, args):
     """The scale and encoded-value exchanges of an ordinary SM12x warp-MMA loop."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     sets, warps = c.num_stages - 1, c.num_warps
@@ -302,13 +302,19 @@ def sm12_mxfp8_dgrad_smem(c, args):
     synchronous = offset or not tma_a and a_tile < 128 * warps
     activation = a_tile if synchronous else sets * a_tile
     weights = sets * bn * bk * tma_b
+    group = args["SCALE_GROUP_K"]
+    groups = max(1, bk // group)
+    split = c.kwargs.get("SPLIT_K", 1) > 1
     if tma_b:
         exchange = 0
-        if bn * bk // 32 >= 32 * warps:
+        # With a shared exponent the loader can exchange the row panel even
+        # when the subtile has fewer scale values than threads.
+        block_scales = group > 32 and (warps <= 4 or split and bk == 8 * warps or warps == 16 and bk < group)
+        if bn * groups >= 32 * warps or block_scales:
             # The 256-column MMA at eight warps can retain the upper scale panel
             # in registers when the activation occupies a full 128-row tile.
-            scale_rows = bn // 2 if warps == 8 and bm >= 128 and bn == bk == 256 else bn
-            exchange = _warp_mma_scale_panel(scale_rows, bk, 32, warps)
+            scale_rows = bn // 2 if group == 32 and warps == 8 and bm >= 128 and bn == bk == 256 else bn
+            exchange = _warp_mma_scale_panel(scale_rows, bk, group, warps)
     else:
         # Pointer loads convert encoded values before the BF16 unpack,
         # reusing that space for the scale exchange.
@@ -318,7 +324,7 @@ def sm12_mxfp8_dgrad_smem(c, args):
         activation, exchange = max(activation, exchange), 0
     queues = (8 * sets,) * (tma_a + tma_b if cast else int(tma_a or tma_b))
     loop = shared_memory_end(activation + weights + exchange, queues)
-    width = 4 if "STORE" in args or c.kwargs.get("SPLIT_K", 1) > 1 else args["C"].element_size()
+    width = 4 if "STORE" in args or split else args["C"].element_size()
     return max(loop, mma_v2_store_smem(bm, bk, bk, warps, width))
 
 
