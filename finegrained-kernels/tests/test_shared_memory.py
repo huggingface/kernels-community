@@ -469,21 +469,33 @@ def test_mx_grouped_swizzled_shared_matches_compiled_kernel(weights, gate, quant
 @pytest.mark.slow
 @requires_triton_38
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))
-@pytest.mark.parametrize("quantization", ("inline_quant", "offline_quant"))
-def test_mx_dense_affine_shared_matches_compiled_limit(weights, quantization):
-    problem = Problem(weights=weights, S=128, E=4, N=1024, K=2048)
+@pytest.mark.parametrize(
+    "quantization,swizzled", (("inline_quant", False), ("offline_quant", False), ("inline_quant", True))
+)
+def test_mx_dense_shared_matches_compiled_limit(weights, quantization, swizzled):
+    problem = Problem(weights=weights, S=128, E=4, N=1024, K=2048, swizzled=swizzled)
     a, ids = _routed(problem)
     b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
     kernel = internals.matmul.mx_dynamic_matmul_kernel
     with patch.object(internals.matmul.mx_dynamic_matmul.paths, "forced", quantization):
         launch = capture_launch(kernel, _op, problem, "matmul", a, ids, b, scales, global_scale)
     assert (launch["A"].dtype == a.dtype) == (quantization == "inline_quant")
+    candidates = configs_without_shared_memory_pruning(kernel, launch)
+    if weights == "mxfp4" and quantization == "inline_quant":
+        # The four-warp decode worker can lower at BN x BK = 16,384.
+        width = {
+            c.kwargs["BLOCK_SIZE_K"]
+            for c in candidates if c.kwargs["WARP_SPEC"] and all(shared.tma_operands(c))
+            and c.kwargs["BLOCK_SIZE_M"] == 64 and c.kwargs["BLOCK_SIZE_N"] == 32
+            and c.num_warps == 4 and c.num_stages == 2
+        }
+        assert width == {512}
     configs = [
-        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        c for c in candidates
         if not c.kwargs["WARP_SPEC"] and c.kwargs["COMPUTE_MODE"] == "dot_scaled"
         and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
         and c.kwargs["BLOCK_SIZE_M"] in (32, 64, 128) and c.kwargs["BLOCK_SIZE_N"] in (32, 128)
-        and c.kwargs["BLOCK_SIZE_K"] in (128, 256, 512) and c.num_warps in (4, 8) and c.num_stages in (2, 5)
+        and c.kwargs["BLOCK_SIZE_K"] in (128, 256, 512) and c.num_warps in (4, 8) and c.num_stages in (2, 6)
     ]
     kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
     fits = set()

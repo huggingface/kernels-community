@@ -223,23 +223,25 @@ def nvfp4_requant_warps_pruner():
     )
 
 
-def fp4_act_gate_warp_spec_pruner():
-    """``early_config_prune`` dropping the warp-specialized ``dot_scaled`` configs of the 2D MX kernel's GATE arm on
-    FP4 activations that ``TritonGPUOptimizePartitionWarps`` cannot lower (``PassManager::run failed``): BM=64 below
-    16 warps with a descriptor A, or a descriptor B at 8 warps. Measured: exactly the 25 compile failures of the MXFP4
-    W4A4 gate|up forced sweep (N=K=320, B200, Triton 3.8/3.9, pre-quantized and inline-quantized A), none of its 75
-    compiling WS configs."""
+def fp4_act_warp_spec_pruner():
+    """Filter dense W4A4 configurations whose decode partitions cannot lower."""
 
     def ok(c, args):
         if not c.kwargs.get("WARP_SPEC") or c.kwargs.get("COMPUTE_MODE") != "dot_scaled":
             return True
-        if config_dim(c, args, "BLOCK_SIZE_M") >= 128 or c.num_warps >= 16:
+        bm = config_dim(c, args, "BLOCK_SIZE_M")
+        warps = c.num_warps
+        tma_a, tma_b = tma_operands(c)
+        if args.get("GATE"):
+            # B200, Triton 3.8/3.9: 25 gate|up relayout failures and no drops among 75 compiling configs.
+            return bm >= 128 or warps >= 16 or not (tma_a or tma_b and warps == 8)
+        inline_fp4 = args["ACTIVATION_FORMAT"] == "mxfp4" and args["A"].element_size() == 2
+        if not (is_sm10x() and inline_fp4 and tma_a and tma_b and bm == 64 and warps in (4, 8)):
             return True
-        a_descriptor = c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
-        b_descriptor = c.kwargs.get("B_MEMORY_MODE", "pointer") != "pointer"
-        return not (a_descriptor or (b_descriptor and c.num_warps == 8))
+        # B200 inline W4A4 on Triton 3.8/3.9: all 32/33 relayout failures fell below this bound.
+        return c.kwargs["BLOCK_SIZE_N"] * c.kwargs["BLOCK_SIZE_K"] >= 4096 * warps
 
-    return config_filter(ok, when=lambda args: args.get("GATE", False) and _fp4_activations(args))
+    return config_filter(ok, when=_fp4_activations)
 
 
 def _fp4_activations(args) -> bool:
@@ -1379,11 +1381,12 @@ def mx_dynamic_2d_smem(c, args) -> int:
         b_set += rows * bk // 2  # a mixed FP8 x FP4 tcgen05 MMA (kind::f8f6f4) reads FP4 padded to a byte per value
 
     matched_mx_operands = fp4_acts == (b.dtype in FP4_STORAGE)
-    if (not swizzled and not ws and tma_a and tma_b and warps in (4, 8) and 16 <= bm <= 128
+    if (not ws and tma_a and tma_b and warps in (4, 8) and 16 <= bm <= 128
             and (args["Bs"].dtype == torch.uint8 or native) and bk >= 128 and matched_mx_operands):
         if raw:
             return _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, a_set + b_set, fp4_acts)
-        return mx_affine_smem(c, args, bm, rows, bk, sb, a_set + b_set)
+        if not swizzled:
+            return mx_affine_smem(c, args, bm, rows, bk, sb, a_set + b_set)
 
     if swizzled:
         scales = (bm + rows) * sb
@@ -1424,11 +1427,12 @@ def _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, operands, fp4):
     older_lowering = not is_triton_greater_or_equal("3.9")
     narrow_scales = rows == 32 and bk == 128 and sb == 4 and warps == 8
     b_scale = rows * sb
-    scales_stream = affine_scales_stream(args["Bs"], rows, sb, warps) or (
+    scale_tma = args.get("SWIZZLED_SCALES") and rows % 128 == 0 and sb >= 4 and sb % 4 == 0
+    scales_stream = scale_tma or affine_scales_stream(args["Bs"], rows, sb, warps) or (
         narrow_scales and (fp4 or not older_lowering or bm >= 128) and args["Bs"].stride(-2) % 16 == 0
     )
     size = sets * (operands + scales_stream * b_scale)
-    transfer = (8 * sets, 8 * sets)
+    transfer = (8 * sets,) * (3 if scale_tma else 2)
 
     if bm >= 128:
         # The native MMA's completion barrier uses the activation scale slot.
@@ -1440,7 +1444,8 @@ def _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, operands, fp4):
         else:
             a_copy = 4 * bk if fp4 else min(4 * bk, 256 * warps)
             scratch = max(a_copy, b_copy)
-        return shared_memory_end(size + 2 * rows * bk + scratch, (16, *transfer))
+        barriers = sorted((16, *transfer), reverse=True)
+        return shared_memory_end(size + 2 * rows * bk + scratch, barriers)
     if older_lowering:
         staged_a = 2 * bm * bk
     elif not fp4 and rows == 32 and bm == 8 * warps:

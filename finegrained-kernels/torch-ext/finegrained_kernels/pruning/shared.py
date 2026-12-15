@@ -1034,7 +1034,7 @@ def mx_affine_smem(c, args, bm, rows, bk, sb, operands):
             scratch = max(a_copy, 2 * b_copy)
         if fp4:
             transfer = (8 * sets,) * (tma_a + tma_b)
-        return shared_memory_end(size + 2 * rows * bk + scratch, (16, *transfer))
+        return shared_memory_end(size + 2 * rows * bk + scratch, sorted((16, *transfer), reverse=True))
 
     if older_lowering and not fp4 and narrow_scales:
         b_copy = 0  # the warp MMA can shuffle the four scales directly
