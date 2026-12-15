@@ -377,9 +377,11 @@ def dgrad_mma_smem(c, args):
             descriptors = tma_operands(c)
             aligned = a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
             single_descriptor = aligned and (descriptors[1] or not args["INT_BITS"])
+            subtiles = c.kwargs.get("N_SUBTILES", 1)
+            separate_queues = all(descriptors) and args["Bs"].dtype == torch.float32 and not args["INT_BITS"]
+            modeled_workers = all(descriptors) or single_descriptor
             if any(descriptors) and not (
-                tcgen and (all(descriptors) or single_descriptor)
-                and c.kwargs.get("N_SUBTILES", 1) == 1 and a.dtype == torch.bfloat16
+                tcgen and modeled_workers and (subtiles == 1 or separate_queues) and a.dtype == torch.bfloat16
                 and all(args.get(name) is None for name in ("BsGlobal", "Bz", "Perm"))
             ):
                 return None

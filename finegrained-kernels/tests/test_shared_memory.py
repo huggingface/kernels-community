@@ -706,6 +706,14 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
     modeled = [c for c in configs if dgrad.dgrad_mma_smem(c, launch) is not None]
     selected = list(allocation_cases(modeled, launch, dgrad.dgrad_mma_smem, limit, mma_path=dgrad.dgrad_tcgen05))
     assert selected
+    if weights in ("fp8_tensor", "fp8_128x128"):
+        descriptor_subtiles = [
+            c for c in configs if c.kwargs.get("N_SUBTILES", 1) == 2
+            and dgrad.dgrad_tcgen05(c) and all(shared.tma_operands(c))
+        ]
+        assert descriptor_subtiles
+        modeled_ids = {id(c) for c in modeled}
+        assert all(id(c) in modeled_ids for c in descriptor_subtiles)
     if not grouped and weights == "mxfp8":
         # A small sliced dot materializes the full exponent-layout conversion.
         selected.extend(

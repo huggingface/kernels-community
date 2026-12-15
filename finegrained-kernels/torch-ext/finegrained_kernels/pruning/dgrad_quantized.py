@@ -63,6 +63,49 @@ def _swapped_tcgen_smem(c, packed, decoded, a_tile, b_ring, scale, *, cast_a, of
     return shared_memory_end(decoded + b_ring + a_ring + scale, (8,))
 
 
+def _fp8_descriptor_subtile_smem(c, args, rings, scale_bytes, values):
+    """Two-subtile FP8 decode with one producer queue per operand and subtile."""
+    stages, warps = c.num_stages, c.num_warps
+    grouped = "STORE" in args
+    gathered = args.get("ScatterIdx") is not None
+    bm = c.kwargs["BLOCK_SIZE_M"]
+    index_bytes = 4 * bm * gathered
+    rings += index_bytes
+    ready_and_empty = (8 * stages,) * 8
+    narrow_decode = values == 2048
+    if is_triton_greater_or_equal("3.9"):
+        captures = (392 if args["SCALE_ROW_DIV"] == 1 else 380) + 4 * grouped + 8 * gathered
+        size = shared_memory_end(rings + max(scale_bytes, captures), ready_and_empty + (8,) * 6)
+        if warps == 8 and values >= 32768:
+            # Twelve worker IDs force a 16-byte slot ahead of the completion barriers.
+            return size + 16
+        state = 8 if values >= 16384 or values >= 8192 and warps == 8 else 4
+        if stages == 2 and scale_bytes == 512 or stages == 4 and scale_bytes == 3 * index_bytes:
+            # The worker IDs fit in the padding between the transfer queues.
+            state = 0
+        if narrow_decode and stages == 3:
+            state = 0 if gathered else 16
+        if narrow_decode and stages == 6 and gathered:
+            state = 0
+        return size + state
+
+    captures = 448 + (8 if gathered else 4 * grouped)
+    size = shared_memory_end(rings + max(scale_bytes, captures), ready_and_empty + (8,) * 8)
+    bk = c.kwargs["BLOCK_SIZE_K"]
+    # The extra output worker on 3.8 may occupy a separate warpgroup for large activations.
+    if values >= 8192 or warps == 8 and (bk >= 128 or bm * values >= 524288):
+        wide_decode = warps == 8 and (values >= 32768 or values >= 16384 and max(bm, bk) >= 128)
+        return size + 16 * (1 + int(wide_decode and stages % 2 == 0))
+    if narrow_decode and stages == 3:
+        return size + 16 * grouped
+    if (
+        values == 4096 and (stages == 2 or gathered and stages == 4)
+        or narrow_decode and (stages == 4 or stages == 6 and gathered)
+    ):
+        return size
+    return size + 8
+
+
 def quantized_dgrad_smem(c, args, tcgen):
     """Physical value rings, scale exchanges, and decode tiles in the dgrad loop."""
     m = c.kwargs
@@ -96,6 +139,8 @@ def quantized_dgrad_smem(c, args, tcgen):
     scale = 4 * full_scale * sets if fp32_scales else 0
     subtiles = m.get("N_SUBTILES", 1)
     if subtiles > 1:
+        if fp32_scales and tma_a and tma_b:
+            return _fp8_descriptor_subtile_smem(c, args, stages * (a_tile + packed) + decoded, scale, b_values)
         # The MMA keeps a decoded tile and uses independent accumulator slots for the subtiles.
         exchange = 0
         if fp32_scales and bk >= group and bn <= args["SCALE_ROW_DIV"] and sets > 1:
