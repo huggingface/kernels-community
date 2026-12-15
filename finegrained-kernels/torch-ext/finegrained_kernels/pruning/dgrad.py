@@ -26,30 +26,10 @@ from .shared import (
     shared_memory_end,
     tcgen05_dot,
     tma_operands,
+    warp_partition_state,
+    warp_partition_warps,
     warp_shared_memory_end,
 )
-
-
-def warp_partition_warps(default_warps, register_counts, minimum_warps):
-    """Warp counts obtained from Triton's warp-specialization register budget."""
-    workers = [default_warps] * len(register_counts)
-    # Triton uses twice the registers of the largest tensor in a warp partition
-    # as its estimate and budgets 2,048 registers per active warp on SM100.
-    while True:
-        total = default_warps + sum(workers)
-        for i, (warps, registers, minimum) in enumerate(zip(workers, register_counts, minimum_warps, strict=True)):
-            smaller = warps // 2
-            if warps > minimum and 2 * registers // (32 * smaller) <= 2048 // (total - smaller):
-                workers[i] = smaller
-                break
-        else:
-            return workers
-
-
-def warp_partition_state(default_warps, register_counts, minimum_warps):
-    # A byte per worker warp, including padding to a complete warpgroup.
-    workers = warp_partition_warps(default_warps, register_counts, minimum_warps)
-    return 4 * triton.cdiv(sum(workers), 4)
 
 
 def _pointer_worker_state(warps, elements):
@@ -412,7 +392,7 @@ def dgrad_mma_smem(c, args):
             aligned = a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
             single_descriptor = aligned and (descriptors[1] or not args["INT_BITS"])
             subtiles = c.kwargs.get("N_SUBTILES", 1)
-            separate_queues = all(descriptors) and args["Bs"].dtype == torch.float32 and not args["INT_BITS"]
+            separate_queues = descriptors[1] and args["Bs"].dtype == torch.float32 and not args["INT_BITS"]
             modeled_workers = all(descriptors) or single_descriptor
             if any(descriptors) and not (
                 tcgen and modeled_workers and (subtiles == 1 or separate_queues) and a.dtype == torch.bfloat16

@@ -720,11 +720,19 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
     if weights in ("fp8_tensor", "fp8_128x128"):
         descriptor_subtiles = [
             c for c in configs if c.kwargs.get("N_SUBTILES", 1) == 2
-            and dgrad.dgrad_tcgen05(c) and all(shared.tma_operands(c))
+            and dgrad.dgrad_tcgen05(c) and shared.tma_operands(c)[1]
         ]
-        assert descriptor_subtiles
+        assert {shared.tma_operands(c) for c in descriptor_subtiles} == {(True, True), (False, True)}
         modeled_ids = {id(c) for c in modeled}
         assert all(id(c) in modeled_ids for c in descriptor_subtiles)
+        # This interior tile fits memory but the older pipeline needs 36 warps.
+        if layout != "scattered":
+            wide_worker = any(
+                shared.tma_operands(c) == (False, True) and c.num_warps == 8 and c.num_stages == 2
+                and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (64, 128, 128)
+                for c in descriptor_subtiles
+            )
+            assert wide_worker == shared.is_triton_greater_or_equal("3.9")
     if not grouped and weights == "mxfp8":
         # A small sliced dot materializes the full exponent-layout conversion.
         selected.extend(

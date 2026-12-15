@@ -943,6 +943,28 @@ def shared_memory_end(size, buffers, *, alignment=16):
     return size
 
 
+def warp_partition_warps(default_warps, register_counts, minimum_warps):
+    """Warp counts obtained from Triton's warp-specialization register budget."""
+    workers = [default_warps] * len(register_counts)
+    # Triton uses twice the registers of the largest tensor in a warp partition
+    # as its estimate and budgets 2,048 registers per active warp on SM100.
+    while True:
+        total = default_warps + sum(workers)
+        for i, (warps, registers, minimum) in enumerate(zip(workers, register_counts, minimum_warps, strict=True)):
+            smaller = warps // 2
+            if warps > minimum and 2 * registers // (32 * smaller) <= 2048 // (total - smaller):
+                workers[i] = smaller
+                break
+        else:
+            return workers
+
+
+def warp_partition_state(default_warps, register_counts, minimum_warps):
+    # A byte per worker warp, including padding to a complete warpgroup.
+    workers = warp_partition_warps(default_warps, register_counts, minimum_warps)
+    return 4 * triton.cdiv(sum(workers), 4)
+
+
 def warp_shared_memory_end(size, state, barriers):
     """Place the word-aligned warp IDs and 16-byte-aligned barrier arrays."""
     buffers = [(width, 16) for width in barriers]

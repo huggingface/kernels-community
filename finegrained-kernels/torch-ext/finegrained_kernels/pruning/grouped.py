@@ -36,7 +36,8 @@ from ..compat import (
 )
 from ..descriptors import rebind_grouped_descriptors, rebind_grouped_mx_descriptors
 from ..scheduling import fill_packed_schedule
-from .dgrad import dgrad_descriptor_workers
+from .dgrad import dgrad_descriptor_workers, dgrad_tcgen05
+from .dgrad_quantized import fp8_weight_descriptor_worker_warps
 from .shared import (
     accumulator_buffers,
     affine_scales_stream,
@@ -103,6 +104,16 @@ def dgrad_subtile_pruner(min_rows: int = 16):
         ):
             # H100, Triton 3.9: 20 FP16 activation probes failed PTXAS register allocation at this WGMMA geometry.
             return False
+        if (
+            tma_b and not tma_a and c.num_warps == 8 and dgrad_tcgen05(c)
+            and args["A"].dtype == torch.bfloat16 and args.get("Bs") is not None and args["Bs"].dtype == torch.float32
+            and not args.get("INT_BITS") and args["A"].data_ptr() % 16 == 0 and args["B"].is_contiguous()
+            and args.get("BsGlobal") is None
+            and is_triton_greater_or_equal("3.8") and not is_triton_greater_or_equal("3.9")
+        ):
+            # B200 / Triton 3.8: 125 two-subtile allocations used 36 warps, exceeding the 1,024-thread CTA limit.
+            if c.num_warps + fp8_weight_descriptor_worker_warps(c) > 32:
+                return False
         if (
             tma_a and tma_b and c.num_warps == 8 and meta["BLOCK_SIZE_M"] >= 64
             and args["A"].dtype == torch.float16 and args["B"].dtype in (torch.bfloat16, torch.float16)

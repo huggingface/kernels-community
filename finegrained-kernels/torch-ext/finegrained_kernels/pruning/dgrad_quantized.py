@@ -4,7 +4,7 @@ import torch
 import triton
 
 from ..compat import is_triton_greater_or_equal
-from .shared import mma_v2_store_smem, shared_memory_end, tma_operands, warp_shared_memory_end
+from .shared import mma_v2_store_smem, shared_memory_end, tma_operands, warp_partition_state, warp_shared_memory_end
 
 
 def dgrad_mma_v2_quantized_smem(c, args):
@@ -127,6 +127,39 @@ def _fp8_descriptor_subtile_smem(c, args, rings, scale_bytes, values):
     return size + 8
 
 
+def fp8_weight_descriptor_worker_warps(c):
+    """Extra warps for the FP8 decoder, pointer load, and descriptor worker."""
+    bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    registers, minimum = (bn * bk // 2, bm * bn, 0), (1, 1, 2)
+    if not is_triton_greater_or_equal("3.9"):
+        registers = (registers[0], bm * bk, *registers[1:])
+        minimum = (1, 4, 1, 2)
+    return warp_partition_state(c.num_warps, registers, minimum)
+
+
+def _fp8_weight_descriptor_subtile_smem(c, args, rings, scale_bytes):
+    """The FP8 decode and pointer activation have separate producer partitions."""
+    bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    stages, warps = c.num_stages, c.num_warps
+    gathered = args.get("ScatterIdx") is not None
+    rings += 4 * bm * gathered
+    queues = (8 * stages,) * 4
+    state = fp8_weight_descriptor_worker_warps(c)
+    narrow = bn * bk == 2048
+    if is_triton_greater_or_equal("3.9"):
+        if narrow and (stages == 2 or gathered and stages in (4, 5)):
+            state = 0  # The worker IDs occupy completion-barrier padding.
+        return warp_shared_memory_end(rings + scale_bytes, state, queues + (16, 16) + (8,) * 6)
+
+    # The older pipeline shares one activation half-tile and has a separate MMA worker.
+    rings -= bm * bn
+    if narrow and (stages <= 3 or gathered and stages < 6):
+        state = 0
+    elif gathered and (bn, bk, warps, stages) == (32, 128, 4, 3):
+        state = 0
+    return warp_shared_memory_end(rings + scale_bytes, state, queues + (16,) + (8,) * 9)
+
+
 def quantized_dgrad_smem(c, args, tcgen):
     """Physical value rings, scale exchanges, and decode tiles in the dgrad loop."""
     m = c.kwargs
@@ -160,8 +193,11 @@ def quantized_dgrad_smem(c, args, tcgen):
     scale = 4 * full_scale * sets if fp32_scales else 0
     subtiles = m.get("N_SUBTILES", 1)
     if subtiles > 1:
-        if fp32_scales and tma_a and tma_b:
-            return _fp8_descriptor_subtile_smem(c, args, stages * (a_tile + packed) + decoded, scale, b_values)
+        if fp32_scales and tma_b:
+            rings = stages * (a_tile + packed) + decoded
+            if tma_a:
+                return _fp8_descriptor_subtile_smem(c, args, rings, scale, b_values)
+            return _fp8_weight_descriptor_subtile_smem(c, args, rings, scale)
         # The MMA keeps a decoded tile and uses independent accumulator slots for the subtiles.
         exchange = 0
         if fp32_scales and bk >= group and bn <= args["SCALE_ROW_DIV"] and sets > 1:
