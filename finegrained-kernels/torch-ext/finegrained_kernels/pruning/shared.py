@@ -1009,6 +1009,26 @@ def weight_only_grouped_tmem(c, args) -> int:
     return accumulator_buffers(c) * rows
 
 
+def _grouped_fp8_sm12x_smem(c, args, a, b):
+    """The grouped MMA v2 loop stages both dot operands on SM12x."""
+    stages = c.num_stages
+    tma_a, tma_b = tma_operands(c)
+    async_a, async_b = (args[name].data_ptr() % 16 == 0 for name in ("A", "B"))
+    a_sets = stages - 1 if tma_a or async_a else 1
+    b_sets = stages - 1 if tma_b or async_b else 1
+    if not c.kwargs.get("WARP_SPEC"):
+        return shared_memory_end(a_sets * a + b_sets * b, (8 * (stages - 1),) if tma_a or tma_b else ())
+    if tma_a and tma_b:
+        # Two operand rings, ready/empty arrays and the packed partition captures.
+        return shared_memory_end(stages * (a + b) + 132, (8 * stages,) * 4) + 4
+    if tma_a or tma_b:
+        loop = (stages if tma_a else a_sets) * a + (stages if tma_b else b_sets) * b
+        return shared_memory_end(loop, (8 * stages,) * 2) + 4
+    # The aligned raw-activation loop reuses the operand exchange for the
+    # sequential FP8 conversions. An unaligned input keeps a separate tile.
+    return a if args["A"].element_size() > 1 and async_a and async_b else a + b
+
+
 def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
     """The FP8 ``tl.dot`` K loops (per-tensor / row-wise grouped and block-dynamic 2D). Buffered sets: the weight
     tile ``num_stages`` deep on tcgen05, else ``num_stages - 1``; A the same when FP8, ``num_stages - 1`` when a raw
@@ -1018,8 +1038,13 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
     which keeps both tiles ``num_stages - 1`` deep. The persistent output-tile pipelines (``PIPELINE``
     ``"tile_loop"``/``"flattened"``) also stage a quarter of the output tile for the epilogue (fp32 and gate|up wide
     when the halves are stored unfused)."""
-    hopper_grouped = is_sm90() and is_triton_greater_or_equal("3.8") and not pointer_ws_extra_set
-    if not (is_sm10x() or hopper_grouped):
+    grouped = not pointer_ws_extra_set
+    hopper_grouped = grouped and is_sm90() and is_triton_greater_or_equal("3.8")
+    consumer_grouped = (
+        grouped and is_nvidia() and torch.cuda.get_device_capability()[0] == 12
+        and is_triton_greater_or_equal("3.8")
+    )
+    if not (is_sm10x() or hopper_grouped or consumer_grouped):
         raise UnsupportedSharedMemoryTarget
 
     k = c.kwargs
@@ -1028,6 +1053,8 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
     a_es = args["A"].element_size()
     ws = k.get("WARP_SPEC")
     tma_a, tma_b = tma_operands(c)
+    if consumer_grouped:
+        return _grouped_fp8_sm12x_smem(c, args, bm * bk * a_es, rows * bk)
     if hopper_grouped:
         # The Hopper legality guard leaves a warp MMA. The weight descriptor
         # and ungathered activation descriptor each own one ready array.

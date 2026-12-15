@@ -285,10 +285,18 @@ def test_tensor_grouped_synchronous_mma_shared_matches_compiled_kernel():
 
 
 @requires_triton_38
-@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize(
+    "cuda_arch,offset",
+    (
+        (90, ""), (120, ""), (120, "A"), (120, "B"),
+        pytest.param(121, "", marks=requires_triton_39),
+        pytest.param(121, "A", marks=requires_triton_39),
+        pytest.param(121, "B", marks=requires_triton_39),
+    ),
+)
 @pytest.mark.parametrize("act_fn", ("silu", None))
 @pytest.mark.parametrize("static, gathered", ((False, False), (False, True), (True, False), (True, True)))
-def test_tensor_grouped_hopper_shared_matches_compiled_limit(static, gathered, act_fn):
+def test_tensor_grouped_shared_matches_compiled_limit(static, gathered, act_fn, cuda_arch, offset):
     problem = Problem(weights="fp8_rowwise", gate=True, S=64, N=1024, K=2048)
     a, ids = _routed(problem)
     b, scales, _ = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
@@ -301,6 +309,10 @@ def test_tensor_grouped_hopper_shared_matches_compiled_limit(static, gathered, a
     else:
         a = a.to(torch.float8_e4m3fn)
         a_scales = torch.ones(a.shape[0], device=a.device)
+    if offset == "A":
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a)
+    if offset == "B":
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b)
     kernel = internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped_kernel
     launch = capture_launch(
         kernel, internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped, a, b, a_scales, scales, start,
