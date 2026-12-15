@@ -524,7 +524,11 @@ def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
     scale_reduction = 4 * min(c.num_warps, 4) if dynamic and not args.get("GATE") else 0
     a_sets = int(not cast) if offset_a else sets
     b_sets = 1 if offset_b else sets
-    if c.kwargs.get("WARP_SPEC"):
+    ws = c.kwargs.get("WARP_SPEC")
+    if ws and emulated and (dynamic or c.num_warps == 4 or offset_b):
+        return None
+    # On Ada, the eight- and sixteen-warp static schedule uses ordinary pipelining.
+    if ws and not emulated:
         if major != 12:
             return None
         warps = c.num_warps
