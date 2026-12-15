@@ -14,11 +14,19 @@
 
 """Shared and tensor memory for the forward-oriented dgrad MMA tiles."""
 
+from functools import lru_cache
+from itertools import combinations
+
 import torch
 import triton
 
 from ..compat import is_nvidia, is_sm10x, is_triton_greater_or_equal
-from .dgrad_quantized import dgrad_mma_v2_quantized_smem, hopper_quantized_dgrad_smem, quantized_dgrad_smem
+from .dgrad_quantized import (
+    dgrad_mma_v2_quantized_smem,
+    hopper_quantized_dgrad_smem,
+    quantized_dgrad_smem,
+    sm12_mxfp8_dgrad_smem,
+)
 from .shared import (
     UnsupportedSharedMemoryTarget,
     mma_v2_store_smem,
@@ -463,6 +471,12 @@ def dgrad_mma_smem(c, args):
                 if integer and any(args.get(name) is not None for name in ("Bz", "Perm", "BsGlobal")):
                     return None
                 return hopper_quantized_dgrad_smem(c, args, dgrad_wgmma(c))
+            mx_fp8 = (
+                not integer and args["SCALE_GROUP_K"] == 32 and args["WEIGHT_VALUES_PER_BYTE"] == 1
+                and args["Bs"].dtype == torch.uint8 and not args["SWIZZLED_SCALES"]
+            )
+            if mx_fp8 and not meta.get("SWAP_AB") and meta.get("K_SLICES", 1) == 1:
+                return sm12_mxfp8_dgrad_smem(c, args)
             if integer or args["Bs"].dtype != torch.float32 and args["WEIGHT_VALUES_PER_BYTE"] == 1:
                 return None
             return quantized_dgrad_smem(c, args, False)

@@ -92,6 +92,20 @@ def _swapped_tcgen_smem(c, packed, decoded, a_tile, b_ring, scale, *, cast_a, of
     return shared_memory_end(decoded + b_ring + a_ring + scale, (8,))
 
 
+def _descriptor_subtile_queues(stages, newer):
+    # Ready and empty for both operands in each subtile. Triton 3.8 has
+    # one extra pair between the accumulator and output partitions.
+    return (8 * stages,) * 8 + (8,) * (6 if newer else 8)
+
+
+def _descriptor_subtile_captures(args, newer):
+    grouped = "STORE" in args
+    gathered = args.get("ScatterIdx") is not None
+    if newer:
+        return 392 + 4 * grouped + 8 * gathered
+    return 448 + (8 if gathered else 4 * grouped)
+
+
 def _fp8_descriptor_subtile_smem(c, args, rings, scale_bytes, values):
     """Two-subtile FP8 decode with one producer queue per operand and subtile."""
     stages, warps = c.num_stages, c.num_warps
@@ -100,11 +114,14 @@ def _fp8_descriptor_subtile_smem(c, args, rings, scale_bytes, values):
     bm = c.kwargs["BLOCK_SIZE_M"]
     index_bytes = 4 * bm * gathered
     rings += index_bytes
-    ready_and_empty = (8 * stages,) * 8
+    newer = is_triton_greater_or_equal("3.9")
+    queues = _descriptor_subtile_queues(stages, newer)
+    captures = _descriptor_subtile_captures(args, newer)
     narrow_decode = values == 2048
-    if is_triton_greater_or_equal("3.9"):
-        captures = (392 if args["SCALE_ROW_DIV"] == 1 else 380) + 4 * grouped + 8 * gathered
-        size = shared_memory_end(rings + max(scale_bytes, captures), ready_and_empty + (8,) * 6)
+    if newer:
+        if args["SCALE_ROW_DIV"] > 1:
+            captures -= 12
+        size = shared_memory_end(rings + max(scale_bytes, captures), queues)
         if warps == 8 and values >= 32768:
             # Twelve worker IDs force a 16-byte slot ahead of the completion barriers.
             return size + 16
@@ -118,8 +135,7 @@ def _fp8_descriptor_subtile_smem(c, args, rings, scale_bytes, values):
             state = 0
         return size + state
 
-    captures = 448 + (8 if gathered else 4 * grouped)
-    size = shared_memory_end(rings + max(scale_bytes, captures), ready_and_empty + (8,) * 8)
+    size = shared_memory_end(rings + max(scale_bytes, captures), queues)
     bk = c.kwargs["BLOCK_SIZE_K"]
     # The extra output worker on 3.8 may occupy a separate warpgroup for large activations.
     if values >= 8192 or warps == 8 and (bk >= 128 or bm * values >= 524288):
@@ -192,20 +208,24 @@ def _fp4_descriptor_subtile_smem(c, args, rings, scale_tile, e4m3):
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     stages, warps = c.num_stages, c.num_warps
     gathered = args.get("ScatterIdx") is not None
-    grouped = "STORE" in args
     rings += 4 * bm * gathered
     decode = bn * bk // 4  # One BF16 weight subtile.
     newer = is_triton_greater_or_equal("3.9")
-    queues = (8 * stages,) * 8 + (8,) * (6 if newer else 8)
+    queues = _descriptor_subtile_queues(stages, newer)
+    captures = _descriptor_subtile_captures(args, newer)
     if newer:
         workers = warp_partition_warps(warps, (decode, 0, 0), (1, 1, 2))
-        captures = 392 + 4 * grouped + 8 * gathered
     else:
         workers = warp_partition_warps(warps, (decode, bm * bk, 0, 0), (1, 4, 1, 2))
-        captures = 448 + (8 if gathered else 4 * grouped)
     exchange = _fp4_subtile_scale_exchange(scale_tile, workers[0], warps, e4m3, newer)
     state = 4 * triton.cdiv(sum(workers), 4)
     return warp_shared_memory_end(rings + max(captures, exchange), state, queues)
+
+
+def _warp_mma_scale_panel(rows, bk, group, warps):
+    """Bytes exchanged after removing register repetitions common to both layouts."""
+    panel_rows = max(64, 128 * group * warps // bk) if warps <= 4 else rows
+    return min(rows, panel_rows) * max(1, bk // group)
 
 
 def hopper_quantized_dgrad_smem(c, args, wgmma):
@@ -252,8 +272,7 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
             if not (reuse or shuffle and (newer or cast)) and (scale_tile >= 32 * warps or block_panel):
                 # The two smaller warp groups exchange up to 128 scale values
                 # per warp, with a minimum 64-row panel.
-                panel_rows = max(64, 128 * group * warps // bk) if warps <= 4 else bn
-                scales = min(bn, panel_rows) * scale_cols
+                scales = _warp_mma_scale_panel(bn, bk, group, warps)
         else:
             decoded = min(b_values, 512 * warps)
     alias_activation = cast or newer and integer in (2, 4) and tma_b and not wgmma
@@ -270,6 +289,38 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     width = 4 if "STORE" in args or split else args["C"].element_size()
     store = wgmma_store_smem(bm, bk, warps, width) if wgmma else mma_v2_store_smem(bm, bk, bk, warps, width)
     return max(loop, store)
+
+
+def sm12_mxfp8_dgrad_smem(c, args):
+    """The scale and encoded-value exchanges of an ordinary SM12x warp-MMA loop."""
+    bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    sets, warps = c.num_stages - 1, c.num_warps
+    tma_a, tma_b = tma_operands(c)
+    offset = args["A"].data_ptr() % 16 != 0
+    cast = args["A"].dtype == torch.float16
+    a_tile = 2 * bm * bn
+    synchronous = offset or not tma_a and a_tile < 128 * warps
+    activation = a_tile if synchronous else sets * a_tile
+    weights = sets * bn * bk * tma_b
+    if tma_b:
+        exchange = 0
+        if bn * bk // 32 >= 32 * warps:
+            # The 256-column MMA at eight warps can retain the upper scale panel
+            # in registers when the activation occupies a full 128-row tile.
+            scale_rows = bn // 2 if warps == 8 and bm >= 128 and bn == bk == 256 else bn
+            exchange = _warp_mma_scale_panel(scale_rows, bk, 32, warps)
+    else:
+        # Pointer loads convert encoded values before the BF16 unpack,
+        # reusing that space for the scale exchange.
+        exchange = min(bn * bk, (1024 if warps == 16 and bk == 64 else 512) * warps)
+
+    if synchronous and (cast or tma_b and is_triton_greater_or_equal("3.9")):
+        activation, exchange = max(activation, exchange), 0
+    queues = (8 * sets,) * (tma_a + tma_b if cast else int(tma_a or tma_b))
+    loop = shared_memory_end(activation + weights + exchange, queues)
+    width = 4 if "STORE" in args or c.kwargs.get("SPLIT_K", 1) > 1 else args["C"].element_size()
+    return max(loop, mma_v2_store_smem(bm, bk, bk, warps, width))
+
 
 def quantized_dgrad_smem(c, args, tcgen):
     """Physical value rings, scale exchanges, and decode tiles in the dgrad loop."""

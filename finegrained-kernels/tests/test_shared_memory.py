@@ -836,7 +836,7 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled, use_
     )
     + tuple(
         pytest.param(arch, weights, offset, marks=requires_triton_39 if arch == 121 else ())
-        for arch in (120, 121) for weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4")
+        for arch in (120, 121) for weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4", "mxfp8")
         for offset in (False, True)
     ),
 )
@@ -873,7 +873,10 @@ def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(cuda_arch, w
         c for c in configs_without_shared_memory_pruning(kernel, launch)
         if not c.kwargs.get("WARP_SPEC")
         and (cuda_arch >= 90 or c.kwargs.get("SPLIT_K", 1) == 1)
-        and (cuda_arch >= 120 or not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1)
+        and (
+            cuda_arch >= 120 and weights != "mxfp8"
+            or not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1
+        )
     ]
     mma_path = dgrad.dgrad_wgmma if cuda_arch == 90 else dgrad.dgrad_tcgen05
     assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs, mma_path=mma_path)
