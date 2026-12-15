@@ -101,6 +101,12 @@ the compiler, use the allocation offsets to identify which buffers the allocator
 Look for a reusable rule such as a barrier array's starting alignment. A byte delta from one configuration
 gives a regression case. Derive the change in the rule before applying it to neighbors.
 
+For concurrent warp partitions, check whether the allocator initially overlays their scratch slots.
+Hopper's WGMMA specialization can place two consumer exchanges at the same initial offset, then move
+the second exchange and any conflicting rings. The final extent follows from the ring and exchange
+sizes and their conflicts. The dgrad model computes that placement for the small set of live buffers,
+so changing the tile or stage depth follows the same rule.
+
 For an unfamiliar layout exchange, compare the source and destination layouts and their element widths.
 The allocator sizes one repetition of the chosen shared-memory layout per CTA. Some dimensions that are
 register-local on both sides can repeat through one allocation. The compiler groups the rest into a

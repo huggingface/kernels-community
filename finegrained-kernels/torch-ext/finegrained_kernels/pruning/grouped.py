@@ -36,7 +36,7 @@ from ..compat import (
 )
 from ..descriptors import rebind_grouped_descriptors, rebind_grouped_mx_descriptors
 from ..scheduling import fill_packed_schedule
-from .dgrad import dgrad_descriptor_workers, dgrad_tcgen05
+from .dgrad import dgrad_descriptor_workers, dgrad_tcgen05, dgrad_wgmma
 from .dgrad_quantized import fp8_weight_descriptor_worker_warps
 from .shared import (
     accumulator_buffers,
@@ -77,8 +77,8 @@ def warp_spec_small_act_box_pruner(
     return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
 
 
-def dgrad_subtile_pruner(min_rows: int = 16):
-    """Dgrad ``N_SUBTILES``:
+def dgrad_layout_pruner(min_rows: int = 16):
+    """Dgrad warp-specialization and ``N_SUBTILES`` constraints:
     - a sub-step keeps at least ``min_rows`` reduction rows (the MMA's K atom);
     - only a warp-specialized loop overlaps one sub-step's decode with the other's MMA, so the axis is dropped
       elsewhere;
@@ -90,9 +90,20 @@ def dgrad_subtile_pruner(min_rows: int = 16):
     def ok(c, args):
         meta = c.kwargs
         sub = meta.get("N_SUBTILES", 1)
+        tma_a, tma_b = tma_operands(c)
+        if (
+            meta.get("WARP_SPEC") and c.num_warps == 4 and "STORE" not in args and args.get("Bs") is None
+            and dgrad_wgmma(c) and is_sm90() and is_triton_greater_or_equal("3.8")
+            and args["A"].is_contiguous() and args["B"].is_contiguous()
+        ):
+            # H100, Triton 3.8/3.9: 3,500+ measured partition or descriptor failures outside this WGMMA geometry.
+            if not (tma_a and meta["BLOCK_SIZE_M"] == 64 and meta["BLOCK_SIZE_K"] <= 128):
+                return False
+            # H100, Triton 3.8/3.9: pointer-weight cubin probes lowered illegal 2-byte cp.async copies.
+            if not tma_b:
+                return False
         if sub == 1:
             return True
-        tma_a, tma_b = tma_operands(c)
         bn = config_dim(c, args, "BLOCK_SIZE_N")
         if not meta.get("WARP_SPEC") or tma_a and not tma_b or bn // sub < min_rows:
             return False

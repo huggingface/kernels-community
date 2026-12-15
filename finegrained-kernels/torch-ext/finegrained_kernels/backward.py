@@ -97,7 +97,7 @@ from .pruning.shared import (
     warp_spec_compile_guard_pruner,
 )
 from .pruning.dense import DENSE_GROUP_SIZES_M, SPLIT_K_VALUES
-from .pruning.grouped import dgrad_grouped_warps_pruner, dgrad_subtile_pruner, warp_spec_small_act_box_pruner
+from .pruning.grouped import dgrad_grouped_warps_pruner, dgrad_layout_pruner, warp_spec_small_act_box_pruner
 from .formats import INT_WEIGHT_DTYPES, global_scale_stride, normalize_global_scale, ue8m0_as_uint8
 from .quant import e2m1_cols_to_bf16, e2m1_cols_to_f32, e2m1_words_to_bf16
 from .loading.scales import decode_group_scale, swizzled_scale_offsets
@@ -306,7 +306,7 @@ DGRAD_SPLIT_MAX_BLOCK_K = 512
 
 def _with_dgrad_step_axes(configs):
     """``configs`` plus a ``N_SUBTILES=2`` copy of each warp-specialized one: only a warp-specialized loop overlaps
-    one sub-step's decode with the other's MMA (``dgrad_subtile_pruner``), so the axis is not crossed elsewhere."""
+    one sub-step's decode with the other's MMA (``dgrad_layout_pruner``), so the axis is not crossed elsewhere."""
     return configs + [clone_config(c, N_SUBTILES=2) for c in configs if c.kwargs.get("WARP_SPEC")]
 
 
@@ -378,7 +378,7 @@ def _dgrad_2d_configs():
             k_slices_pruner(reduce_tile="BLOCK_SIZE_N", out_tile="BLOCK_SIZE_K"),
             warp_spec_compile_guard_pruner(),
             warp_spec_small_act_box_pruner(),
-            dgrad_subtile_pruner(),
+            dgrad_layout_pruner(),
             descriptor_support_pruner(),
             exact_memory_pruner(dgrad_mma_smem, dgrad_mma_tmem, fallback=smem_pruner()),
         )
@@ -654,7 +654,7 @@ def dgrad_matmul_2d(
                 or a.get("SCALE_GROUP_K", 1) % c.kwargs["BLOCK_SIZE_K"] == 0
             ),
             warp_spec_compile_guard_pruner(),
-            dgrad_subtile_pruner(),
+            dgrad_layout_pruner(),
             descriptor_support_pruner(),
             exact_memory_pruner(dgrad_mma_smem, dgrad_mma_tmem, fallback=smem_pruner()),
         )

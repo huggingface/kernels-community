@@ -919,7 +919,7 @@ def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):
         # Isolate the partition legality check from the byte and column limits.
         boundary = sample["pointer", 256]
         wide_decode = internals.compat.clone_config(boundary, num_warps=8, BLOCK_SIZE_K=512)
-        pruner = internals.pruning.grouped.dgrad_subtile_pruner()
+        pruner = internals.pruning.grouped.dgrad_layout_pruner()
         kept = pruner([boundary, wide_decode], launch)
         assert (wide_decode in kept) == shared.is_triton_greater_or_equal("3.9")
 

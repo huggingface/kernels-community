@@ -306,10 +306,64 @@ def dgrad_wgmma(c):
     meta = c.kwargs
     bm, bk = meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_K"]
     rows, cols = (bk, bm) if meta.get("SWAP_AB") else (bm, bk)
-    return (
-        rows >= 64 and cols >= 8 and c.num_warps >= 4 and meta.get("K_SLICES", 1) == 1
-        and not (meta.get("WARP_SPEC") and c.num_warps == 4)
-    )
+    return rows >= 64 and cols >= 8 and c.num_warps >= 4 and meta.get("K_SLICES", 1) == 1
+
+
+@lru_cache(maxsize=256)
+def _hopper_warpgroup_ring_end(a_ring, b_ring, store, subtiles):
+    """Place the operand rings and the two consumers' scratch allocations."""
+    # The allocator initially overlays the two consumer slots because each
+    # belongs to a separate region. All sizes here satisfy the rings' alignment.
+    buffers = [(a_ring, False), (b_ring, False)] * subtiles + [(store, True)] * 2
+    buffers.sort(key=lambda buffer: (-buffer[0], buffer[1]))
+    sizes, scratch = zip(*buffers, strict=True)
+    offset = 0
+    starts = []
+    placed_scratch = False
+    for size, is_scratch in zip(sizes, scratch, strict=True):
+        if is_scratch and placed_scratch:
+            starts.append(offset - size)
+        else:
+            starts.append(offset)
+            offset += size
+        placed_scratch |= is_scratch
+
+    # Asynchronous consumers turn that overlay into a physical conflict.
+    # As in Triton's allocator, keep the first color in place and move the
+    # other buffers past the end of their current neighbors.
+    while True:
+        conflicts = [[] for _ in starts]
+        for i, j in combinations(range(len(starts)), 2):
+            if starts[i] < starts[j] + sizes[j] and starts[j] < starts[i] + sizes[i]:
+                conflicts[i].append(j)
+                conflicts[j].append(i)
+        if not any(conflicts):
+            return max(start + size for start, size in zip(starts, sizes, strict=True))
+        first_color = set()
+        for i, neighbors in enumerate(conflicts):
+            if first_color.isdisjoint(neighbors):
+                first_color.add(i)
+            else:
+                starts[i] = max(starts[j] + sizes[j] for j in neighbors)
+
+
+def _hopper_specialized_wgmma_smem(c, args):
+    """One producer warpgroup and two WGMMA consumer warpgroups."""
+    bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    stages = c.num_stages
+    subtiles = c.kwargs.get("N_SUBTILES", 1)
+    cast_a, cast_b = (args[name].dtype == torch.float16 for name in ("A", "B"))
+    a_tile, b_tile = 2 * bm * bn, 2 * bn * bk
+    width = args["C"].element_size()
+    # Each consumer exchanges its FP32 output tile or one 64-column panel
+    # for a 16-bit output. Its store can reuse
+    # the scratch left by the two consumers' FP16 weight conversions.
+    store_cols = bk if width == 4 else min(64, bk)
+    scratch = max(width * bm * store_cols, b_tile // subtiles * cast_b)
+    rings = _hopper_warpgroup_ring_end(stages * a_tile // subtiles, stages * b_tile // subtiles, scratch, subtiles)
+    queues = (8 * stages,) * (5 * subtiles * (1 + (cast_a or cast_b)))
+    # The byte IDs for two worker warpgroups follow the last queue.
+    return shared_memory_end(rings, queues) + 8
 
 
 def _hopper_wgmma_smem(c, args):
@@ -512,6 +566,8 @@ def dgrad_mma_smem(c, args):
     hopper = major == 9
     if hopper and b.is_contiguous():
         if dgrad_wgmma(c):
+            if c.kwargs.get("WARP_SPEC") and c.num_warps == 4:
+                return _hopper_specialized_wgmma_smem(c, args)
             return _hopper_wgmma_smem(c, args)
         k = c.kwargs
         subtiles = k.get("N_SUBTILES", 1)
