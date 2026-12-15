@@ -869,7 +869,10 @@ class UnsupportedSharedMemoryTarget(Exception):
 
 
 def exact_memory_pruner(smem, tmem=None, fallback=None):
-    """Filter by allocation bytes and optional tensor-memory columns."""
+    """Filter by allocation bytes and optional tensor-memory columns.
+
+    A model can delegate an individual candidate by returning None.
+    """
 
     def prune(configs, named_args, **kwargs):
         args = {**named_args, **kwargs}
@@ -877,9 +880,17 @@ def exact_memory_pruner(smem, tmem=None, fallback=None):
             return configs if fallback is None else fallback(configs, named_args, **kwargs)
         limit = sm_shared_memory_limit()
         try:
-            kept = [c for c in configs if smem(c, args) <= limit]
+            sizes = [(c, smem(c, args)) for c in configs]
         except UnsupportedSharedMemoryTarget:
             kept = configs if fallback is None else fallback(configs, named_args, **kwargs)
+        else:
+            compatibility = None
+            if fallback is not None and any(size is None for _, size in sizes):
+                compatibility = {id(c) for c in fallback(configs, named_args, **kwargs)}
+            kept = [
+                c for c, size in sizes
+                if (size <= limit if size is not None else compatibility is None or id(c) in compatibility)
+            ]
         if tmem is not None:
             kept = [c for c in kept if tmem(c, args) <= TMEM_COLUMNS]
         if not kept:

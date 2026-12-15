@@ -28,6 +28,7 @@ from test_ops import (
     _routed,
     block_fp8_weight_only_matmul_grouped_kernel,
     int_weight_only_matmul_2d_kernel,
+    swizzle_mx_scales,
 )
 from utils import WEIGHTS, finegrained_kernels, internals
 
@@ -615,18 +616,28 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
 
 @requires_triton_38
 @pytest.mark.parametrize("grouped", (False, True))
-@pytest.mark.parametrize("weights", ("fp8_128x128", "mxfp4", "int4"))
-def test_quantized_dgrad_tensor_memory(grouped, weights):
+@pytest.mark.parametrize(
+    "weights,swizzled",
+    tuple(
+        (weights, False)
+        for weights in (
+            "fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4", "int2", "int4", "int8",
+        )
+    ) + (("mxfp4", True), ("mxfp8", True), ("nvfp4", True)),
+)
+def test_quantized_dgrad_matches_compiled_memory(grouped, weights, swizzled):
     backward = internals.backward
     n = k = 1024
     experts = 4 if grouped else 1
     w, scales, _ = WEIGHTS[weights]["make"](n, k, experts)
-    bits = 4 if weights == "int4" else 0
+    bits = int(weights.removeprefix("int")) if weights.startswith("int") else 0
+    if swizzled:
+        scales = swizzle_mx_scales(scales)
     if bits:
         group, row_div = k // scales.shape[-1], 1
     else:
         w, scales, group, row_div = backward._dgrad_operands(w, scales)
-    dy = torch.zeros((256, n), dtype=torch.bfloat16)
+    dy = torch.zeros((256 if grouped else 16, n), dtype=torch.bfloat16)
     if grouped:
         start = torch.arange(experts + 1, dtype=torch.int32) * 64
         kernel = backward.dgrad_matmul_grouped_kernel
@@ -635,7 +646,8 @@ def test_quantized_dgrad_tensor_memory(grouped, weights):
         )
     else:
         kernel = backward.dgrad_matmul_2d_kernel
-        launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, w[0], scales[0], group, row_div, int_bits=bits)
+        scales = scales if swizzled else scales[0]
+        launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, w[0], scales, group, row_div, int_bits=bits)
     with patch.object(shared, "sm_shared_memory_limit", return_value=float("inf")):
         kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
         with patch.object(shared, "TMEM_COLUMNS", float("inf")):
@@ -646,13 +658,32 @@ def test_quantized_dgrad_tensor_memory(grouped, weights):
         and c.kwargs["BLOCK_SIZE_M"] in (64, 128) and c.kwargs["BLOCK_SIZE_N"] == 128
         and c.kwargs["BLOCK_SIZE_K"] in (64, 512)
         and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
-        and (bits != 4 or shared.is_triton_greater_or_equal("3.9") or c.kwargs.get("N_SUBTILES", 1) == 1)
+        and (bits not in (2, 4) or shared.is_triton_greater_or_equal("3.9") or c.kwargs.get("N_SUBTILES", 1) == 1)
     ]
     assert sample
     for config in sample:
         actual = allocate_config(kernel, config, launch).tmem
         assert dgrad.dgrad_mma_tmem(config, launch) == actual, str(config)
         assert (repr(config) in kept) == (actual <= shared.TMEM_COLUMNS), str(config)
+
+    limit = shared.sm_shared_memory_limit()
+    fits = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
+    modeled = [c for c in configs if dgrad.dgrad_mma_smem(c, launch) is not None]
+    selected = list(allocation_cases(modeled, launch, dgrad.dgrad_mma_smem, limit, mma_path=dgrad.dgrad_tcgen05))
+    assert selected
+    if not grouped and weights == "mxfp8":
+        # A small sliced dot materializes the full exponent-layout conversion.
+        selected.extend(
+            c for c in modeled
+            if c.kwargs.get("K_SLICES") == 4 and c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+            and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (16, 64, 64)
+            and c.num_warps == 4 and c.num_stages == 2
+        )
+    for config in selected:
+        actual = allocate_config(kernel, config, launch)
+        predicted = (dgrad.dgrad_mma_smem(config, launch), dgrad.dgrad_mma_tmem(config, launch))
+        assert predicted == (actual.shared, actual.tmem), (str(config), predicted, actual[:2])
+        assert (repr(config) in fits) == (actual.shared <= limit and actual.tmem <= shared.TMEM_COLUMNS), str(config)
 
 
 @requires_triton_38

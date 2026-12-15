@@ -1,0 +1,178 @@
+"""Shared allocations of the register-decoded dgrad operand."""
+
+import torch
+import triton
+
+from ..compat import is_triton_greater_or_equal
+from .shared import mma_v2_store_smem, shared_memory_end, tma_operands
+
+
+def _swapped_tcgen_smem(c, packed, decoded, a_tile, b_ring, scale, *, cast_a, offset_a, integer):
+    bn = c.kwargs["BLOCK_SIZE_N"]
+    tma_a, tma_b = tma_operands(c)
+    stages, warps = c.num_stages, c.num_warps
+    ready = 8 * (stages - 1)
+    a_ring = 0 if offset_a else (stages - 1) * a_tile
+    alignment = min(1024, 16 * bn)
+    if tma_b and not tma_a and (offset_a or cast_a):
+        # A synchronous or converted activation is live alongside the
+        # decoded weight. The larger ring is allocated before these tiles.
+        converted = decoded + a_tile + 8
+        descriptor_alignment = min(1024, 8 * packed // bn)
+        base = (
+            triton.cdiv(b_ring + converted, 16) * 16
+            if b_ring > converted
+            else triton.cdiv(converted, descriptor_alignment) * descriptor_alignment + b_ring
+        )
+        return shared_memory_end(base + a_ring + scale, (ready,))
+    if offset_a or cast_a:
+        a_ring += a_tile
+    if tma_b or tma_a and not b_ring:
+        base = triton.cdiv(decoded + 8, alignment) * alignment
+        return shared_memory_end(base + b_ring + a_ring + scale, (ready,))
+    if b_ring and (tma_a or integer in (2, 4) and decoded <= 1024 * warps):
+        base = triton.cdiv(decoded + 16 + b_ring, alignment) * alignment
+        return shared_memory_end(base + a_ring + scale, (ready,) if tma_a else ())
+    return shared_memory_end(decoded + b_ring + a_ring + scale, (8,))
+
+
+def quantized_dgrad_smem(c, args, tcgen):
+    """Physical value rings, scale exchanges, and decode tiles for a one-subtile loop."""
+    m = c.kwargs
+    bm, bn, bk = (m[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    tma_a, tma_b = tma_operands(c)
+    stages, warps = c.num_stages, c.num_warps
+    sets = stages - 1
+    sliced = m.get("K_SLICES", 1) > 1
+    split = m.get("SPLIT_K", 1) > 1
+    grouped = "STORE" in args
+    newer = is_triton_greater_or_equal("3.9")
+    integer = args["INT_BITS"]
+    group = args["SCALE_GROUP_K"]
+    local_groups = max(1, bk // group)
+    full_scale = bn * local_groups
+    scale_dtype = args["Bs"].dtype
+    fp32_scales = not integer and scale_dtype == torch.float32
+    fp4 = not integer and args["WEIGHT_VALUES_PER_BYTE"] > 1
+    e4m3_scales = fp4 and scale_dtype != torch.uint8
+    exponent_scales = not integer and not fp4 and scale_dtype == torch.uint8
+    block_exponents = exponent_scales and group > 32
+    mx_exponents = exponent_scales and group == 32
+    cast_a = not integer and args["A"].dtype == torch.float16
+    offset_a = args["A"].data_ptr() % 16 != 0
+    rounded = integer == 4 and args.get("BsGlobal") is not None
+    a_tile, b_values = 2 * bm * bn, bn * bk
+    b_width = integer or (4 if fp4 else 8)
+    packed = b_values * b_width // 8
+    b_ring = sets * packed if integer or fp4 or tma_b else 0
+    decoded = 2 * b_values if tcgen or fp4 or integer == 8 or rounded or fp32_scales and not tma_b else 0
+    scale = 4 * full_scale * sets if fp32_scales else 0
+    if m.get("SWAP_AB"):
+        if tcgen:
+            return _swapped_tcgen_smem(
+                c, packed, decoded, a_tile, b_ring, scale,
+                cast_a=cast_a, offset_a=offset_a, integer=0 if rounded else integer,
+            )
+        activation = 0 if offset_a else sets * a_tile
+        exchange = (1024 if warps == 16 and bk == 64 else 512) * warps
+        scratch = min(packed, exchange) if not (b_ring or decoded) else 0
+        if integer in (2, 4) and not decoded:
+            scratch = min(2 * b_values, 1024 * warps)
+        ready = (8 * sets,) * (tma_a + tma_b)
+        if exponent_scales and tma_b:
+            if offset_a:
+                scratch = 0
+            elif mx_exponents:
+                scratch = min(full_scale, 2 * bk)
+            elif warps == 2:
+                scratch = min(full_scale, 256)
+            else:
+                scratch = full_scale
+            if offset_a:
+                activation = min(a_tile, 512 * warps)
+        elif offset_a and tma_b and fp32_scales:
+            activation = min(a_tile, 512 * warps)
+        store = 4 * min(bm * bk, 512 * warps) if split else 2 * bm * min(bk, 256 if warps == 2 else bk)
+        if offset_a and exponent_scales and not (tma_b or split):
+            store //= 2
+        return max(shared_memory_end(activation + b_ring + decoded + scale + scratch, ready), store)
+
+    activation_sets = (2 if tcgen else int(not sliced)) if offset_a else stages if tcgen and not cast_a else sets
+    activation = activation_sets * a_tile
+    if offset_a and sliced and tma_b and not (fp4 or integer):
+        activation = min(max(1024, a_tile // m["K_SLICES"]), 1024 * warps)
+
+    # Affine exponent loads exchange one scale tile unless their source
+    # layout packs two decoded scale slices for the tcgen operand.
+    exchange = (1024 if sliced or warps == 16 and bk == 64 else 512) * warps
+    if block_exponents:
+        if tcgen:
+            if full_scale >= 32 * warps:
+                scale = full_scale if not tma_b and (bk >= 512 or (bk >= 256 and bm == 64)) else 2 * full_scale
+        elif tma_b:
+            shuffles_scale = warps <= 4 or 32 * warps <= full_scale
+            if shuffles_scale or warps == 16 and local_groups == 1 and bk < group:
+                scale = min(full_scale, 256) if warps == 2 else full_scale
+        else:
+            scale = min(packed, exchange)
+    if mx_exponents:
+        if tcgen and bk >= 256:
+            if tma_b or warps >= 8:
+                scale = min(2 * full_scale, 512 * warps)
+            else:
+                scale = min(full_scale // 2, 128 * warps)
+        elif not tcgen:
+            if not tma_b:
+                scale = max(min(packed, exchange), full_scale)
+            elif sliced and bn >= 64 and warps == 4:
+                # K slicing converts the scale tile before splitting the dot operands.
+                scale = full_scale
+            elif bn >= 64 and bk >= 128:
+                scale = full_scale if warps > 4 or warps == 2 and bn == 64 and bk >= 256 else full_scale // 2
+            elif warps == 2 and (bm >= 64 or not grouped) or warps == 16 and full_scale >= 32 * warps:
+                scale = full_scale
+    if fp4 and tcgen:
+        if tma_b:
+            scale = full_scale if e4m3_scales and (bk >= 512 or full_scale >= 128 * warps) else 0
+        elif bk >= 512 or full_scale >= 32 * warps:
+            scale = min(2 * full_scale, 512 * warps)
+    if offset_a and not tcgen and tma_b and exponent_scales and (newer or sliced):
+        scale = 0
+
+    decode = 0
+    if integer in (2, 4) and not rounded:
+        decode = min(1024 * warps, 2 * b_values)
+        if not tcgen and bk <= group:
+            if not newer and sliced:
+                decode = min(decode, max(2048, 256 * warps))
+            elif not sliced and warps == 16:
+                decode = min(decode, 512 * warps)
+        if not tcgen and not tma_a and tma_b and a_tile < 128 * warps and newer:
+            activation = 0
+        if grouped and integer == 2 and bm == 16 and bn == 32 and bk == 64 and warps == 2:
+            decode += packed
+            tma_a = tma_b = False
+        if offset_a and newer and not tcgen and tma_b:
+            activation, decode = max(activation, decode), 0
+    if tcgen:
+        if integer == 8 and bk >= 512:
+            decode = 2 * full_scale if tma_b else min(2 * full_scale, 128 * warps)
+        if rounded:
+            decode = min(1024 * warps, 2 * b_values)
+            if bk <= 128:
+                decode = min(512 * warps, 2 * b_values)
+            elif tma_b and bk >= 512:
+                decode = min(4096 * warps, 2 * b_values)
+        transfer = (8 * sets,) if cast_a and (tma_a or tma_b) else (8 * stages * tma_a, 8 * sets * tma_b)
+        buffers = tuple(sorted((16, *(size for size in transfer if size)), reverse=True))
+        return shared_memory_end(activation + b_ring + decoded + scale + decode, buffers)
+
+    width = 4 if grouped or split else 2
+    store = width * (bm if warps == 16 else min(bm, 16)) * min(bk, 64) if warps == 16 or split or mx_exponents else 0
+    if grouped:
+        store = mma_v2_store_smem(bm, bk, bk, warps, width)
+    elif offset_a and split and exponent_scales and not tma_b:
+        store = min(4 * bm * bk, 8192 * warps)
+    count = tma_a + tma_b if sliced or cast_a else int(tma_a or tma_b)
+    loop = shared_memory_end(activation + b_ring + decoded + scale + decode, (8 * sets,) * count)
+    return max(loop, store)

@@ -18,6 +18,7 @@ import torch
 import triton
 
 from ..compat import is_nvidia, is_sm10x, is_triton_greater_or_equal
+from .dgrad_quantized import quantized_dgrad_smem
 from .shared import (
     UnsupportedSharedMemoryTarget,
     mma_v2_store_smem,
@@ -319,13 +320,17 @@ def _mma_sync_smem(c, args) -> int:
 
 
 def dgrad_mma_smem(c, args):
-    """Shared allocation of the full-precision dense and grouped dgrad loops."""
+    """Shared allocation of the dense and grouped dgrad loops."""
     a, b = args["A"], args["B"]
-    if (
-        not is_triton_greater_or_equal("3.8") or args["Bs"] is not None
-        or a.dtype not in (torch.bfloat16, torch.float16)
-        or b.dtype not in (torch.bfloat16, torch.float16) or not a.is_contiguous()
-    ):
+    if not is_triton_greater_or_equal("3.8") or a.dtype not in (torch.bfloat16, torch.float16) or not a.is_contiguous():
+        raise UnsupportedSharedMemoryTarget
+    if args["Bs"] is not None:
+        if not (is_sm10x() and b.is_contiguous()):
+            raise UnsupportedSharedMemoryTarget
+        if c.kwargs.get("WARP_SPEC") and (c.kwargs.get("N_SUBTILES", 1) > 1 or any(tma_operands(c))):
+            return None
+        return quantized_dgrad_smem(c, args, dgrad_tcgen05(c))
+    if b.dtype not in (torch.bfloat16, torch.float16):
         raise UnsupportedSharedMemoryTarget
     major = torch.cuda.get_device_capability()[0] if is_nvidia() else 0
     if major == 8:
