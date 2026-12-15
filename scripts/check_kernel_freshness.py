@@ -28,6 +28,7 @@ KERNEL_SOURCE_MAPPING = {
     "flash-attn3": "https://github.com/Dao-AILab/flash-attention",
     "flash-attn4": "https://github.com/Dao-AILab/flash-attention",
     "flash-mla": "https://github.com/deepseek-ai/FlashMLA",
+    "flashinfer-mnnvl": "https://github.com/flashinfer-ai/flashinfer",
     "fp8-fbgemm": "https://github.com/pytorch/FBGEMM",
     "ggml-attn": "https://github.com/ggml-org/llama.cpp",
     "ggml-gated-delta-net": "https://github.com/ggml-org/llama.cpp",
