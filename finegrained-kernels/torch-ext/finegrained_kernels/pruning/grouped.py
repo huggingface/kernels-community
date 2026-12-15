@@ -465,14 +465,57 @@ def _block_fp8_grouped_store_smem(c, args, bm, rows, rings, scale_scratch=0):
     return size + 8
 
 
-def block_static_grouped_smem(c, args) -> int:
-    """Operand and epilogue staging for the grouped static FP8 dot."""
-    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
+    """Value rings, descriptor barriers and block-scale reduction scratch."""
+    if not is_nvidia() or not is_triton_greater_or_equal("3.8"):
         raise UnsupportedSharedMemoryTarget
+    major, minor = torch.cuda.get_device_capability()
+    emulated = (major, minor) == (8, 9)
+    if not (emulated or major in (9, 12)):
+        raise UnsupportedSharedMemoryTarget
+    offset_a, offset_b = (args[k].data_ptr() % 16 != 0 for k in ("A", "B"))
 
+    stages, sets = c.num_stages, c.num_stages - 1
+    tma_a, tma_b = tma_operands(c)
+    a = bm * bk * args["A"].element_size()
+    b = rows * bk
+    cast = bm * bk if a != bm * bk else 0
+    scale_reduction = 4 * min(c.num_warps, 4) if dynamic and not args.get("GATE") else 0
+    a_sets = int(not cast) if offset_a else sets
+    b_sets = 1 if offset_b else sets
+    if c.kwargs.get("WARP_SPEC"):
+        if major != 12 or dynamic:
+            return None
+        loop = (stages if tma_a else a_sets) * a + (stages if tma_b else b_sets) * b + cast
+        if tma_a and tma_b:
+            return shared_memory_end(loop + 132, (8 * stages,) * 4) + 4
+        if tma_a or tma_b:
+            return shared_memory_end(loop, (8 * stages,) * 2) + 4
+        return loop
+
+    if emulated:
+        a_live = a if tma_a else a_sets * a
+        b_live = min(b, 8192 * c.num_warps) if tma_b else b_sets * b
+        # The per-block reduction can reuse a synchronous operand exchange.
+        return a_live + b_live + cast + (0 if tma_a or tma_b or offset_a or offset_b else scale_reduction)
+
+    # Hopper's inline cast exchanges one FP16 tile and can reuse a synchronous weight tile.
+    converted = (0 if offset_b else 2 * cast) if major == 9 else cast
+    loop = a_sets * a + b_sets * b + converted
+    queues = tma_a + tma_b if major == 9 else int(tma_a or tma_b)
+    size = shared_memory_end(loop, (8 * sets,) * queues)
+    if scale_reduction and not (offset_a or offset_b):
+        return shared_memory_end(size, (scale_reduction,), alignment=128)
+    return size
+
+
+def block_static_grouped_smem(c, args) -> int | None:
+    """Operand and epilogue staging for the grouped static FP8 dot."""
     meta = c.kwargs
     bm, bn, bk = (config_dim(c, args, f"BLOCK_SIZE_{axis}") for axis in "MNK")
     rows = weight_rows(args, bn)
+    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+        return _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, dynamic=False)
     stages = c.num_stages
     ws = meta.get("WARP_SPEC")
     tcgen = tcgen05_dot(bm, c.num_warps)
@@ -523,14 +566,13 @@ def block_static_grouped_smem(c, args) -> int:
     return shared_memory_end(sets * (a_tile + b_tile) + converted, ready)
 
 
-def block_dynamic_grouped_smem(c, args) -> int:
+def block_dynamic_grouped_smem(c, args) -> int | None:
     """Shared rings and software scale exchanges of the grouped dynamic FP8 dot."""
-    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
-        raise UnsupportedSharedMemoryTarget
-
     meta = c.kwargs
     bm, bn, bk = (config_dim(c, args, f"BLOCK_SIZE_{axis}") for axis in "MNK")
     rows = weight_rows(args, bn)
+    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+        return _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, dynamic=True)
     stages, warps = c.num_stages, c.num_warps
     ws, swap = meta.get("WARP_SPEC"), meta.get("SWAP_AB")
     tma_a, tma_b = tma_operands(c)
