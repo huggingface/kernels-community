@@ -741,7 +741,7 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
                 for c in descriptor_subtiles
             )
             assert wide_worker == shared.is_triton_greater_or_equal("3.9")
-    if weights == "mxfp4" and not swizzled:
+    if weights in ("mxfp4", "nvfp4") and not swizzled:
         dual_descriptor = [
             c for c in configs if c.kwargs.get("N_SUBTILES", 1) == 2
             and dgrad.dgrad_tcgen05(c) and all(shared.tma_operands(c))

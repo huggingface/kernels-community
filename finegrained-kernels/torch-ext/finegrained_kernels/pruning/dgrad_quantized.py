@@ -168,31 +168,42 @@ def _fp8_weight_descriptor_subtile_smem(c, args, rings, scale_bytes):
     return warp_shared_memory_end(rings + scale_bytes, state, queues + (16,) + (8,) * 9)
 
 
-def _mxfp4_descriptor_subtile_smem(c, args, rings, scale_tile):
-    """Decode partitions for two affine MXFP4 subtiles fed by TMA."""
+def _fp4_subtile_scale_exchange(scale_tile, decode_warps, warps, e4m3, newer):
+    """Space for the scale tilings that meet between two FP4 decode subtiles."""
+    if e4m3:
+        # E4M3 conversion stages both subtiles when the decode partition keeps
+        # more than one warp. A partial group may also exchange a scale panel.
+        if decode_warps == 1:
+            return scale_tile // 2 if newer else 0
+        if decode_warps == warps:
+            return scale_tile
+        if newer or warps == 4:
+            return 5 * scale_tile // 2
+        return (8 + (decode_warps == 4)) * scale_tile // 2
+    if not newer:
+        return warps * scale_tile if 1 < decode_warps < warps else 0
+    if decode_warps == 1:
+        return scale_tile
+    return 4 * scale_tile if decode_warps < warps == 8 else 0
+
+
+def _fp4_descriptor_subtile_smem(c, args, rings, scale_tile, e4m3):
+    """Decode partitions for two affine FP4 subtiles fed by TMA."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     stages, warps = c.num_stages, c.num_warps
     gathered = args.get("ScatterIdx") is not None
     grouped = "STORE" in args
     rings += 4 * bm * gathered
     decode = bn * bk // 4  # One BF16 weight subtile.
-    queues = (8 * stages,) * 8
-    if is_triton_greater_or_equal("3.9"):
+    newer = is_triton_greater_or_equal("3.9")
+    queues = (8 * stages,) * 8 + (8,) * (6 if newer else 8)
+    if newer:
         workers = warp_partition_warps(warps, (decode, 0, 0), (1, 1, 2))
         captures = 392 + 4 * grouped + 8 * gathered
-        # Relayout within a partial warp group exchanges the exponent tile.
-        decoded_warps = workers[0]
-        exchange = 0
-        if decoded_warps == 1:
-            exchange = scale_tile
-        elif decoded_warps < warps == 8:
-            exchange = 4 * scale_tile
-        queues += (8,) * 6
     else:
         workers = warp_partition_warps(warps, (decode, bm * bk, 0, 0), (1, 4, 1, 2))
         captures = 448 + (8 if gathered else 4 * grouped)
-        exchange = warps * scale_tile if 1 < workers[0] < warps else 0
-        queues += (8,) * 8
+    exchange = _fp4_subtile_scale_exchange(scale_tile, workers[0], warps, e4m3, newer)
     state = 4 * triton.cdiv(sum(workers), 4)
     return warp_shared_memory_end(rings + max(captures, exchange), state, queues)
 
@@ -260,9 +271,9 @@ def quantized_dgrad_smem(c, args, tcgen):
     scale = 4 * full_scale * sets if fp32_scales else 0
     subtiles = m.get("N_SUBTILES", 1)
     if subtiles > 1:
-        if fp4 and not e4m3_scales and tma_a and tma_b:
+        if fp4 and not args["SWIZZLED_SCALES"] and tma_a and tma_b:
             rings = stages * (a_tile + packed) + decoded
-            return _mxfp4_descriptor_subtile_smem(c, args, rings, full_scale)
+            return _fp4_descriptor_subtile_smem(c, args, rings, full_scale, e4m3_scales)
         if fp32_scales and tma_b:
             rings = stages * (a_tile + packed) + decoded
             if tma_a:
