@@ -642,7 +642,8 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
     if cuda_arch == 90:
         configs = [config for config in configs if dgrad.dgrad_mma_smem(config, launch) is not None]
     assert configs
-    witnesses = list(allocation_cases(configs, launch, dgrad.dgrad_mma_smem, limit, mma_path=dgrad.dgrad_tcgen05))
+    mma_path = dgrad.dgrad_wgmma if cuda_arch == 90 else dgrad.dgrad_tcgen05
+    witnesses = list(allocation_cases(configs, launch, dgrad.dgrad_mma_smem, limit, mma_path=mma_path))
     if cuda_arch == 90 and offset == "A" and cast in ("activation", "both"):
         # A wide WGMMA tile exchanges the FP16 activation in a single panel.
         witnesses.extend(

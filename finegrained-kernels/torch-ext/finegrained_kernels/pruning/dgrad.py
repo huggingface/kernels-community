@@ -291,6 +291,16 @@ def _mma_sync_smem(c, args) -> int:
     return max(loop, store)
 
 
+def dgrad_wgmma(c):
+    meta = c.kwargs
+    bm, bk = meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_K"]
+    rows, cols = (bk, bm) if meta.get("SWAP_AB") else (bm, bk)
+    return (
+        rows >= 64 and cols >= 8 and c.num_warps >= 4 and meta.get("K_SLICES", 1) == 1
+        and not (meta.get("WARP_SPEC") and c.num_warps == 4)
+    )
+
+
 def _hopper_wgmma_smem(c, args):
     """Shared rings and register layouts of the Hopper warp-group dot."""
     m = c.kwargs
@@ -406,26 +416,27 @@ def dgrad_mma_smem(c, args):
         return quantized_dgrad_smem(c, args, tcgen)
     if b.dtype not in (torch.bfloat16, torch.float16):
         raise UnsupportedSharedMemoryTarget
-    if major == 9 and b.is_contiguous():
-        m = c.kwargs
-        bm, bk = m["BLOCK_SIZE_M"], m["BLOCK_SIZE_K"]
-        rows, cols = (bk, bm) if m.get("SWAP_AB") else (bm, bk)
-        wgmma = rows >= 64 and cols >= 8 and c.num_warps >= 4 and m.get("K_SLICES", 1) == 1
-        ws = m.get("WARP_SPEC") and c.num_warps == 4
-        use_wgmma = wgmma and not ws
-        return _hopper_wgmma_smem(c, args) if use_wgmma else None
+    hopper = major == 9
+    if hopper and b.is_contiguous():
+        if dgrad_wgmma(c):
+            return _hopper_wgmma_smem(c, args)
+        k = c.kwargs
+        if k.get("SWAP_AB") or k.get("K_SLICES", 1) > 1 or k.get("N_SUBTILES", 1) > 1:
+            return None
+        if k.get("WARP_SPEC") and ("STORE" not in args or c.num_warps == 4):
+            return None
     if major == 8:
         if b.is_contiguous() or b.stride(-2) == 1 and b.data_ptr() % 16 == 0 and "STORE" not in args:
             return _mma_sync_smem(c, args)
     sm12x = major == 12
-    if not (is_sm10x() or sm12x) or not b.is_contiguous():
+    if not (hopper or is_sm10x() or sm12x) or not b.is_contiguous():
         raise UnsupportedSharedMemoryTarget
 
     k = c.kwargs
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     stages, warps = c.num_stages, c.num_warps
     subtiles = k.get("N_SUBTILES", 1)
-    swap, ws = k.get("SWAP_AB"), k.get("WARP_SPEC")
+    swap, ws = k.get("SWAP_AB"), k.get("WARP_SPEC") and not hopper
     sliced = k.get("K_SLICES", 1) > 1
     split = k.get("SPLIT_K", 1) > 1
     a, b = 2 * bm * bn, 2 * bn * bk
@@ -507,7 +518,8 @@ def dgrad_mma_smem(c, args):
     threshold = 128 * warps
     a_sync = offset_a or not tma_a and a < threshold
     if not ws or not (tma_a or tma_b):
-        if warps == 16 and not (tma_a or tma_b) and cast_b and a < threshold:
+        converted_in_registers = cast_a if hopper else cast_b
+        if warps == 16 and not (tma_a or tma_b) and converted_in_registers and a < threshold:
             return max(b // subtiles, store)
         a_live = a // subtiles if a_sync else sets * a
         if offset_a and cast_a and not tma_b:
