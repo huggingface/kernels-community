@@ -194,8 +194,10 @@ Unknown modes or keys raise. Keys are the tuner's options:
 
 ## Tests
 
-When a kernel change can alter its lowering, follow the [shared-memory predictor guide](SHARED_MEMORY.md)
-to update the formula and check it against the compiled kernel.
+Run the shared-memory predictor tests with `pytest -n auto tests/test_shared_memory.py` from this directory.
+They use CPU tensors and explicit CUDA compiler targets. The CUDA build of PyTorch and the Triton NVIDIA
+compiler can run these checks on a host without GPUs. See the [shared-memory predictor guide](SHARED_MEMORY.md)
+for adding a lowering or interpreting an allocation trace.
 
 `pytest tests/` — op-level scenarios against an independent dequantize-and-matmul torch oracle
 (`tests/test_ops.py`), fused-vs-unfused MoE parity (`tests/test_moe.py`), quant-helper references

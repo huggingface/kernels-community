@@ -24,7 +24,8 @@ Start with the kernel decorator on the PR's base branch. Find its model in
 helpers. Identify the reduction tile and the physical operand shapes first. For example, dgrad reduces over
 `BLOCK_SIZE_N`, and fused gate/up can double the weight rows of a forward N tile.
 
-Use the [allocation test helpers](tests/shared_memory.py).
+Use the [allocation test helpers](tests/shared_memory.py). The tests run on CPU with explicit CUDA targets.
+The target fixture supplies device limits and the operand-alignment checks use real CPU tensor addresses.
 
 1. Use `capture_launch` on the public operator loaded through `get_kernel`. For a path autotuner, pin the path in the
    test so capture reaches the kernel being modeled.
@@ -131,7 +132,8 @@ spans the limit, verify examples that fit and examples that exceed it. Report by
 mismatches, false keeps, and false drops separately, with the GPU and Triton version. A byte mismatch still
 requires investigation when the fit decision agrees.
 
-Run the focused tests with `FINEGRAINED_AUTOTUNE_CONFIG='{"n_trials": 24, "strict": true}'`, then force
-representative surviving configs through the existing numerical sweep. Verify the memory limit for each launch
+Run `pytest -n auto tests/test_shared_memory.py` from the package directory. For runtime validation, run focused
+GPU operator tests with `FINEGRAINED_AUTOTUNE_CONFIG='{"n_trials": 24, "strict": true}'`, then force representative
+surviving configs through the existing numerical sweep. Verify the memory limit for each launch
 the sweep makes, including FP32 raw output when the gated numerical test also runs an unfused projection.
 Run `ruff check finegrained-kernels`. Keep performance choices as autotune candidates.

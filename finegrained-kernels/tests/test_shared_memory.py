@@ -1,7 +1,5 @@
 """Check the shared-memory models against compiled GEMMs."""
 
-from concurrent.futures import ThreadPoolExecutor
-from itertools import repeat
 from unittest.mock import patch
 
 import pytest
@@ -18,6 +16,7 @@ from shared_memory import (
     configs_without_shared_memory_pruning,
     dense,
     measure_tensor_shared,
+    offline_cuda,
     shared,
     tensor_kernel,
     tensor_launch,
@@ -33,10 +32,28 @@ from test_ops import (
 from utils import WEIGHTS, finegrained_kernels, internals
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="checks allocation-only metadata on SM10x with Triton 3.8+",
+pytestmark = pytest.mark.cpu_only
+requires_triton_38 = pytest.mark.skipif(
+    not shared.is_triton_greater_or_equal("3.8"), reason="requires Triton 3.8+",
 )
+requires_triton_39 = pytest.mark.skipif(
+    not shared.is_triton_greater_or_equal("3.9"), reason="requires Triton 3.9+",
+)
+sm121 = pytest.param(121, marks=requires_triton_39, id="sm121")
+
+
+@pytest.fixture
+def cuda_arch():
+    return 100
+
+
+@pytest.fixture(autouse=True)
+def offline_target(cuda_arch, monkeypatch):
+    with offline_cuda(cuda_arch, monkeypatch):
+        yield
+
+
+@requires_triton_38
 @pytest.mark.parametrize("ws", (False, True))
 def test_allocation_passes_match_full_compilation(ws):
     launch = tensor_launch(False, False, torch.bfloat16)
@@ -57,10 +74,7 @@ def test_allocation_passes_match_full_compilation(ws):
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="dense FP8 tcgen05 allocation model requires Triton 3.8+",
-)
+@requires_triton_38
 @pytest.mark.parametrize("epilogue", EPILOGUES)
 def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
     launch = tensor_launch(*epilogue)
@@ -71,18 +85,14 @@ def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
     assert {config.kwargs["BLOCK_SIZE_K"] for config in plain_k_loop} == {64, 128, 256, 512}
     assert {config.kwargs["PIPELINE"] for config in configs} == {"k_loop", "tile_loop", "flattened"}
     configs = list(allocation_cases(configs, launch, dense.tensor_2d_smem))
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        allocations = executor.map(measure_tensor_shared, configs, repeat(launch))
-        for config, compiled in zip(configs, allocations, strict=True):
-            predicted = dense.tensor_2d_smem(config, launch)
-            assert predicted == compiled, (str(config), predicted, compiled)
+    for config in configs:
+        compiled = measure_tensor_shared(config, launch)
+        predicted = dense.tensor_2d_smem(config, launch)
+        assert predicted == compiled, (str(config), predicted, compiled)
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="swapped FP8 allocation models require Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("m", (1, 16))
 @pytest.mark.parametrize("gate", (False, True))
 def test_tensor_2d_swapped_shared_matches_compiled_kernel(m, gate):
@@ -90,17 +100,14 @@ def test_tensor_2d_swapped_shared_matches_compiled_kernel(m, gate):
     configs = [c for c in configs_without_shared_memory_pruning(tensor_kernel, launch) if c.kwargs["SWAP_AB"]]
     assert configs
     configs = list(allocation_cases(configs, launch, dense.tensor_2d_smem))
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        for config, compiled in zip(configs, executor.map(measure_tensor_shared, configs, repeat(launch)), strict=True):
-            predicted = dense.tensor_2d_smem(config, launch)
-            assert predicted == compiled, (str(config), predicted, compiled)
+    for config in configs:
+        compiled = measure_tensor_shared(config, launch)
+        predicted = dense.tensor_2d_smem(config, launch)
+        assert predicted == compiled, (str(config), predicted, compiled)
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="dense FP8 allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("epilogue", ((False, False, torch.bfloat16), (True, True, torch.float32)))
 @pytest.mark.parametrize("weight_layout", ("row_major", "offset", "transposed"))
 def test_tensor_2d_pruning_matches_compiled_limit(epilogue, weight_layout):
@@ -110,21 +117,14 @@ def test_tensor_2d_pruning_matches_compiled_limit(epilogue, weight_layout):
     candidates = list(allocation_cases(configs, launch, dense.tensor_2d_smem, limit))
     assert candidates
     kept = {repr(c) for c in tensor_kernel.early_config_prune(tensor_kernel.configs, launch)}
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        allocations = executor.map(measure_tensor_shared, candidates, repeat(launch))
-        for config, compiled in zip(candidates, allocations, strict=True):
-            predicted = dense.tensor_2d_smem(config, launch)
-            assert predicted == compiled, (str(config), predicted, compiled)
-            assert (repr(config) in kept) == (compiled <= limit), str(config)
+    for config in candidates:
+        compiled = measure_tensor_shared(config, launch)
+        predicted = dense.tensor_2d_smem(config, launch)
+        assert predicted == compiled, (str(config), predicted, compiled)
+        assert (repr(config) in kept) == (compiled <= limit), str(config)
 
 
-@pytest.mark.skipif(
-    not (
-        (dense._tensor_2d_cuda_arch() in (90, 120) and shared.is_triton_greater_or_equal("3.7"))
-        or (dense._tensor_2d_cuda_arch() == 121 and shared.is_triton_greater_or_equal("3.9"))
-    ),
-    reason="requires the Hopper or consumer Blackwell FP8 allocation model",
-)
+@pytest.mark.parametrize("cuda_arch", (90, 120, sm121))
 @pytest.mark.parametrize(
     "m, gate, bias, layout, padding",
     (
@@ -142,11 +142,31 @@ def test_tensor_2d_warp_mma_shared_matches_compiled_limit(m, gate, bias, layout,
     assert_compiled_shared_limit(tensor_kernel, launch, dense.tensor_2d_smem)
 
 
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (120, sm121))
+@pytest.mark.parametrize("act_fn, save_pre_activation", ((None, False), ("silu", True)))
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))
+def test_tensor_2d_persistent_gate_store_shared(act_fn, save_pre_activation, dtype):
+    launch = tensor_launch(
+        True, True, dtype, act_fn=act_fn, save_pre_activation=save_pre_activation,
+    )
+    assert (launch["PreAct"] is not None) == save_pre_activation
+    configs = [
+        c for c in configs_without_shared_memory_pruning(tensor_kernel, launch)
+        if c.kwargs["PIPELINE"] != "k_loop" and c.kwargs["A_MEMORY_MODE"] == "host_descriptor"
+        and c.kwargs["WARP_SPEC"] and c.num_warps == 4
+    ]
+    assert {c.kwargs["PIPELINE"] for c in configs} == {"tile_loop", "flattened"}
+    limit = shared.sm_shared_memory_limit()
+    kept = {repr(c) for c in tensor_kernel.early_config_prune(tensor_kernel.configs, launch)}
+    for c in allocation_cases(configs, launch, dense.tensor_2d_smem, limit):
+        actual = allocate_config(tensor_kernel, c, launch).shared
+        assert dense.tensor_2d_smem(c, launch) == actual, (str(c), actual)
+        assert (repr(c) in kept) == (actual <= limit), str(c)
+
+
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="dense FP8 allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("row_padding", (1, 16))
 def test_tensor_2d_strided_shared_matches_compiled_kernel(row_padding):
     launch = tensor_launch(False, True, torch.float32, m=33, n=1025, k=1024, row_padding=row_padding)
@@ -158,27 +178,24 @@ def test_tensor_2d_strided_shared_matches_compiled_kernel(row_padding):
         and c.kwargs["BLOCK_SIZE_K"] == 64
     ]
     assert configs
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        for config, compiled in zip(configs, executor.map(measure_tensor_shared, configs, repeat(launch)), strict=True):
-            predicted = dense.tensor_2d_smem(config, launch)
-            assert predicted == compiled, (str(config), predicted, compiled)
+    for config in configs:
+        compiled = measure_tensor_shared(config, launch)
+        predicted = dense.tensor_2d_smem(config, launch)
+        assert predicted == compiled, (str(config), predicted, compiled)
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="batched FP8 allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("dtype", (torch.float8_e4m3fn, torch.bfloat16))
 @pytest.mark.parametrize("gate", (False, True))
 def test_tensor_batched_shared_matches_compiled_kernel(dtype, gate):
     experts, m, n, k = 4, 32, 256, 512
     rows = n * (1 + gate)
-    a = torch.empty((m, k), device="cuda", dtype=dtype)
-    b = torch.empty((experts, rows, k), device="cuda", dtype=torch.float8_e4m3fn)
-    a_scale = torch.ones(m if dtype == torch.float8_e4m3fn else experts, device="cuda")
-    b_scale = torch.ones((experts, rows, 1), device="cuda")
-    ids = torch.arange(m, device="cuda", dtype=torch.int32) % experts
+    a = torch.empty((m, k), device="cpu", dtype=dtype)
+    b = torch.empty((experts, rows, k), device="cpu", dtype=torch.float8_e4m3fn)
+    a_scale = torch.ones(m if dtype == torch.float8_e4m3fn else experts, device="cpu")
+    b_scale = torch.ones((experts, rows, 1), device="cpu")
+    ids = torch.arange(m, device="cpu", dtype=torch.int32) % experts
     kernel = internals.batched.w8a8_tensor_dynamic_fp8_matmul_batched_kernel
     launch = capture_launch(
         kernel, internals.batched.w8a8_tensor_dynamic_fp8_matmul_batched,
@@ -198,17 +215,14 @@ def test_tensor_batched_shared_matches_compiled_kernel(dtype, gate):
         assert_shared_allocations(compiled, config, rings, barriers)
         return compiled.shared
 
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        for config, compiled in zip(configs, executor.map(compile_shared, configs), strict=True):
-            predicted = internals.pruning.batched.tensor_batched_smem(config, launch)
-            assert predicted == compiled, (config, predicted, compiled)
-            assert (repr(config) in kept) == (compiled <= limit), config
+    for config in configs:
+        compiled = compile_shared(config)
+        predicted = internals.pruning.batched.tensor_batched_smem(config, launch)
+        assert predicted == compiled, (config, predicted, compiled)
+        assert (repr(config) in kept) == (compiled <= limit), config
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="grouped FP8 tcgen05 allocation model requires Triton 3.8+",
-)
+@requires_triton_38
 @pytest.mark.parametrize("static", (False, True))
 def test_tensor_grouped_swapped_shared_matches_compiled_kernel(static):
     problem = Problem(weights="fp8_tensor", static=static, S=64, N=1024, K=1024)
@@ -228,10 +242,7 @@ def test_tensor_grouped_swapped_shared_matches_compiled_kernel(static):
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="warp-specialized grouped FP8 allocation model requires Triton 3.8+",
-)
+@requires_triton_38
 def test_tensor_grouped_tma_shared_matches_compiled_kernel():
     problem = Problem(weights="fp8_rowwise", gate=True, bias=True, S=64, N=1024, K=2048)
     a, ids = _routed(problem)
@@ -252,10 +263,7 @@ def test_tensor_grouped_tma_shared_matches_compiled_kernel():
         assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.9")),
-    reason="narrow warp-specialized tiles require Triton 3.9+ on sm_10x",
-)
+@requires_triton_39
 def test_tensor_grouped_synchronous_mma_shared_matches_compiled_kernel():
     problem = Problem(weights="fp8_rowwise", gate=True, S=64, N=1024, K=2048)
     a, ids = _routed(problem)
@@ -276,10 +284,8 @@ def test_tensor_grouped_synchronous_mma_shared_matches_compiled_kernel():
         assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm90() and shared.is_triton_greater_or_equal("3.8")),
-    reason="requires the Hopper grouped FP8 allocation model",
-)
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
 @pytest.mark.parametrize("act_fn", ("silu", None))
 @pytest.mark.parametrize("static, gathered", ((False, False), (False, True), (True, False), (True, True)))
 def test_tensor_grouped_hopper_shared_matches_compiled_limit(static, gathered, act_fn):
@@ -305,10 +311,7 @@ def test_tensor_grouped_hopper_shared_matches_compiled_limit(static, gathered, a
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="batched scaled MMA shared allocation model requires Triton 3.8+",
-)
+@requires_triton_38
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))
 def test_mx_batched_scaled_shared_matches_compiled_kernel(weights):
     problem = Problem(weights=weights, gate=True, swizzled=weights == "nvfp4", S=32, N=512, K=1024)
@@ -329,10 +332,7 @@ def test_mx_batched_scaled_shared_matches_compiled_kernel(weights):
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="batched scaled MMA shared allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))
 def test_mx_batched_short_scale_shared_matches_compiled_kernel(weights):
     problem = Problem(weights=weights, S=32, N=512, K=1024)
@@ -354,10 +354,7 @@ def test_mx_batched_short_scale_shared_matches_compiled_kernel(weights):
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="grouped scaled MMA shared allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))
 def test_mx_grouped_affine_shared_matches_compiled_kernel(weights):
     problem = Problem(weights=weights, S=128, E=4, N=1024, K=2048)
@@ -381,10 +378,7 @@ def test_mx_grouped_affine_shared_matches_compiled_kernel(weights):
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="grouped scaled MMA allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize(("weights", "swizzled"), (("mxfp4", False), ("mxfp8", False), ("mxfp8", True)))
 def test_mx_grouped_swapped_shared_matches_compiled_kernel(weights, swizzled):
     problem = Problem(weights=weights, S=64, E=4, N=1024, K=2048, swizzled=swizzled)
@@ -407,10 +401,7 @@ def test_mx_grouped_swapped_shared_matches_compiled_kernel(weights, swizzled):
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="grouped swizzled scales require Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("weights, gate, quantize, raw_gate", (
     ("mxfp8", False, False, False),
     ("mxfp8", True, False, False),
@@ -462,10 +453,7 @@ def test_mx_grouped_swizzled_shared_matches_compiled_kernel(weights, gate, quant
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="dense MX TMA allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))
 @pytest.mark.parametrize("quantization", ("inline_quant", "offline_quant"))
 def test_mx_dense_affine_shared_matches_compiled_limit(weights, quantization):
@@ -497,10 +485,7 @@ def test_mx_dense_affine_shared_matches_compiled_limit(weights, quantization):
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="grouped weight-only MX allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))
 def test_mx_weight_only_grouped_shared_matches_compiled_kernel(weights):
     problem = Problem(weights=weights, activation_format="bf16", gate=True, S=128, E=4, N=1024, K=1024)
@@ -522,10 +507,7 @@ def test_mx_weight_only_grouped_shared_matches_compiled_kernel(weights):
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="batched INT allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 def test_int_batched_dot_shared_matches_compiled_kernel():
     problem = Problem(weights="int4", zero_points=True, S=32, N=512, K=1024)
     a, ids = _routed(problem)
@@ -545,10 +527,7 @@ def test_int_batched_dot_shared_matches_compiled_kernel():
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="scalar shared-memory layouts require Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("weights", ("int2", "int4", "int8", "mxfp4", "mxfp8", "nvfp4"))
 def test_batched_scalar_shared_matches_compiled_kernel(weights):
     integer = weights.startswith("int")
@@ -574,10 +553,7 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
         assert model(config, launch) == compiled.shared, str(config)
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="dgrad descriptor warp specialization requires SM10x and Triton 3.8+",
-)
+@requires_triton_38
 @pytest.mark.parametrize("bits", (2, 4))
 @pytest.mark.parametrize("grouped", (False, True))
 def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):
@@ -611,11 +587,8 @@ def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):
         assert compile_config(kernel, config, launch).metadata.shared <= shared.sm_shared_memory_limit()
 
 
-@pytest.mark.skipif(
-    not (shared.is_nvidia() and shared.is_triton_greater_or_equal("3.8")
-         and torch.cuda.get_device_capability()[0] in (8, 9, 10, 12)),
-    reason="batched gradient allocation model requires Triton 3.8+ on a modeled CUDA target",
-)
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (80, 89, 90, 100, 120, sm121))
 @pytest.mark.parametrize(
     "weights,permute",
     [(weights, False) for weights in ("bf16", "fp8_128x128", "mxfp8", "mxfp4", "nvfp4", "int2", "int4", "int8")]
@@ -654,17 +627,10 @@ def test_dgrad_batched_shared_matches_compiled_kernel(weights, permute):
         assert (repr(c) in kept) == (actual <= shared.sm_shared_memory_limit())
 
 
-@pytest.mark.skipif(
-    not (
-        shared.is_sm10x() and shared.is_triton_greater_or_equal("3.7")
-        or (
-            shared.is_nvidia()
-            and torch.cuda.get_device_capability()[0] in (8, 9, 12)
-            and shared.is_triton_greater_or_equal("3.8")
-        )
-    ),
-    reason="batched full-precision allocation model requires a supported CUDA target and Triton release",
-)
+@pytest.mark.parametrize("cuda_arch", (
+    pytest.param(80, marks=requires_triton_38), pytest.param(89, marks=requires_triton_38),
+    pytest.param(90, marks=requires_triton_38), 100, pytest.param(120, marks=requires_triton_38), sm121,
+))
 @pytest.mark.parametrize("weights, dtype", (("bf16", torch.bfloat16), ("fp16", torch.float16)))
 @pytest.mark.parametrize("gate", (False, True))
 @pytest.mark.parametrize("offset", (None, "activation", "weight"))
@@ -693,10 +659,7 @@ def test_full_precision_batched_shared_matches_compiled_limit(weights, dtype, ga
         assert False in fit
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="dense full-precision allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize(
     "weights, dtype, m, gate, raw, layout",
     (
@@ -733,10 +696,7 @@ def test_full_precision_2d_shared_matches_compiled_limit(weights, dtype, m, gate
     assert_compiled_shared_limit(kernel, launch, dense.full_precision_2d_smem)
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="grouped full-precision allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize(
     "weights, dtype, layout, gate, act_fn, output_dtype, save_pre_activation",
     (
@@ -772,10 +732,7 @@ def test_full_precision_grouped_shared_matches_compiled_limit(
     assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.full_precision_grouped_smem)
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="batched block FP8 allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("static", (False, True))
 @pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
 @pytest.mark.parametrize("gate", (False, True))
@@ -802,10 +759,7 @@ def test_block_fp8_batched_shared_matches_compiled_kernel(static, weights, gate)
         assert (repr(c) in kept) == (compiled.shared <= limit), str(c)
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.9")),
-    reason="narrow warp-specialized block FP8 tiles require Triton 3.9+ on sm_10x",
-)
+@requires_triton_39
 def test_block_fp8_tma_shared_matches_compiled_kernel():
     problem = Problem(weights="fp8_128x128", gate=True, bias=True, S=64, N=1024, K=1024)
     a, ids = _routed(problem)
@@ -837,10 +791,7 @@ def test_block_fp8_tma_shared_matches_compiled_kernel():
         kernel.early_config_prune(oversized, launch)
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="persistent block FP8 allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("epilogue", EPILOGUES)
 def test_block_fp8_persistent_shared_matches_compiled_limit(epilogue):
     gate, bias, dtype = epilogue
@@ -867,16 +818,8 @@ def test_block_fp8_persistent_shared_matches_compiled_limit(epilogue):
         assert (repr(config) in kept) == (compiled.shared <= limit), str(config)
 
 
-@pytest.mark.skipif(
-    not (
-        shared.is_nvidia() and shared.is_triton_greater_or_equal("3.8")
-        and (
-            shared.is_sm10x() or torch.cuda.get_device_capability() in ((9, 0), (12, 0))
-            or torch.cuda.get_device_capability() == (12, 1) and shared.is_triton_greater_or_equal("3.9")
-        )
-    ),
-    reason="requires a modeled CUDA lowering for dense static block FP8",
-)
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90, 100, 120, sm121))
 @pytest.mark.parametrize("path", ("inline_quant", "offline_quant"))
 @pytest.mark.parametrize("weights,gate", (("fp8_128x128", False), ("fp8_128x128_ue8m0", True)))
 def test_block_fp8_static_2d_shared_matches_compiled_limit(path, weights, gate):
@@ -901,21 +844,13 @@ def test_block_fp8_static_2d_shared_matches_compiled_limit(path, weights, gate):
         assert repr(config) not in {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
 
 
-@pytest.mark.skipif(
-    not (
-        shared.is_nvidia() and shared.is_triton_greater_or_equal("3.8")
-        and (
-            torch.cuda.get_device_capability() in ((9, 0), (12, 0))
-            or torch.cuda.get_device_capability() == (12, 1) and shared.is_triton_greater_or_equal("3.9")
-        )
-    ),
-    reason="requires Hopper or consumer Blackwell static FP8 lowering",
-)
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90, 120, sm121))
 @pytest.mark.parametrize("path", ("inline_quant", "offline_quant"))
 def test_block_fp8_static_2d_narrow_activation_shared(path):
     wrapper = internals.matmul.w8a8_block_static_fp8_matmul
     kernel = internals.matmul.w8a8_block_static_fp8_matmul_kernel
-    a = torch.empty((129, 2048), device="cuda", dtype=torch.bfloat16)
+    a = torch.empty((129, 2048), device="cpu", dtype=torch.bfloat16)
     b = torch.empty((4096, 2048), device=a.device, dtype=torch.float8_e4m3fn)
     a_scale = torch.ones(1, device=a.device)
     b_scale = torch.ones((32, 32), device=a.device)
@@ -934,10 +869,7 @@ def test_block_fp8_static_2d_narrow_activation_shared(path):
         assert (repr(c) in kept) == (actual <= shared.sm_shared_memory_limit())
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="grouped static block FP8 allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("per_expert_scale", (False, True))
 @pytest.mark.parametrize("gathered", (False, True))
 @pytest.mark.parametrize("gate", (False, True))
@@ -958,10 +890,7 @@ def test_block_fp8_static_grouped_shared_matches_compiled_limit(per_expert_scale
     assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.block_static_grouped_smem)
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="grouped dynamic block FP8 allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
 @pytest.mark.parametrize("gate,offset", ((False, False), (True, False), (False, True), (True, True)))
 def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, offset):
@@ -976,13 +905,8 @@ def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, 
     assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.block_dynamic_grouped_smem)
 
 
-@pytest.mark.skipif(
-    not (
-        shared.is_nvidia() and shared.is_triton_greater_or_equal("3.8")
-        and torch.cuda.get_device_capability()[0] in (9, 10, 12)
-    ),
-    reason="batched FP8 weight-only allocation model requires Triton 3.8+ on SM90, SM10x or SM12x",
-)
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90, 100, 120, sm121))
 @pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
 @pytest.mark.parametrize(
     "gate,offset,k",
@@ -1005,10 +929,7 @@ def test_block_fp8_weight_only_batched_shared_matches_compiled_limit(weights, ga
     assert_compiled_shared_limit(kernel, launch, internals.pruning.batched.block_fp8_weight_only_batched_smem)
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="FP8 weight-only allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize("weights", ("fp8_tensor", "fp8_128x128"))
 @pytest.mark.parametrize("op", ("matmul", "grouped"))
 def test_block_fp8_weight_only_tile_shared_matches_compiled_limit(weights, op):
@@ -1036,10 +957,7 @@ def test_block_fp8_weight_only_tile_shared_matches_compiled_limit(weights, op):
         assert (repr(config) in kept) == (compiled.shared <= limit), str(config)
 
 
-@pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="weight-only allocation model requires Triton 3.8+ on sm_10x",
-)
+@requires_triton_38
 @pytest.mark.parametrize(
     "weights, gate, op, kernel, model, axes",
     (

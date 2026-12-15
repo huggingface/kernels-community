@@ -787,6 +787,33 @@ def _tensor_2d_cuda_arch():
     return 10 * major + minor
 
 
+def _mma_v2_store_exchange(bm, mma_cols, store_cols, warps, width):
+    # Triton's MMA v2 warp layout balances the remaining 16x8 instruction tiles.
+    mma_m, mma_n = 16, 8
+    while mma_m * mma_n < 16 * 8 * warps:
+        if bm // mma_m >= mma_cols // mma_n:
+            mma_m *= 2
+        else:
+            mma_n *= 2
+
+    values_per_lane = min(16 // width, bm * store_cols // (32 * warps))
+    n_lanes = min(32, store_cols // values_per_lane)
+    n_warps = min(warps, store_cols // (n_lanes * values_per_lane))
+    blocked_n = n_lanes * values_per_lane * n_warps
+    blocked_m = min(bm, 32 // n_lanes * (warps // n_warps))
+
+    # The exchange repeats register-local rows and columns common to both layouts.
+    # MMA's second group of eight rows is also register-local.
+    split_gate = store_cols != mma_cols
+    rows = min(bm, max(mma_m, blocked_m))
+    if blocked_m <= 8:
+        rows //= 2
+    cols = max(mma_n // (2 if split_gate else 1), blocked_n)
+    # The bank layout retains one additional repetition for vectorization.
+    retain_rep = (split_gate and (blocked_n < 256 or mma_m == blocked_m)) if width == 2 else not split_gate
+    return min(bm * store_cols, rows * cols * (2 if retain_rep else 1)) * width
+
+
 def _tensor_2d_mma_sync_smem(c, args):
     """Allocation of the Hopper and consumer Blackwell warp-MMA paths."""
     arch = _tensor_2d_cuda_arch()
@@ -817,9 +844,14 @@ def _tensor_2d_mma_sync_smem(c, args):
             # SM120 uses four ready/empty arrays and a four-byte worker state.
             captures = 132
             if k["PIPELINE"] != "k_loop":
-                wide_store = bn >= 256 or width == 2 and (gated or bn >= 128)
-                cols = 32 if wide_store else 16
-                captures = max(144 if gated else 140, bm * min(bn, cols) * width)
+                mma_cols = weight_rows(args, bn)
+                fused_gate = gated and args["ACT_FN"] is not None
+                store_cols = bn if fused_gate else mma_cols
+                exchange = _mma_v2_store_exchange(bm, mma_cols, store_cols, warps, width)
+                if args.get("PreAct") is not None:
+                    full_gate = _mma_v2_store_exchange(bm, mma_cols, mma_cols, warps, args["PreAct"].element_size())
+                    exchange = max(exchange, full_gate)
+                captures = max(144 if gated else 140, exchange)
             return shared_memory_end(stages * (a_tile + b_tile) + captures, (8 * stages,) * 4) + 4
         if tma:
             return shared_memory_end(sets * (a_tile + b_tile), (8 * sets,))
