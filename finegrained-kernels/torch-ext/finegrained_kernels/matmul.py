@@ -177,6 +177,8 @@ from .pruning.dense import (
     block_dynamic_2d_warp_spec_pruner,
     block_dynamic_mma_width_pruner,
     block_m_cap_pruner,
+    dense_two_cta_configs,
+    dense_two_cta_pruner,
     descriptor_needs_prequant_pruner,
     fp4_act_gate_warp_spec_pruner,
     fp4_activation_unpack_pruner,
@@ -2262,12 +2264,12 @@ def block_fp8_weight_only_matmul_2d_kernel(
         a_memory_modes=("descriptor", "pointer"),
         b_memory_modes=("descriptor", "pointer"),
         pre_hook=rebind_tiled_descriptors,
-    ),
+    ) + dense_two_cta_configs(),
     # GATE keys the gate|up arm separately (its stacked dot is 2*BN wide).
-    ["N", "K", "m_bit_length", "GATE"],
+    ["N", "K", "m_bit_length", "GATE", "TMA_INPUTS"],
     n_trials=100,
     cold_banks=gemm_cold_banks,
-    path_anchor_axes=PATH_ANCHOR_AXES,
+    path_anchor_axes=(*PATH_ANCHOR_AXES, "num_ctas"),
     # 2D outputs are fully written (no sentinel/padding contract), so the numerics veto is safe
     finite_check_args=("C", "Cs"),
     prune_configs_by={
@@ -2279,6 +2281,7 @@ def block_fp8_weight_only_matmul_2d_kernel(
             descriptor_support_pruner(),
             gate_stacked_tmem_trap_pruner(),
             smem_pruner(),
+            dense_two_cta_pruner(),
             warp_spec_compile_guard_pruner(),
             k_slices_pruner(),
         )
@@ -2319,6 +2322,7 @@ def full_precision_matmul_2d_kernel(
     WARP_SPEC: tl.constexpr = False,
     GROUP_SIZE_M: tl.constexpr = None,
     K_SLICES: tl.constexpr = 1,
+    TMA_INPUTS: tl.constexpr = False,
     # Dense gate|up fusion: B is the (2N, K) gate|up stack, C the [M, N] GLU output. Folds out at
     # compile time when GATE=False (the plain dense GEMM).
     GATE: tl.constexpr = False,
@@ -3282,6 +3286,7 @@ def full_precision_matmul_2d(
             SWIGLU_LIMIT=swiglu_limit,
             SIMULATE_UNFUSED=simulate_unfused,
             INTERMEDIATE_DTYPE=tl_dtype(resolve_output_dtype(output_dtype, A, None)),
+            TMA_INPUTS=a_descriptor is not None and b_descriptor is not None,
             **pdl_launch_kwargs(),
         )
 

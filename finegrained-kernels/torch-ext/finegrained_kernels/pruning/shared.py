@@ -910,6 +910,8 @@ def smem_pruner(
     fallback."""
 
     def ok(c, args):
+        if c.num_ctas != 1:
+            return True  # Clustered GEMMs use their own per-CTA allocation model.
         a, b = args["A"], args["B"]
         tiles = 2 if args.get("GATE") else 1
         bk = config_dim(c, args, k_dim)

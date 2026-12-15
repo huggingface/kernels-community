@@ -14,6 +14,9 @@
 
 """Tuning grids and config pruners of the 2D GEMMs (``matmul``)."""
 
+from functools import cache
+from importlib.metadata import PackageNotFoundError, version
+
 import torch
 import triton
 
@@ -25,6 +28,7 @@ from ..compat import (
     is_triton_greater_or_equal,
     pipeline_autotuning_configs,
     sm_count,
+    sm_shared_memory_limit,
     split_k_autotuning_configs,
 )
 from ..descriptors import rebind_bd_descriptors, rebind_mx_descriptors, rebind_tiled_descriptors
@@ -123,6 +127,77 @@ def block_dynamic_2d_configs():
         + pipeline_autotuning_configs(pipeline_seeds(configs), ("tile_loop", "flattened"))
         + split_k_autotuning_configs(SPLIT_K_VALUES, decode)
     )
+
+
+@cache
+def _triton_build_version():
+    for name in ("triton", "pytorch-triton"):
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            continue
+    return triton.__version__
+
+
+def supports_dense_two_cta():
+    # Stock Triton 3.9 disables two-CTA tl.dot. This build contains the upstream
+    # TMA lowering and is calibrated on B200, including the per-CTA barriers.
+    return is_sm10x() and _triton_build_version() == "3.9.0+gitbc04fcf5"
+
+
+def dense_two_cta_configs():
+    if not supports_dense_two_cta():
+        return []
+    return [
+        triton.Config(
+            {
+                "BLOCK_SIZE_M": 256,
+                "BLOCK_SIZE_N": bn,
+                "BLOCK_SIZE_K": bk,
+                "A_MEMORY_MODE": "host_descriptor",
+                "B_MEMORY_MODE": "host_descriptor",
+                "GROUP_SIZE_M": 16,
+                "WARP_SPEC": False,
+                "SWAP_AB": False,
+                "K_SLICES": 1,
+            },
+            num_ctas=2,
+            num_warps=warps,
+            num_stages=stages,
+            pre_hook=rebind_tiled_descriptors,
+        )
+        for bn in (128, 256)
+        for bk in (64, 128)
+        for stages in (2, 3, 4)
+        for warps in (4, 8)
+    ]
+
+
+def dense_two_cta_smem(config):
+    """Per-CTA operand rings and barrier arrays for the native two-CTA TMA dot."""
+    m, n, k = (config.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    stages = config.num_stages
+    ring = stages * k * (m + n)
+    barrier_bytes = 8 * stages
+    return ring + triton.cdiv(barrier_bytes, 16) * 16 + barrier_bytes
+
+
+def dense_two_cta_pruner():
+    def ok(c, args):
+        if c.num_ctas == 1:
+            return True
+        # B200 bc04fcf5 emits no warp partitions for two-CTA MMA, even with WARP_SPEC=True.
+        return (
+            supports_dense_two_cta()
+            and args.get("TMA_INPUTS")
+            and not (c.kwargs.get("WARP_SPEC") or args.get("GATE"))
+            and dense_two_cta_smem(c) <= sm_shared_memory_limit()
+        )
+
+    def raise_no_choice(configs, args):
+        raise ValueError("no native two-CTA dense GEMM config fits this launch")
+
+    return config_filter(ok, on_empty=raise_no_choice)
 
 
 def tensor_2d_configs():
