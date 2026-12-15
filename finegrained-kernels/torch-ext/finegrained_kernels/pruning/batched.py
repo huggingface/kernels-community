@@ -358,14 +358,14 @@ def full_precision_batched_smem(c, args) -> int:
 
     # An unaligned weight load stages one synchronous MMA operand tile.
     b_sets = c.num_stages - 1 if stream_b else 1
-    b_bytes = b_sets * weight_rows(args, bn) * bk * b.element_size()
+    b_bytes = b_sets * b_tile
     ready = (8 * b_sets,) if tma_b else ()
     return shared_memory_end(a_bytes + b_bytes, ready)
 
 
 def block_fp8_weight_only_batched_smem(c, args) -> int:
     """Shared staging of the batched FP8 weight-only dot and its block scales."""
-    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+    if not (is_nvidia() and is_triton_greater_or_equal("3.8") and torch.cuda.get_device_capability()[0] in (9, 10, 12)):
         raise UnsupportedSharedMemoryTarget
 
     meta = c.kwargs

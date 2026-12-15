@@ -916,8 +916,11 @@ def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, 
 
 
 @pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="batched FP8 weight-only allocation model requires Triton 3.8+ on sm_10x",
+    not (
+        shared.is_nvidia() and shared.is_triton_greater_or_equal("3.8")
+        and torch.cuda.get_device_capability()[0] in (9, 10, 12)
+    ),
+    reason="batched FP8 weight-only allocation model requires Triton 3.8+ on SM90, SM10x or SM12x",
 )
 @pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
 @pytest.mark.parametrize(
