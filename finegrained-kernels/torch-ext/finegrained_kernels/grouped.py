@@ -158,6 +158,7 @@ from .pruning.grouped import (
     block_fp8_grouped_configs,
     block_fp8_weight_only_grouped_configs,
     block_static_grouped_matmul_pruner,
+    block_static_grouped_smem,
     full_precision_grouped_configs,
     full_precision_grouped_smem,
     gated_pointer_weight_warp_spec_pruner,
@@ -465,7 +466,7 @@ def w8a8_block_dynamic_fp8_matmul_grouped_kernel(
             warp_spec_memory_mode_pruner(),
             descriptor_support_pruner(),
             raw_activation_pointer_pruner(),
-            smem_pruner(full_stages=True),
+            exact_memory_pruner(block_static_grouped_smem, fallback=smem_pruner(full_stages=True)),
         )
     },
 )

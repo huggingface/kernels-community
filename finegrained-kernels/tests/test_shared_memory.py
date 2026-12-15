@@ -29,7 +29,7 @@ from test_ops import (
     block_fp8_weight_only_matmul_grouped_kernel,
     int_weight_only_matmul_2d_kernel,
 )
-from utils import WEIGHTS, internals
+from utils import WEIGHTS, finegrained_kernels, internals
 
 
 @pytest.mark.slow
@@ -782,6 +782,30 @@ def test_block_fp8_static_2d_shared_matches_compiled_limit(path, weights, gate):
         assert compiled.metadata.shared <= shared.sm_shared_memory_limit()
         assert dense.block_static_2d_tmem(config, launch) == compiled.metadata.tmem_size > shared.TMEM_COLUMNS
         assert repr(config) not in {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+
+
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="grouped static block FP8 allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("per_expert_scale", (False, True))
+@pytest.mark.parametrize("gathered", (False, True))
+@pytest.mark.parametrize("gate", (False, True))
+def test_block_fp8_static_grouped_shared_matches_compiled_limit(per_expert_scale, gathered, gate):
+    weights = "fp8_128x128"
+    problem = Problem(weights=weights, static=True, gate=gate, S=256, N=2048, K=2048)
+    a, ids = _routed(problem)
+    b, scales, _ = _make_weights(problem, WEIGHTS[weights], problem.E)
+    expert_start, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+    if not gathered:
+        a, gather, scatter = a[gather].contiguous(), None, None
+    a_scale = torch.full((problem.E if per_expert_scale else 1,), 0.01, device=a.device)
+    kernel = internals.grouped.w8a8_block_static_fp8_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, finegrained_kernels.matmul_grouped, a, b, a_scale, scales,
+        expert_start=expert_start, gather_idx=gather, scatter_idx=scatter, gate=gate, output_dtype=problem.dtype,
+    )
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.block_static_grouped_smem)
 
 
 @pytest.mark.skipif(

@@ -400,6 +400,83 @@ def full_precision_grouped_configs():
     return configs
 
 
+def _block_fp8_grouped_store_smem(c, args, bm, rows, rings, scale_scratch=0):
+    """Shared slots that stay live across the output-tile boundary."""
+    mma = 8 if rows > 128 else 16
+    ready = 8 * c.num_stages
+    schedule = () if c.kwargs.get("PACKED_SCHEDULE") else (4 * args["NUM_EXPERTS_POW2"],) * 2
+    buffers = sorted((ready, ready, mma, mma) + schedule, reverse=True)
+    gathered = args["GatherIdx"] is not None
+    combined = rings + epilogue_store_scratch(c, args) + (2 * bm if gathered else 0) + scale_scratch
+    size = shared_memory_end(combined, buffers)
+    if gathered:
+        return size + (8 if scale_scratch else 4)
+    # The output partition's reduction scratch starts on a 128-byte boundary.
+    if scale_scratch:
+        size = triton.cdiv(size + 4, 128) * 128
+    else:
+        size = max(size + 4, triton.cdiv(size, 128) * 128)
+    return size + 8
+
+
+def block_static_grouped_smem(c, args) -> int:
+    """Operand and epilogue staging for the grouped static FP8 dot."""
+    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+        raise UnsupportedSharedMemoryTarget
+
+    meta = c.kwargs
+    bm, bn, bk = (config_dim(c, args, f"BLOCK_SIZE_{axis}") for axis in "MNK")
+    rows = weight_rows(args, bn)
+    stages = c.num_stages
+    ws = meta.get("WARP_SPEC")
+    tcgen = tcgen05_dot(bm, c.num_warps)
+    raw = args["A"].element_size() > 1
+    tma_a, tma_b = tma_operands(c)
+    a_tile, b_tile = bm * bk * args["A"].element_size(), rows * bk
+    gathered = args["GatherIdx"] is not None
+    b_streams = tma_b or args["B"].data_ptr() % 16 == 0
+
+    if not b_streams:
+        # A synchronous weight load keeps one tile, so only the activation transfers
+        # can have a ring. The register MMA reuses the weight slot for its A cast.
+        if ws and tma_a:
+            indices = 4 * bm if gathered else 0
+            return shared_memory_end(stages * a_tile + b_tile + indices, (8 * stages, 8 * stages, 16, 16)) + 8
+        sets = stages - 1
+        ready = ((8 * sets,) if tma_a else ()) + ((8,) if tcgen else ())
+        synchronous = max(a_tile, b_tile) if raw and not tcgen else b_tile
+        return shared_memory_end(sets * a_tile + synchronous, ready)
+
+    if meta.get("PIPELINE", "k_loop") != "k_loop":
+        return _block_fp8_grouped_store_smem(c, args, bm, rows, stages * (a_tile + b_tile))
+
+    if ws and (tma_a or tma_b):
+        indices = 4 * bm if gathered else 0
+        ready = (8 * stages, 8 * stages)
+        if raw:
+            # The pointer A ring is released at the cast, one stage before TMA B.
+            return shared_memory_end((stages - 1) * a_tile + stages * b_tile + indices, ready + (16, 16)) + 8
+        size = stages * (a_tile + b_tile) + indices
+        if tma_a and tma_b:
+            # A gathered TMA adds the row-index memdesc to the partition captures.
+            captures = 140 + 16 * gathered
+            return shared_memory_end(size + captures, ready + (16, 16)) + 4
+        return shared_memory_end(size, ready + (16, 16)) + 24
+
+    sets = stages - 1
+    if tcgen:
+        if raw:
+            return sets * (a_tile + b_tile) + 8
+        if ws:
+            return (stages + 1) * (a_tile + b_tile) + 24
+        ready = (8 * stages,) if tma_a or tma_b else ()
+        return shared_memory_end(stages * (a_tile + b_tile), ready + (16,))
+
+    ready = (8 * sets,) * (tma_a + tma_b)
+    converted = a_tile if raw else 0
+    return shared_memory_end(sets * (a_tile + b_tile) + converted, ready)
+
+
 def full_precision_grouped_smem(c, args) -> int:
     """Allocation of the grouped BF16/FP16 dot, including the persistent store."""
     if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
