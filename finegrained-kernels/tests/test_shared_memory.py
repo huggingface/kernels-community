@@ -890,12 +890,31 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled, use_
 def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(
     cuda_arch, weights, offset, zero_group, act_order, layout,
 ):
+    _assert_quantized_dgrad_shared(cuda_arch, weights, offset, layout, zero_group=zero_group, act_order=act_order)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90, 120, sm121))
+@pytest.mark.parametrize("weights,zero_dtype", (("int2", torch.uint8), ("int4", torch.uint8), ("int4", None)))
+@pytest.mark.parametrize("layout", ("dense", "scattered"))
+def test_dgrad_integer_dequantization_shared_matches_compiled_limit(cuda_arch, weights, zero_dtype, layout):
+    _assert_quantized_dgrad_shared(
+        cuda_arch, weights, False, layout, zero_group=128 if zero_dtype else None,
+        zero_dtype=zero_dtype, round_to_fp8=zero_dtype is None,
+    )
+
+
+def _assert_quantized_dgrad_shared(
+    cuda_arch, weights, offset, layout, *, zero_group=None, zero_dtype=torch.int32, act_order=False, round_to_fp8=False,
+):
     n, k = 1024, 2048
     experts = 1 if layout == "dense" else 4
     scale_args = {} if zero_group is None else {"group": zero_group}
     weight, scales, global_scale = WEIGHTS[weights]["make"](n, k, experts, **scale_args)
-    zeros = torch.zeros_like(scales, dtype=torch.int32) if zero_group is not None else None
+    zeros = torch.zeros_like(scales, dtype=zero_dtype) if zero_group is not None else None
     order_k = torch.arange(k, dtype=torch.int32).repeat(experts, 1) if act_order else None
+    if round_to_fp8:
+        global_scale = torch.ones(experts, dtype=torch.float32)
     dy = torch.zeros((16 if layout == "dense" else 256, n), dtype=torch.float16)
     if offset:
         dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)

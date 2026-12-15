@@ -521,8 +521,9 @@ def dgrad_mma_smem(c, args):
             if meta.get("WARP_SPEC"):
                 return None
             zeros = args.get("Bz")
-            direct_int = integer and args.get("BsGlobal") is None and (
-                zeros is None or zeros.dtype == torch.int32 and zeros.is_contiguous()
+            rounded_int = integer == 4 and zeros is None and args.get("Perm") is None
+            direct_int = integer and (args.get("BsGlobal") is None or rounded_int) and (
+                zeros is None or zeros.dtype in (torch.uint8, torch.int32) and zeros.is_contiguous()
             )
             if major == 9:
                 if meta.get("SWAP_AB") or meta.get("K_SLICES", 1) > 1 or args["SWIZZLED_SCALES"]:
