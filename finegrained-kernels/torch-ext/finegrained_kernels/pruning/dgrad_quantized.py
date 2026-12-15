@@ -208,36 +208,52 @@ def _fp4_descriptor_subtile_smem(c, args, rings, scale_tile, e4m3):
     return warp_shared_memory_end(rings + max(captures, exchange), state, queues)
 
 
-def hopper_float_dgrad_smem(c, args, wgmma):
-    """Operand staging for Hopper's register-decoded FP8 and FP4 dgrad dots."""
+def hopper_quantized_dgrad_smem(c, args, wgmma):
+    """Operand staging for Hopper's register-decoded weight dot."""
     meta = c.kwargs
     bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     stages, warps = c.num_stages, c.num_warps
     sets = stages - 1
     tma_a, tma_b = tma_operands(c)
-    cast = args["A"].dtype == torch.float16
-    fp4 = args["WEIGHT_VALUES_PER_BYTE"] > 1
-    a_tile, b_tile = 2 * bm * bn, bn * bk // (2 if fp4 else 1)
-    synchronous = args["A"].data_ptr() % 16 != 0 or not tma_a and a_tile < 128 * warps
+    integer = args["INT_BITS"]
+    fp4 = not integer and args["WEIGHT_VALUES_PER_BYTE"] > 1
+    fp32_scales = not integer and args["Bs"].dtype == torch.float32
+    cast = not integer and args["A"].dtype == torch.float16
+    offset = args["A"].data_ptr() % 16 != 0
+    newer = is_triton_greater_or_equal("3.9")
+    split = meta.get("SPLIT_K", 1) > 1
+    scale_tile = bn * max(1, bk // args["SCALE_GROUP_K"])
+    a_tile = 2 * bm * bn
+    b_values = bn * bk
+    b_tile = b_values * (integer or (4 if fp4 else 8)) // 8
+    synchronous = offset or not tma_a and a_tile < 128 * warps
     a_sets = 1 if synchronous else stages if wgmma and not cast else sets
     activation = a_sets * a_tile
-    decoded = 2 * bn * bk if fp4 or wgmma or not tma_b else 0
-    if synchronous and cast:
+    decoded = 2 * b_values
+    scales = 0
+    if integer:
+        if integer < 8 and not wgmma:
+            # The narrow integer unpack converts one warp-distributed panel.
+            per_warp = 2048 if bk == 16 * warps and bk <= 128 else 1024
+            decoded = min(decoded, per_warp * warps)
+    elif fp32_scales:
+        if tma_b and not wgmma:
+            decoded = 0
+        scales = 4 * scale_tile * sets
+    alias_activation = cast or newer and integer in (2, 4) and tma_b and not wgmma
+    if synchronous and alias_activation:
         activation, decoded = max(activation, decoded), 0
 
-    # FP4 scale exchange reuses space from the decoded or output tile.
-    scales = 0 if fp4 else 4 * bn * max(1, bk // args["SCALE_GROUP_K"]) * sets
     if wgmma or cast:
         ready = (8 * a_sets * tma_a, 8 * sets * tma_b)
     else:
         ready = (8 * sets * (tma_a or tma_b),)
-    loop = activation + sets * b_tile * tma_b + decoded + scales
+    loop = activation + sets * b_tile * bool(tma_b or integer) + decoded + scales
     loop = shared_memory_end(loop, (size for size in ready if size))
 
-    width = 4 if "STORE" in args or meta.get("SPLIT_K", 1) > 1 else args["C"].element_size()
+    width = 4 if "STORE" in args or split else args["C"].element_size()
     store = wgmma_store_smem(bm, bk, warps, width) if wgmma else mma_v2_store_smem(bm, bk, bk, warps, width)
     return max(loop, store)
-
 
 def quantized_dgrad_smem(c, args, tcgen):
     """Physical value rings, scale exchanges, and decode tiles in the dgrad loop."""

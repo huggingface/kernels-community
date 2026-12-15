@@ -18,7 +18,7 @@ import torch
 import triton
 
 from ..compat import is_nvidia, is_sm10x, is_triton_greater_or_equal
-from .dgrad_quantized import dgrad_mma_v2_quantized_smem, hopper_float_dgrad_smem, quantized_dgrad_smem
+from .dgrad_quantized import dgrad_mma_v2_quantized_smem, hopper_quantized_dgrad_smem, quantized_dgrad_smem
 from .shared import (
     UnsupportedSharedMemoryTarget,
     mma_v2_store_smem,
@@ -455,14 +455,18 @@ def dgrad_mma_smem(c, args):
             return dgrad_mma_v2_quantized_smem(c, args)
         if major in (9, 12) and b.is_contiguous():
             meta = c.kwargs
-            if integer or meta.get("WARP_SPEC"):
-                return None
-            if args["Bs"].dtype != torch.float32 and args["WEIGHT_VALUES_PER_BYTE"] == 1:
+            if meta.get("WARP_SPEC"):
                 return None
             if major == 9:
-                if meta.get("SWAP_AB") or meta.get("K_SLICES", 1) > 1:
+                if meta.get("SWAP_AB") or meta.get("K_SLICES", 1) > 1 or args["SWIZZLED_SCALES"]:
                     return None
-                return hopper_float_dgrad_smem(c, args, dgrad_wgmma(c))
+                if integer and any(args.get(name) is not None for name in ("Bz", "Perm", "BsGlobal")):
+                    return None
+                if not integer and args["WEIGHT_VALUES_PER_BYTE"] == 1 and args["Bs"].dtype != torch.float32:
+                    return None
+                return hopper_quantized_dgrad_smem(c, args, dgrad_wgmma(c))
+            if integer or args["Bs"].dtype != torch.float32 and args["WEIGHT_VALUES_PER_BYTE"] == 1:
+                return None
             return quantized_dgrad_smem(c, args, False)
         if not (is_sm10x() and b.is_contiguous()):
             raise UnsupportedSharedMemoryTarget

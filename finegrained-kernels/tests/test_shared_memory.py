@@ -794,7 +794,11 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled, use_
         "fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4",
     ))
     + tuple(
-        (90, weights, offset) for weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4") for offset in (False, True)
+        (90, weights, offset)
+        for weights in (
+            "fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4", "int2", "int4", "int8",
+        )
+        for offset in (False, True)
     )
     + tuple(
         pytest.param(arch, weights, offset, marks=requires_triton_39 if arch == 121 else ())
