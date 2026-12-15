@@ -48,6 +48,7 @@ from .shared import (
     shared_memory_end,
     sliced_mma_reduction_smem,
     SM10X_SCALED_MMA_MAX_N,
+    swizzled_scale_tma,
     tcgen05_accumulator_columns,
     tcgen05_dot,
     tma_operands,
@@ -609,6 +610,20 @@ def full_precision_2d_smem(c, args) -> int | None:
             return max(loop, reduction)
         if tma and ws and major == 12:
             return warp_mma_descriptor_smem(stages, a_tile + b_tile)
+        if ws and not (tma or swap) and major in (8, 12):
+            # These pointer loops lower to a single warp-MMA loop. A
+            # synchronous schedule can replace the prefetch rings.
+            gated = args.get("GATE")
+            synchronous = (
+                a_aligned and b_aligned if major == 12 else warps == 4 and not gated
+            )
+            depth = 1 if synchronous else sets
+            loop = (depth if a_aligned else 1) * a_tile + (depth if b_aligned else 1) * b_tile
+            cols = rows if gated and args.get("ACT_FN") is None else bn
+            store = mma_v2_store_smem(bm, rows, cols, warps, args["C"].element_size())
+            if args.get("PreAct") is not None:
+                store = max(store, mma_v2_store_smem(bm, rows, rows, warps, args["PreAct"].element_size()))
+            return max(loop, store)
         if ws and not (major == 8 and tma and not swap):
             return None
         wgmma = major == 9 and (rows if swap else bm) >= 64 and warps >= 4 and (not swap or bm >= 8)
@@ -1381,7 +1396,8 @@ def mx_dynamic_2d_smem(c, args) -> int:
         b_set += rows * bk // 2  # a mixed FP8 x FP4 tcgen05 MMA (kind::f8f6f4) reads FP4 padded to a byte per value
 
     matched_mx_operands = fp4_acts == (b.dtype in FP4_STORAGE)
-    if (not ws and tma_a and tma_b and warps in (4, 8) and 16 <= bm <= 128
+    raw_warp_mma_ws = raw and bm < 64 and is_triton_greater_or_equal("3.9")
+    if ((not ws or raw_warp_mma_ws) and tma_a and tma_b and warps in (4, 8) and 16 <= bm <= 128
             and (args["Bs"].dtype == torch.uint8 or native) and bk >= 128 and matched_mx_operands):
         if raw:
             return _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, a_set + b_set, fp4_acts)
@@ -1427,10 +1443,21 @@ def _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, operands, fp4):
     older_lowering = not is_triton_greater_or_equal("3.9")
     narrow_scales = rows == 32 and bk == 128 and sb == 4 and warps == 8
     b_scale = rows * sb
-    scale_tma = args.get("SWIZZLED_SCALES") and rows % 128 == 0 and sb >= 4 and sb % 4 == 0
+    scale_tma = args.get("SWIZZLED_SCALES") and swizzled_scale_tma(rows, sb)
     scales_stream = scale_tma or affine_scales_stream(args["Bs"], rows, sb, warps) or (
         narrow_scales and (fp4 or not older_lowering or bm >= 128) and args["Bs"].stride(-2) % 16 == 0
     )
+    if c.kwargs["WARP_SPEC"]:
+        # Narrow warp MMA stages raw inputs with independent ready and empty
+        # queues. The quantized activation reuses the descriptor captures.
+        stages = c.num_stages
+        scale_sets = stages if scale_tma else sets * scales_stream
+        captures = 208 if scale_tma else 132
+        a_copy = max(256, bm * sb) if not fp4 and rows == 32 and bm == 8 * warps else bm * (bk // 2 if fp4 else bk)
+        rings = stages * operands + scale_sets * b_scale
+        queues = (8 * stages,) * (6 if scale_tma else 4)
+        return shared_memory_end(rings + max(captures, a_copy), queues) + 4
+
     size = sets * (operands + scales_stream * b_scale)
     transfer = (8 * sets,) * (3 if scale_tma else 2)
 

@@ -995,6 +995,11 @@ def persistent_store_smem(loop_bytes, store_bytes, transfer_barriers):
     return max(shared_memory_end(loop_bytes, transfer_barriers), store_bytes) + 4
 
 
+def swizzled_scale_tma(rows, groups):
+    """The descriptor holds complete 128-row blocks and four-group bands."""
+    return rows % 128 == 0 and groups >= 4 and groups % 4 == 0
+
+
 def affine_scales_stream(scales, rows: int, k_bytes: int, warps: int) -> bool:
     """Whether a row-major (affine) scale tile of ``rows x k_bytes`` is pipelined with its operand: the loads are
     asynchronous copies only when the row stride is specialized divisible by 16 and each thread moves >= 4 bytes."""

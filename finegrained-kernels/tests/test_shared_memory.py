@@ -492,7 +492,11 @@ def test_mx_dense_shared_matches_compiled_limit(weights, quantization, swizzled)
         assert width == {512}
     configs = [
         c for c in candidates
-        if not c.kwargs["WARP_SPEC"] and c.kwargs["COMPUTE_MODE"] == "dot_scaled"
+        if c.kwargs["COMPUTE_MODE"] == "dot_scaled"
+        and (
+            not c.kwargs["WARP_SPEC"]
+            or quantization == "inline_quant" and c.kwargs["BLOCK_SIZE_M"] < 64
+        )
         and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
         and c.kwargs["BLOCK_SIZE_M"] in (32, 64, 128) and c.kwargs["BLOCK_SIZE_N"] in (32, 128)
         and c.kwargs["BLOCK_SIZE_K"] in (128, 256, 512) and c.num_warps in (4, 8) and c.num_stages in (2, 6)
@@ -979,6 +983,8 @@ def test_full_precision_batched_shared_matches_compiled_limit(weights, dtype, ga
         ("bf16", torch.bfloat16, 1, False, False, "aligned"),
         ("bf16", torch.bfloat16, 128, False, False, "aligned"),
         ("fp16", torch.float16, 64, True, False, "aligned"),
+        ("bf16", torch.bfloat16, 128, False, False, "offset_b"),
+        ("bf16", torch.bfloat16, 128, False, False, "transposed"),
         ("fp16", torch.float16, 97, False, False, "offset_a"),
         ("bf16", torch.bfloat16, 8, True, True, "offset_b"),
         ("fp16", torch.float16, 64, True, False, "transposed"),
@@ -1014,9 +1020,8 @@ def test_full_precision_2d_shared_matches_compiled_limit(weights, dtype, m, gate
             c for c in configs
             if (
                 not c.kwargs["WARP_SPEC"]
-                or all(shared.tma_operands(c)) and (
-                    cuda_arch in (120, 121) or cuda_arch in (80, 89) and not c.kwargs["SWAP_AB"]
-                )
+                or cuda_arch in (80, 89, 120, 121) and not c.kwargs["SWAP_AB"]
+                or cuda_arch in (120, 121) and all(shared.tma_operands(c))
             )
             and (
                 c.kwargs.get("K_SLICES", 1) == 1
