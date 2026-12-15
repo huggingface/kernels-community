@@ -177,6 +177,8 @@ from .pruning.dense import (
     block_dynamic_2d_warp_spec_pruner,
     block_dynamic_mma_width_pruner,
     block_m_cap_pruner,
+    block_static_2d_smem,
+    block_static_2d_tmem,
     descriptor_needs_prequant_pruner,
     fp4_act_gate_warp_spec_pruner,
     fp4_activation_unpack_pruner,
@@ -853,7 +855,7 @@ def w8a8_tensor_dynamic_fp8_matmul_kernel(
             descriptor_needs_prequant_pruner(),
             matched_memory_modes_pruner(),
             descriptor_support_pruner(),
-            smem_pruner("block_k"),
+            exact_memory_pruner(block_static_2d_smem, block_static_2d_tmem, fallback=smem_pruner("block_k")),
         )
     },
 )

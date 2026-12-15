@@ -924,6 +924,84 @@ def tensor_2d_smem(c, args) -> int:
     return max(staged, store_scratch) + worker_bytes
 
 
+def block_static_2d_smem(c, args) -> int:
+    """Operand rings, column-scale exchange, and pipeline barriers for the static FP8 dot."""
+    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+        raise UnsupportedSharedMemoryTarget
+
+    meta = c.kwargs
+    bm, bn, bk = meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_N"], args["block_k"]
+    rows = weight_rows(args, bn)
+    warps, stages = c.num_warps, c.num_stages
+    ws = meta.get("WARP_SPEC")
+    tcgen = tcgen05_dot(bm, warps)
+    tma_a, tma_b = tma_operands(c)
+    a_tile, b_tile = bm * bk * args["A"].element_size(), rows * bk
+    raw = args["A"].element_size() > 1
+    streams_a = tma_a or _tensor_2d_streams_activation(args)
+    streams_b = tma_b or _tensor_2d_streams_weight(args)
+
+    sets = stages - 1
+    if not (streams_a and streams_b):
+        # A synchronous transfer uses one slot. Warp MMA can reuse it for
+        # the activation conversion, while tcgen05 keeps its operand live.
+        done = 8 if tcgen else 0
+        if streams_a:
+            return sets * a_tile + (max(a_tile, b_tile) if raw and not tcgen else b_tile + done)
+        if streams_b:
+            return a_tile + sets * b_tile + (done if not raw else 0)
+        if tcgen and not raw:
+            return a_tile + b_tile + done
+        return max(a_tile, b_tile + done)
+
+    threads = 32 * warps
+    if tcgen:
+        # The TMEM load distributes columns over warpgroups and, for a 64-row
+        # accumulator, over two half warps. The remaining column bits stay in registers.
+        scale_span = threads * (warps // 4) * (2 if bm == 64 else 1)
+    else:
+        scale_span = 128 * warps
+    scale_scratch = 4 * min(rows, scale_span) if rows >= threads else 0
+
+    if raw:
+        # The scale exchange shares the decoded A slot or the synchronous MMA's done slot.
+        return sets * (a_tile + b_tile) + max(8 if tcgen else a_tile, scale_scratch)
+
+    if ws and tma_a and tma_b:
+        # Two operand ready/empty arrays, or a double-buffered MMA in place of the empty arrays.
+        ready = (8 * stages, 8 * stages, 16, 16) if tcgen else (8 * stages,) * 4
+        captures = 140 if tcgen else 132
+        return shared_memory_end(stages * (a_tile + b_tile) + max(scale_scratch, captures), ready) + 4
+
+    if tcgen:
+        sets = stages + int(bool(ws))
+        done = 24 if ws else 16
+        ready = (8 * sets,) if tma_a and tma_b else ()
+        return shared_memory_end(sets * (a_tile + b_tile) + scale_scratch, (*ready, done))
+
+    ready = (8 * sets,) * (tma_a + tma_b)
+    if not tma_a and a_tile < 4 * threads:
+        return sets * b_tile + max(a_tile, scale_scratch)
+    return shared_memory_end(sets * (a_tile + b_tile) + scale_scratch, ready)
+
+
+def block_static_2d_tmem(c, args) -> int:
+    """Tensor-memory columns reserved for the static FP8 dot."""
+    bm = c.kwargs["BLOCK_SIZE_M"]
+    if not tcgen05_dot(bm, c.num_warps):
+        return 0
+    rows = weight_rows(args, c.kwargs["BLOCK_SIZE_N"])
+    tma_a, tma_b = tma_operands(c)
+    pipelined = (tma_a or _tensor_2d_streams_activation(args)) and (tma_b or _tensor_2d_streams_weight(args))
+    columns = min(rows, 256) if bm == 64 or not pipelined else rows
+    if args["A"].element_size() > 1:
+        # The register cast supplies a TMEM activation operand. At the
+        # 512-column accumulator it needs an additional 64 columns on B200,
+        # measured on stock Triton 3.8 and 3.9.
+        return 576 if columns == 512 else 2 * columns
+    return columns * (2 if pipelined and c.kwargs.get("WARP_SPEC") else 1)
+
+
 def block_dynamic_2d_smem(c, args) -> int:
     """Shared allocations for the block-scaled FP8 dot."""
     if not is_sm10x():

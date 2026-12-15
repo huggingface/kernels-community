@@ -758,6 +758,34 @@ def test_block_fp8_persistent_shared_matches_compiled_limit(epilogue):
 
 @pytest.mark.skipif(
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="dense static block FP8 allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("path", ("inline_quant", "offline_quant"))
+@pytest.mark.parametrize("weights,gate", (("fp8_128x128", False), ("fp8_128x128_ue8m0", True)))
+def test_block_fp8_static_2d_shared_matches_compiled_limit(path, weights, gate):
+    problem = Problem(weights=weights, static=True, gate=gate, bias=gate, N=2048, K=2048, S=256)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.matmul.w8a8_block_static_fp8_matmul_kernel
+    with patch.object(internals.matmul.w8a8_block_static_fp8_matmul.paths, "forced", path):
+        launch = capture_launch(kernel, _op, problem, "matmul", a, ids, b, scales, global_scale)
+    assert_compiled_shared_limit(kernel, launch, dense.block_static_2d_smem)
+    if gate and path == "inline_quant":
+        with patch.object(shared, "TMEM_COLUMNS", float("inf")):
+            configs = configs_without_shared_memory_pruning(kernel, launch)
+        config = next(
+            c for c in configs
+            if c.kwargs["BLOCK_SIZE_M"] == 128 and c.kwargs["BLOCK_SIZE_N"] == 256
+            and (c.num_warps, c.num_stages) == (4, 2)
+        )
+        compiled = compile_config(kernel, config, launch)
+        assert compiled.metadata.shared <= shared.sm_shared_memory_limit()
+        assert dense.block_static_2d_tmem(config, launch) == compiled.metadata.tmem_size > shared.TMEM_COLUMNS
+        assert repr(config) not in {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+
+
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
     reason="FP8 weight-only allocation model requires Triton 3.8+ on sm_10x",
 )
 @pytest.mark.parametrize("weights", ("fp8_tensor", "fp8_128x128"))

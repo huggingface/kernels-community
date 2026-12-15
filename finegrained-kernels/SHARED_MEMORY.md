@@ -56,6 +56,9 @@ alongside the byte check. [Allocation tests](tests/test_shared_memory.py)
   relative to the live buffers. The epilogue can reuse storage from the main loop. Count simultaneous live
   regions and alignment, using a maximum for regions that reuse the same space. Include the physical store
   width for FP32 raw gate output and packed output formats.
+- **Tensor memory.** On Blackwell, also inspect the `ttng.tmem_alloc` operations and `metadata.tmem_size`.
+  A warp-specialized FP8 dot can double-buffer its accumulator. An inline activation cast can live in tensor
+  memory alongside that accumulator. Test both limits when the kernel uses both memory spaces.
 
 Put the formula alongside the owning kernel family and reuse existing allocation helpers where the physical
 layouts agree. Derive the terms from the allocation shape and placement. Keep a short comment citing the
