@@ -500,10 +500,14 @@ def test_mx_dense_affine_shared_matches_compiled_limit(weights, quantization):
 
 @pytest.mark.slow
 @requires_triton_38
-@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))
+@pytest.mark.parametrize(
+    "weights,dtype,compute_mode",
+    tuple((weight, dtype, "dot") for weight in ("mxfp4", "mxfp8", "nvfp4")
+          for dtype in (torch.bfloat16, torch.float16, torch.float32))
+    + tuple((weight, torch.bfloat16, "dot_scaled") for weight in ("mxfp4", "mxfp8")),
+)
 @pytest.mark.parametrize("gate", (False, True))
-@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16, torch.float32))
-def test_mx_weight_only_2d_shared_matches_compiled_limit(weights, gate, dtype):
+def test_mx_weight_only_2d_shared_matches_compiled_limit(weights, gate, dtype, compute_mode):
     problem = Problem(
         weights=weights, activation_format="bf16", gate=gate, S=256, N=2048, K=2048, dtype=dtype,
     )
@@ -514,10 +518,11 @@ def test_mx_weight_only_2d_shared_matches_compiled_limit(weights, gate, dtype):
         kernel, internals.matmul.mx_weight_only_matmul_2d, a, b[0], scales[0],
         output_dtype=dtype, gate=gate, b_global_scale=global_scale[:1] if global_scale is not None else None,
     )
-    configs = [
-        c for c in configs_without_shared_memory_pruning(kernel, launch)
-        if c.kwargs["COMPUTE_MODE"] == "dot" and not c.kwargs["WARP_SPEC"] and not c.kwargs["SWAP_AB"]
-    ]
+    with patch.object(shared, "TMEM_COLUMNS", float("inf")):
+        configs = [
+            c for c in configs_without_shared_memory_pruning(kernel, launch)
+            if c.kwargs["COMPUTE_MODE"] == compute_mode and not c.kwargs["WARP_SPEC"] and not c.kwargs["SWAP_AB"]
+        ]
     assert_compiled_shared_limit(
         kernel, launch, dense.mx_weight_only_2d_smem, configs=configs, tensor_memory=dense.mx_weight_only_2d_tmem,
     )

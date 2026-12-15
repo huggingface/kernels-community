@@ -1361,12 +1361,52 @@ def _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, operands, fp4):
     return shared_memory_end(size + staged_a, transfer)
 
 
+def _mx_weight_only_scaled_smem(c, args, bm, rows, bk):
+    """Value and scale refills for the dense MX weight-only scaled dot."""
+    stages, warps = c.num_stages - 1, c.num_warps
+    tma_a, tma_b = tma_operands(c)
+    tc = tcgen05_dot(rows, warps)
+    fp4 = args["B"].dtype in FP4_STORAGE
+    newer = is_triton_greater_or_equal("3.9")
+    scale_cols = bk // args["SCALE_GROUP_K"]
+    scale_tile = rows * scale_cols
+    scale_ring = affine_scales_stream(args["Bs"], rows, scale_cols, warps)
+    rings = stages * (bm * bk * args["A"].element_size() + rows * k_bytes(args["B"], bk))
+
+    if tc:
+        if scale_ring:
+            rings += stages * scale_tile
+        conversion = 2 * scale_tile if not scale_ring or newer and rows == 64 else 0
+        if not newer and rows == 64:
+            if bk == 128 and warps == 4:
+                conversion = 0  # The narrow exponent layout stays in registers.
+            elif not fp4 and bm >= 128 and warps == 8 and bk == 256:
+                conversion = scale_tile  # The wider activation retains one scale-layout repetition.
+        ready = 8 * stages * (tma_a or tma_b)
+        size = shared_memory_end(rings + conversion, (ready,))
+        if not conversion:
+            if not newer or rows >= 128:
+                size = shared_memory_end(size, (8,))
+            else:
+                size += 8  # The two completion barriers share one aligned slot.
+    else:
+        if not newer and not fp4 and warps >= 8 and bk == 128 and rows <= 64:
+            scale_tile = 0
+        size = shared_memory_end(
+            rings + scale_tile * (stages if scale_ring else 1), (8 * stages,) * (tma_a + tma_b),
+        )
+    if not newer and fp4 and args.get("GATE") and warps >= 8:
+        # A gated FP4 store on 3.8 can exchange both FP32 output halves.
+        size = max(size, 4 * bm * min(rows, 128))
+    return size
+
+
 def mx_weight_only_2d_smem(c, args):
     """Operand rings and scale exchange for dense register-decoded MX weights."""
     if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
         raise UnsupportedSharedMemoryTarget
     meta = c.kwargs
-    if meta.get("WARP_SPEC") or meta["COMPUTE_MODE"] != "dot" or meta.get("SWAP_AB"):
+    if meta.get("WARP_SPEC") or meta.get("SWAP_AB"):
         return None
     a, b, scales = args["A"], args["B"], args["Bs"]
     if any(not tensor.is_contiguous() or tensor.data_ptr() % 16 for tensor in (a, b, scales)):
@@ -1374,6 +1414,10 @@ def mx_weight_only_2d_smem(c, args):
 
     bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     rows = weight_rows(args, bn)
+    if meta["COMPUTE_MODE"] == "dot_scaled":
+        return _mx_weight_only_scaled_smem(c, args, bm, rows, bk)
+    if meta["COMPUTE_MODE"] != "dot":
+        return None
     sets, warps = c.num_stages - 1, c.num_warps
     tcgen = tcgen05_dot(bm, warps)
     tma_a, tma_b = tma_operands(c)
@@ -1424,10 +1468,18 @@ def mx_weight_only_2d_smem(c, args):
 
 
 def mx_weight_only_2d_tmem(c, args):
-    """Tensor-memory columns of the unswapped plain-dot accumulator."""
+    """Tensor-memory columns for the unswapped dense MX dot."""
     meta = c.kwargs
     bm = meta["BLOCK_SIZE_M"]
-    if meta.get("SWAP_AB") or meta["COMPUTE_MODE"] != "dot" or not tcgen05_dot(bm, c.num_warps):
+    rows = weight_rows(args, meta["BLOCK_SIZE_N"])
+    if meta.get("SWAP_AB"):
         return 0
-    columns = weight_rows(args, meta["BLOCK_SIZE_N"])
-    return tcgen05_accumulator_columns(bm, columns)
+    if meta["COMPUTE_MODE"] == "dot_scaled" and not meta.get("WARP_SPEC") and tcgen05_dot(rows, c.num_warps):
+        # The transposed accumulator and decoded BF16 weight overlap in time.
+        # The weight holds two BF16 values per column beside the FP32 accumulator.
+        columns = triton.cdiv(rows, 128) * (bm + meta["BLOCK_SIZE_K"] // 2)
+        # The allocator reports the next supported allocation size, up to Rubin's 576-column limit.
+        return max(32, triton.next_power_of_2(columns)) if columns <= 512 else max(columns, 576)
+    if meta["COMPUTE_MODE"] == "dot" and tcgen05_dot(bm, c.num_warps):
+        return tcgen05_accumulator_columns(bm, rows)
+    return 0
