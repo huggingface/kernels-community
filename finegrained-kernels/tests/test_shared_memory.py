@@ -594,8 +594,15 @@ def test_dgrad_batched_shared_matches_compiled_kernel(weights, permute):
 
 
 @pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.7")),
-    reason="batched full-precision allocation model requires Triton 3.7+ on sm_10x",
+    not (
+        shared.is_sm10x() and shared.is_triton_greater_or_equal("3.7")
+        or (
+            shared.is_nvidia()
+            and torch.cuda.get_device_capability()[0] in (8, 9, 12)
+            and shared.is_triton_greater_or_equal("3.8")
+        )
+    ),
+    reason="batched full-precision allocation model requires a supported CUDA target and Triton release",
 )
 @pytest.mark.parametrize("weights, dtype", (("bf16", torch.bfloat16), ("fp16", torch.float16)))
 @pytest.mark.parametrize("gate", (False, True))

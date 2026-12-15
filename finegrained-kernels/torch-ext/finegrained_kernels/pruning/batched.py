@@ -323,7 +323,10 @@ def tensor_batched_smem(c, args) -> int:
 
 def full_precision_batched_smem(c, args) -> int:
     """Value rings and the synchronous token conversion of a batched BF16/FP16 dot."""
-    if not is_sm10x():
+    if not is_nvidia():
+        raise UnsupportedSharedMemoryTarget
+    major, _ = torch.cuda.get_device_capability()
+    if major != 10 and not (major in (8, 9, 12) and is_triton_greater_or_equal("3.8")):
         raise UnsupportedSharedMemoryTarget
 
     k = c.kwargs
@@ -334,7 +337,19 @@ def full_precision_batched_smem(c, args) -> int:
     stream_a = a.data_ptr() % 16 == 0
     stream_b = tma_b or b.data_ptr() % 16 == 0
     a_tile = bm * bk * a.element_size()
+    rows = weight_rows(args, bn)
+    b_tile = rows * bk * b.element_size()
     a_sets = token_row_stages(a_tile, warps, c.num_stages) if stream_a else 0
+
+    if tma_b and major < 9:
+        # Descriptor emulation loads B synchronously. The swapped dot
+        # stages the whole tile and reuses it for a synchronous token exchange.
+        if k.get("SWAP_AB"):
+            return b_tile + a_sets * a_tile
+        # With a wide K axis the layout exchange batches up to eight rows
+        # and 32 columns per warp. Narrow K tiles use the full weight tile.
+        b_exchange = b_tile if 2 * bk <= 32 * warps else min(rows, 8 * warps) * min(bk, 32 * warps) * b.element_size()
+        return b_exchange + (a_sets or 1) * a_tile
 
     # Triton 3.8+ exchanges a single swapped token across at most four warps.
     exchanging_warps = min(warps, 4) if bm == 1 and is_triton_greater_or_equal("3.8") else warps
