@@ -402,6 +402,37 @@ def _hopper_sliced_smem(c, args):
     return max(loop, reduction, store)
 
 
+def _hopper_narrow_warp_mma_smem(c, args):
+    """Buffers in the warp-MMA loop left by the Hopper specialization pass."""
+    meta = c.kwargs
+    bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    warps, stages = c.num_warps, c.num_stages
+    subtiles = meta.get("N_SUBTILES", 1)
+    tma_a, tma_b = tma_operands(c)
+    a, b = 2 * bm * bn // subtiles, 2 * bn * bk // subtiles
+    cast_a = args["A"].dtype == torch.float16
+    cast_b = args["B"].dtype == torch.float16
+    width = 4 if "STORE" in args or meta.get("SPLIT_K", 1) > 1 else args["C"].element_size()
+    store = mma_v2_store_smem(bm, bk, bk, warps, width, chained=subtiles > 1)
+
+    if warps == 4:
+        # The loop stays synchronous. Descriptors and register casts can reuse
+        # the staging slot after the operand has moved into registers.
+        a_or_b = tma_a or cast_a or tma_b and cast_b
+        loop = max(a + 8 * tma_a, b + 8 * tma_b) if a_or_b else a + b
+        return max(loop, store)
+
+    sets = stages - 1
+    # Separate rings stay live for both subtiles. A synchronous activation
+    # reuses one slot, as does a pointer-fed weight.
+    stream_a = tma_a or args["A"].data_ptr() % 16 == 0 and a >= 128 * warps
+    a_live = sets * subtiles * a if stream_a else a
+    b_live = sets * subtiles * b if tma_b else b
+    live = max(a_live, b_live) if cast_a and not (tma_b or stream_a) else a_live + b_live
+    queues = (8 * sets,) * (subtiles * (tma_b + (tma_a and cast_a)))
+    return max(_aligned_buffers(live, *queues), store)
+
+
 def dgrad_mma_smem(c, args):
     """Shared allocation of the dense and grouped dgrad loops."""
     a, b = args["A"], args["B"]
@@ -436,29 +467,29 @@ def dgrad_mma_smem(c, args):
         if not (is_sm10x() and b.is_contiguous()):
             raise UnsupportedSharedMemoryTarget
         tcgen = dgrad_tcgen05(c)
-        if c.kwargs.get("WARP_SPEC"):
-            descriptors = tma_operands(c)
-            aligned = a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
-            single_descriptor = aligned and (descriptors[1] or not args["INT_BITS"])
-            subtiles = c.kwargs.get("N_SUBTILES", 1)
-            fp4_subtiles = (
-                subtiles > 1 and all(descriptors) and args["WEIGHT_VALUES_PER_BYTE"] > 1
-                and not args["INT_BITS"] and not args["SWIZZLED_SCALES"]
-            )
-            separate_queues = (
-                descriptors[1] and args["Bs"].dtype == torch.float32 and not args["INT_BITS"]
-                or fp4_subtiles
-            )
-            modeled_workers = all(descriptors) or single_descriptor
-            if any(descriptors) and not (
-                tcgen and modeled_workers and (subtiles == 1 or separate_queues) and a.dtype == torch.bfloat16
-                and all(args.get(name) is None for name in ("BsGlobal", "Bz", "Perm"))
-            ):
+        meta = c.kwargs
+        subtiles = meta.get("N_SUBTILES", 1)
+        descriptors = tma_operands(c)
+        fp4_subtiles = (
+            subtiles > 1 and all(descriptors) and args["WEIGHT_VALUES_PER_BYTE"] > 1
+            and not integer and not args["SWIZZLED_SCALES"]
+        )
+        if subtiles > 1 or meta.get("WARP_SPEC") and any(descriptors):
+            if not tcgen or a.dtype != torch.bfloat16:
                 return None
-        if c.kwargs.get("N_SUBTILES", 1) > 1:
-            aligned = a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
-            if not (tcgen and aligned and a.dtype == torch.bfloat16 and args.get("BsGlobal") is None):
+            # FP4 applies the second-level scale after the accumulator leaves the loop.
+            if args.get("BsGlobal") is not None and not fp4_subtiles:
                 return None
+            aligned = a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
+            if subtiles > 1 and not aligned:
+                return None
+            if any(descriptors):
+                separate_queues = fp4_subtiles or descriptors[1] and args["Bs"].dtype == torch.float32 and not integer
+                supported_workers = all(descriptors) or aligned and (descriptors[1] or not integer)
+                if not supported_workers or subtiles > 1 and not separate_queues:
+                    return None
+                if args.get("Bz") is not None or args.get("Perm") is not None:
+                    return None
         return quantized_dgrad_smem(c, args, tcgen)
     if b.dtype not in (torch.bfloat16, torch.float16):
         raise UnsupportedSharedMemoryTarget
@@ -467,9 +498,11 @@ def dgrad_mma_smem(c, args):
         if dgrad_wgmma(c):
             return _hopper_wgmma_smem(c, args)
         k = c.kwargs
-        if k.get("N_SUBTILES", 1) > 1:
-            return None
-        if k.get("WARP_SPEC") and ("STORE" not in args or c.num_warps == 4):
+        subtiles = k.get("N_SUBTILES", 1)
+        if k.get("WARP_SPEC") and not k.get("SWAP_AB") and k["BLOCK_SIZE_M"] < 64:
+            if c.num_warps == 4 or subtiles > 1:
+                return _hopper_narrow_warp_mma_smem(c, args)
+        if subtiles > 1 or k.get("WARP_SPEC") and (k.get("SWAP_AB") or c.num_warps == 4):
             return None
         if k.get("K_SLICES", 1) > 1:
             return _hopper_sliced_smem(c, args)

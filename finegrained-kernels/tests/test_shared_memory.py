@@ -641,6 +641,11 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
         configs = configs_without_shared_memory_pruning(kernel, launch)
     kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
     if cuda_arch == 90:
+        narrow_subtiles = [
+            c for c in configs if c.kwargs.get("N_SUBTILES", 1) > 1
+            and c.kwargs["BLOCK_SIZE_M"] < 64 and c.kwargs.get("WARP_SPEC") and not c.kwargs.get("SWAP_AB")
+        ]
+        assert all(dgrad.dgrad_mma_smem(c, launch) is not None for c in narrow_subtiles)
         configs = [config for config in configs if dgrad.dgrad_mma_smem(config, launch) is not None]
     assert configs
     mma_path = dgrad.dgrad_wgmma if cuda_arch == 90 else dgrad.dgrad_tcgen05
