@@ -545,6 +545,9 @@ def dgrad_mma_smem(c, args):
             subtiles > 1 and all(descriptors) and args["WEIGHT_VALUES_PER_BYTE"] > 1
             and not integer and not args["SWIZZLED_SCALES"]
         )
+        integer_subtiles = (
+            subtiles > 1 and all(descriptors) and integer in (2, 4) and not is_triton_greater_or_equal("3.9")
+        )
         if subtiles > 1 or meta.get("WARP_SPEC") and any(descriptors):
             if not tcgen or a.dtype != torch.bfloat16:
                 return None
@@ -555,7 +558,10 @@ def dgrad_mma_smem(c, args):
             if subtiles > 1 and not aligned:
                 return None
             if any(descriptors):
-                separate_queues = fp4_subtiles or descriptors[1] and args["Bs"].dtype == torch.float32 and not integer
+                separate_queues = (
+                    fp4_subtiles or integer_subtiles
+                    or descriptors[1] and args["Bs"].dtype == torch.float32 and not integer
+                )
                 supported_workers = all(descriptors) or aligned and (descriptors[1] or not integer)
                 if not supported_workers or subtiles > 1 and not separate_queues:
                     return None

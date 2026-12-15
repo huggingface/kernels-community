@@ -106,6 +106,24 @@ def _descriptor_subtile_captures(args, newer):
     return 448 + (8 if gathered else 4 * grouped)
 
 
+def _descriptor_subtile_workers(c, newer):
+    bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    decode = bn * bk // 4  # One BF16 weight subtile.
+    if newer:
+        return warp_partition_warps(c.num_warps, (decode, 0, 0), (1, 1, 2))
+    return warp_partition_warps(c.num_warps, (decode, bm * bk, 0, 0), (1, 4, 1, 2))
+
+
+def _integer_descriptor_subtile_smem(c, args, rings):
+    """Two simultaneously live INT2/4 decode exchanges in Triton 3.8."""
+    bm = c.kwargs["BLOCK_SIZE_M"]
+    indices = 4 * bm if args.get("ScatterIdx") is not None else 0
+    workers = _descriptor_subtile_workers(c, False)
+    state = 4 * triton.cdiv(sum(workers), 4)
+    exchange = 2 * 1024 * c.num_warps
+    return warp_shared_memory_end(rings + indices + exchange, state, _descriptor_subtile_queues(c.num_stages, False))
+
+
 def _fp8_descriptor_subtile_smem(c, args, rings, scale_bytes, values):
     """Two-subtile FP8 decode with one producer queue per operand and subtile."""
     stages, warps = c.num_stages, c.num_warps
@@ -205,18 +223,14 @@ def _fp4_subtile_scale_exchange(scale_tile, decode_warps, warps, e4m3, newer):
 
 def _fp4_descriptor_subtile_smem(c, args, rings, scale_tile, e4m3):
     """Decode partitions for two affine FP4 subtiles fed by TMA."""
-    bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    bm = c.kwargs["BLOCK_SIZE_M"]
     stages, warps = c.num_stages, c.num_warps
     gathered = args.get("ScatterIdx") is not None
     rings += 4 * bm * gathered
-    decode = bn * bk // 4  # One BF16 weight subtile.
     newer = is_triton_greater_or_equal("3.9")
     queues = _descriptor_subtile_queues(stages, newer)
     captures = _descriptor_subtile_captures(args, newer)
-    if newer:
-        workers = warp_partition_warps(warps, (decode, 0, 0), (1, 1, 2))
-    else:
-        workers = warp_partition_warps(warps, (decode, bm * bk, 0, 0), (1, 4, 1, 2))
+    workers = _descriptor_subtile_workers(c, newer)
     exchange = _fp4_subtile_scale_exchange(scale_tile, workers[0], warps, e4m3, newer)
     state = 4 * triton.cdiv(sum(workers), 4)
     return warp_shared_memory_end(rings + max(captures, exchange), state, queues)
@@ -377,6 +391,9 @@ def quantized_dgrad_smem(c, args, tcgen):
     scale = 4 * full_scale * sets if fp32_scales else 0
     subtiles = m.get("N_SUBTILES", 1)
     if subtiles > 1:
+        if integer in (2, 4) and tma_a and tma_b and not newer:
+            rings = stages * (a_tile + packed) + decoded
+            return _integer_descriptor_subtile_smem(c, args, rings)
         if fp4 and not args["SWIZZLED_SCALES"] and tma_a and tma_b:
             rings = stages * (a_tile + packed) + decoded
             return _fp4_descriptor_subtile_smem(c, args, rings, full_scale, e4m3_scales)
