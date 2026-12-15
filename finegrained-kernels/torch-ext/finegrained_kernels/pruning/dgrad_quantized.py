@@ -4,6 +4,7 @@ import torch
 import triton
 
 from ..compat import is_triton_greater_or_equal
+from .layout import mma_v2_output_scratch
 from .shared import (
     mma_v2_store_smem,
     shared_memory_end,
@@ -359,6 +360,14 @@ def sm12_quantized_mma_smem(c, args):
         activation, exchange = max(activation, exchange), 0
     queues = (8 * sets,) * (tma_a + tma_b if cast else int(tma_a or tma_b))
     loop = shared_memory_end(activation + weights + exchange, queues)
+    if integer and args.get("Perm") is not None:
+        width = args["C"].element_size()
+        store = mma_v2_output_scratch(bm, bk, warps, width, vector=1, matrix_store=True)
+        if split:
+            vector = min(4, bm * bk // (32 * warps))
+            store = max(store, mma_v2_output_scratch(bm, bk, warps, 4, vector=vector, matrix_store=True))
+        # The column-index exchange and the accumulator exchange have disjoint lifetimes.
+        return max(loop, store, 4 * bk)
     width = 4 if "STORE" in args or split else args["C"].element_size()
     return max(loop, mma_v2_store_smem(bm, bk, bk, warps, width))
 

@@ -531,7 +531,7 @@ def dgrad_mma_smem(c, args):
                 and args["Bs"].dtype == torch.uint8 and not args["SWIZZLED_SCALES"]
             )
             zeros = args.get("Bz")
-            direct_int = integer and args.get("BsGlobal") is None and args.get("Perm") is None and (
+            direct_int = integer and args.get("BsGlobal") is None and (
                 zeros is None or zeros.dtype == torch.int32 and zeros.is_contiguous()
             )
             if (exponent_fp8 or direct_int) and not meta.get("SWAP_AB") and meta.get("K_SLICES", 1) == 1:

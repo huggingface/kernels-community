@@ -101,6 +101,13 @@ the compiler, use the allocation offsets to identify which buffers the allocator
 Look for a reusable rule such as a barrier array's starting alignment. A byte delta from one configuration
 gives a regression case. Derive the change in the rule before applying it to neighbors.
 
+For a warp-MMA layout exchange, record the register, lane, and warp bits in both layouts. The same tile can
+need different amounts of shared memory when act order changes the output from a vector store to an indexed
+store. `mma_v2_output_scratch` derives the blocked store layout from its vector width, then computes which
+register repetitions the CUDA shared-memory swizzle can reuse. Its result depends on the layouts and available
+shared-memory instructions. Check both the layout annotations and the allocation bytes when Triton changes
+either. [Triton swizzle implementation](https://github.com/triton-lang/triton/blob/v3.9.0/lib/Tools/GenericSwizzling.cpp)
+
 For concurrent warp partitions, check whether the allocator initially overlays their scratch slots.
 Hopper's WGMMA specialization can place two consumer exchanges at the same initial offset, then move
 the second exchange and any conflicting rings. The final extent follows from the ring and exchange
