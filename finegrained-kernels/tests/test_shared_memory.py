@@ -952,6 +952,8 @@ def test_full_precision_batched_shared_matches_compiled_limit(weights, dtype, ga
     "weights, dtype, m, gate, raw, layout",
     (
         ("bf16", torch.bfloat16, 1, False, False, "aligned"),
+        ("bf16", torch.bfloat16, 128, False, False, "aligned"),
+        ("fp16", torch.float16, 64, True, False, "aligned"),
         ("fp16", torch.float16, 97, False, False, "offset_a"),
         ("bf16", torch.bfloat16, 8, True, True, "offset_b"),
         ("fp16", torch.float16, 64, True, False, "transposed"),
@@ -984,7 +986,17 @@ def test_full_precision_2d_shared_matches_compiled_limit(weights, dtype, m, gate
     configs = configs_without_shared_memory_pruning(kernel, launch)
     if cuda_arch != 100:
         configs = [
-            c for c in configs if not c.kwargs["WARP_SPEC"] and c.kwargs.get("K_SLICES", 1) == 1
+            c for c in configs
+            if (
+                not c.kwargs["WARP_SPEC"]
+                or all(shared.tma_operands(c)) and (
+                    cuda_arch in (120, 121) or cuda_arch in (80, 89) and not c.kwargs["SWAP_AB"]
+                )
+            )
+            and (
+                c.kwargs.get("K_SLICES", 1) == 1
+                or layout in ("aligned", "transposed") and (cuda_arch >= 90 or not any(shared.tma_operands(c)))
+            )
             and (cuda_arch == 90 or layout not in ("offset_a", "row_padding") or not c.kwargs["SWAP_AB"])
         ]
     assert_compiled_shared_limit(kernel, launch, dense.full_precision_2d_smem, configs=configs)

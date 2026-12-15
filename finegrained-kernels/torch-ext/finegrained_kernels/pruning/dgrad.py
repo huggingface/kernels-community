@@ -24,8 +24,10 @@ from .shared import (
     mma_v2_store_smem,
     persistent_store_smem,
     shared_memory_end,
+    sliced_mma_reduction_smem,
     tcgen05_dot,
     tma_operands,
+    warp_mma_descriptor_smem,
     warp_partition_state,
     warp_partition_warps,
     warp_shared_memory_end,
@@ -395,9 +397,7 @@ def _hopper_sliced_smem(c, args):
     lanes = min(warps, 8) * min(warps, slices)
     exchange = min(b, (1024 if warps >= 8 else 512) * lanes)
     loop = _aligned_buffers(a_live + (sets * b if tma_b else exchange), *((8 * sets,) * (tma_a + tma_b)))
-    # Triton 3.9 exchanges the FP32 partials before casting the output.
-    per_warp = 512 if is_triton_greater_or_equal("3.9") else 256
-    reduction = min(4 * bm * bk * slices, per_warp * warps)
+    reduction = sliced_mma_reduction_smem(bm, bk, slices, warps)
     store = args["C"].element_size() * bm * min(bk, 64)
     return max(loop, reduction, store)
 
@@ -579,8 +579,7 @@ def dgrad_mma_smem(c, args):
         live = _aligned_buffers(loop, *((ready,) * (tma_a + tma_b if cast_a else (tma_a or tma_b))))
         return max(live, store) if subtiles > 1 or warps == 16 or fp32_store else live
     if tma_a and tma_b:
-        captures = 132 + 104 * (subtiles - 1)
-        return _aligned_buffers(stages * (a + b) + captures, *((8 * stages,) * (4 * subtiles))) + 4
+        return warp_mma_descriptor_smem(stages, a + b, subtiles)
     a_live = a // subtiles if offset_a or a // subtiles < threshold else sets * a
     loop = stages * a + b if tma_a else stages * b + a_live
     barriers = (8 * stages,) * (2 * subtiles if tma_b else 2)

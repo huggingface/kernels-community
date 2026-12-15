@@ -974,6 +974,19 @@ def warp_shared_memory_end(size, state, barriers):
     return size
 
 
+def warp_mma_descriptor_smem(stages, operands, subtiles=1):
+    """Independent ready and empty queues for the two descriptor operands."""
+    captures = 132 + 104 * (subtiles - 1)
+    barriers = (8 * stages,) * (4 * subtiles)
+    return shared_memory_end(stages * operands + captures, barriers) + 4
+
+
+def sliced_mma_reduction_smem(m, n, slices, warps):
+    """Shared layout exchange for the FP32 partials across reduction warps."""
+    per_warp = 512 if is_triton_greater_or_equal("3.9") else 256
+    return min(4 * m * n * slices, per_warp * warps)
+
+
 def persistent_store_smem(loop_bytes, store_bytes, transfer_barriers):
     """Shared bytes for a persistent warp-MMA epilogue with four worker warps."""
     # Triton 3.9 keeps the descriptor queues' ready and empty barriers live at the store.

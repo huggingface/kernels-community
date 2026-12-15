@@ -46,6 +46,7 @@ from .shared import (
     mma_v2_store_smem,
     mx_affine_smem,
     shared_memory_end,
+    sliced_mma_reduction_smem,
     SM10X_SCALED_MMA_MAX_N,
     tcgen05_accumulator_columns,
     tcgen05_dot,
@@ -53,6 +54,7 @@ from .shared import (
     UnsupportedSharedMemoryTarget,
     TMEM_COLUMNS,
     token_row_stages,
+    warp_mma_descriptor_smem,
     weight_only_grouped_smem,
     weight_rows,
 )
@@ -587,8 +589,25 @@ def full_precision_2d_smem(c, args) -> int | None:
     tc = slices == 1 and (not swap or bm >= 8) and tcgen05_dot(rows if swap else bm, warps)
     sets = stages if tc else stages - 1
 
+    a_aligned = _tensor_2d_streams_activation(args) or (args["M"] == 1 and args["A"].data_ptr() % 16 == 0)
+    b_aligned = _tensor_2d_streams_weight(args)
+    transposed = args["B"].stride(-1) != 1
+
     if major != 10:
-        if ws or slices > 1:
+        if slices > 1:
+            if not (a_aligned and b_aligned) or tma and major == 8:
+                return None
+            # Both inputs stay live during the dot. The reduction can reuse the
+            # buffers once the loop completes.
+            # A transposed weight uses one full tile split into the K slices.
+            loop = sets * a_tile + (b_tile if transposed else sets * b_tile)
+            if tma:
+                loop = shared_memory_end(loop, (8 * sets,) * 2)
+            reduction = sliced_mma_reduction_smem(bm, rows, slices, warps)
+            return max(loop, reduction)
+        if tma and ws and major == 12:
+            return warp_mma_descriptor_smem(stages, a_tile + b_tile)
+        if ws and not (major == 8 and tma and not swap):
             return None
         wgmma = major == 9 and (rows if swap else bm) >= 64 and warps >= 4 and (not swap or bm >= 8)
         sets = stages if wgmma else stages - 1
@@ -602,8 +621,7 @@ def full_precision_2d_smem(c, args) -> int | None:
                 )
             return shared_memory_end(sets * (a_tile + b_tile), (8 * sets,) * (2 if swap and not wgmma else 1))
 
-        a_aligned = _tensor_2d_streams_activation(args) or (args["M"] == 1 and args["A"].data_ptr() % 16 == 0)
-        b_live = (sets if _tensor_2d_streams_weight(args) else 1) * b_tile
+        b_live = (sets if b_aligned else 1) * b_tile
         if not swap or wgmma:
             return b_live + (sets if a_aligned else 1) * a_tile
         if a_aligned:
@@ -616,18 +634,18 @@ def full_precision_2d_smem(c, args) -> int | None:
     if tma:
         if ws and (tc or swap or bm >= 16):
             # The specialized loop captures both rings and their descriptors.
-            captures = (140 if swap else 124) if tc else 132
-            barriers = (8 * stages,) * 2 + (8, 8) if tc else (8 * stages,) * 4
+            if not tc:
+                return warp_mma_descriptor_smem(stages, a_tile + b_tile)
+            captures = 140 if swap else 124
+            barriers = (8 * stages,) * 2 + (8, 8)
             return shared_memory_end(stages * (a_tile + b_tile) + captures, barriers) + 4
         # Synchronous MMAs can share readiness unless the operand layout or loop
         # partition schedules the transfers independently.
         ready = (8 * sets,) * (2 if not tc and (swap or slices > 1 or ws) else 1)
         return shared_memory_end(sets * (a_tile + b_tile), ready + ((16,) if tc else ()))
 
-    a_aligned = _tensor_2d_streams_activation(args) or (args["M"] == 1 and args["A"].data_ptr() % 16 == 0)
     stream_a = a_aligned and (bm >= 16 or token_row_stages(a_tile, warps, stages) > 0)
-    stream_b = _tensor_2d_streams_weight(args)
-    transposed = args["B"].stride(-1) != 1
+    stream_b = b_aligned
     sets = stages - 1
     gated = args.get("GATE")
     if slices > 1:
