@@ -94,6 +94,14 @@ def dgrad_subtile_pruner(min_rows: int = 16):
         if not meta.get("WARP_SPEC") or tma_a and not tma_b or bn // sub < min_rows:
             return False
         if (
+            is_sm90() and is_triton_greater_or_equal("3.9") and "STORE" not in args and args.get("Bs") is None
+            and tma_b and c.num_warps == 16 and meta["BLOCK_SIZE_M"] == 64
+            and meta["BLOCK_SIZE_K"] == 512 and bn <= 64
+            and args["A"].dtype == torch.float16 and args["B"].dtype == torch.bfloat16
+        ):
+            # H100, Triton 3.9: 20 FP16 activation probes failed PTXAS register allocation at this WGMMA geometry.
+            return False
+        if (
             tma_a and tma_b and c.num_warps == 8 and meta["BLOCK_SIZE_M"] >= 64
             and args["A"].dtype == torch.float16 and args["B"].dtype in (torch.bfloat16, torch.float16)
             and args.get("Bs") is None and is_sm10x()
@@ -729,13 +737,16 @@ def dgrad_grouped_warps_pruner():
     }
 
     def ok(c, args):
-        # A100 and RTX 4090, Triton 3.8 and 3.9: all 118 full-precision WS probes failed in the pipeliner.
         if (
             c.kwargs.get("WARP_SPEC") and args.get("Bs") is None
-            and is_nvidia() and torch.cuda.get_device_capability()[0] == 8
             and is_triton_greater_or_equal("3.8")
         ):
-            return False
+            # A100 and RTX 4090, Triton 3.8 and 3.9: all 118 full-precision WS probes failed in the pipeliner.
+            if is_nvidia() and torch.cuda.get_device_capability()[0] == 8:
+                return False
+            # H100, Triton 3.8 and 3.9: all 294 four-warp full-precision WS probes failed in NVGPUWarpSpecialization.
+            if c.num_warps == 4 and is_sm90():
+                return False
         # B200, Triton 3.8 and 3.9: descriptor gathers failed relayout outside 128-row, four-warp tiles.
         if (
             args.get("ScatterIdx") is not None and c.kwargs.get("WARP_SPEC")

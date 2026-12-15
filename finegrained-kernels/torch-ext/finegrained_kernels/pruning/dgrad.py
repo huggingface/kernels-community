@@ -348,7 +348,15 @@ def _hopper_wgmma_smem(c, args):
     ready_a, ready_b = 8 * a_sets * tma_a, 8 * b_sets * tma_b
     split_queues = tma_a and tma_b and (cast_a != cast_b or cast_a and not swap)
     queues = tuple(sorted((ready_a, ready_b), reverse=True)) if split_queues else (max(ready_a, ready_b),)
-    loop = _aligned_buffers(a + b, *queues)
+    subtiles = m.get("N_SUBTILES", 1)
+    if subtiles > 1:
+        # The carried accumulator exchanges layouts only when the next MMA
+        # uses a different warp-group order. The weight tiles share a slot.
+        if bm < 16 * warps:
+            a += 4 * min(bm, 64) * min(bk, 2 * warps)
+        if not tma_b or cast_b:
+            b -= b_tile // 2
+    loop = _aligned_buffers(a + b, *(queues * subtiles))
     # FP32 stores exchange one WGMMA layout across the participating warps.
     store = 4 * min(bm, 16 * warps) * bk if width == 4 else 2 * min(bm, 64) * min(bk, 256)
     return max(loop, store)
@@ -384,7 +392,7 @@ def dgrad_mma_smem(c, args):
         rows, cols = (bk, bm) if m.get("SWAP_AB") else (bm, bk)
         wgmma = rows >= 64 and cols >= 8 and c.num_warps >= 4 and m.get("K_SLICES", 1) == 1
         aligned_a = a.data_ptr() % 16 == 0
-        ws = m.get("WARP_SPEC")
+        ws = m.get("WARP_SPEC") and c.num_warps == 4
         use_wgmma = wgmma and aligned_a and not ws
         return _hopper_wgmma_smem(c, args) if use_wgmma else None
     if major == 8:
