@@ -71,8 +71,9 @@ def allocation_cases(configs, launch, model, limit=None):
     cases = defaultdict(list)
     for config in configs:
         meta = config.kwargs
-        m_side = (shared.weight_rows(launch, meta["BLOCK_SIZE_N"]) if meta.get("SWAP_AB")
-                  else meta["BLOCK_SIZE_M"])
+        bm = shared.config_dim(config, launch, "BLOCK_SIZE_M")
+        bn = shared.config_dim(config, launch, "BLOCK_SIZE_N")
+        m_side = shared.weight_rows(launch, bn) if meta.get("SWAP_AB") else bm
         mma = shared.tcgen05_dot(m_side, config.num_warps)
         choices = tuple((name, value) for name, value in sorted(meta.items()) if type(value) not in (int, float))
         split = (meta.get("K_SLICES", 1) > 1, meta.get("SPLIT_K", 1) > 1)

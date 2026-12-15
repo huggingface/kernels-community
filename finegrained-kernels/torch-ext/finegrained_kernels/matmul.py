@@ -2191,6 +2191,7 @@ def block_fp8_weight_only_matmul_2d_kernel(
             k * BLOCK_SIZE_K,
             0,
             offs_bn,
+            k * BLOCK_SIZE_K + offs_k,
             0,
             stride_bs_n,
             stride_bs_k,

@@ -239,6 +239,38 @@ def tensor_batched_smem(c, args) -> int:
     return shared_memory_end(sum(tiles) + scratch, barriers)
 
 
+def block_fp8_batched_smem(c, args):
+    """Value rings and scale conversion in the static and dynamic block-FP8 loops."""
+    k = c.kwargs
+    bm, bn, bk = (config_dim(c, args, f"BLOCK_SIZE_{axis}") for axis in "MNK")
+    rows = weight_rows(args, bn)
+    warps, stages = c.num_warps, c.num_stages
+    sets = stages - 1
+    _, tma_b = tma_operands(c)
+    a_width = args["A"].element_size()
+    row_bytes = bk * a_width
+    a_sets = sets if bm > 1 else token_row_stages(row_bytes, warps, stages)
+    size = sets * rows * bk + a_sets * bm * row_bytes
+    ready = (8 * sets,) if tma_b else ()
+
+    if k.get("SWAP_AB"):
+        # Each scaled partial finishes before the next dot. A single padded token
+        # and completion slot cover the MMA, including the descriptor pipeline.
+        done = (8,) if tcgen05_dot(rows, warps) else ()
+        return shared_memory_end(size + bk * MMA_N_ATOM_WIDTH, ready + done)
+
+    converted = 0
+    if a_width > 1 or not a_sets:
+        width = a_width if bm > 1 or bk >= 32 * warps else 1
+        converted = bm * bk * width
+    # FP32 scales cross warps at one word per lane. The single-row UE8M0
+    # gate/up conversion crosses at half that tile width.
+    interleaved = bm == 1 and args.get("GATE") and args["Bs"].dtype == torch.uint8
+    columns_per_warp = 16 if interleaved else 32
+    scales = 4 * rows if rows >= columns_per_warp * warps else 0
+    return shared_memory_end(size + max(converted, scales), ready)
+
+
 def _mx_batched_scalar_smem(c, args, rows, bk, weight_row_bytes, tma_b):
     """Shared staging in the scalar reduction and its output conversion."""
     if tma_b:

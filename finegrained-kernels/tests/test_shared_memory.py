@@ -498,6 +498,36 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
 
 
 @pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="batched block FP8 allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("static", (False, True))
+@pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
+@pytest.mark.parametrize("gate", (False, True))
+def test_block_fp8_batched_shared_matches_compiled_kernel(static, weights, gate):
+    problem = Problem(weights=weights, static=static, gate=gate, S=64, N=384, K=1024)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernels = internals.batched
+    kernel = (kernels.w8a8_block_static_fp8_matmul_batched_kernel if static
+              else kernels.w8a8_block_dynamic_fp8_matmul_batched_kernel)
+    launch = capture_launch(kernel, _op, problem, "batched", a, ids, b, scales, global_scale)
+    model = internals.pruning.batched.block_fp8_batched_smem
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if (c.num_stages, c.num_warps) in ((2, 2), (6, 16))
+    ]
+    assert {bool(c.kwargs.get("SWAP_AB")) for c in configs} == {False, True}
+    limit = shared.sm_shared_memory_limit()
+    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    for c in configs:
+        compiled = compile_config(kernel, c, launch)
+        predicted = model(c, launch)
+        assert predicted == compiled.metadata.shared, (str(c), predicted, compiled.metadata.shared)
+        assert (repr(c) in kept) == (compiled.metadata.shared <= limit), str(c)
+
+
+@pytest.mark.skipif(
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.9")),
     reason="narrow warp-specialized block FP8 tiles require Triton 3.9+ on sm_10x",
 )
