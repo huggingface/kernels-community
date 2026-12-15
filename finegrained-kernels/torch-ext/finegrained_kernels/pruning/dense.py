@@ -32,6 +32,7 @@ from ..compat import (
 )
 from ..descriptors import rebind_bd_descriptors, rebind_mx_descriptors, rebind_tiled_descriptors
 from ..mma import MMA_N_ATOM_WIDTH
+from .layout import mma_v2_fp8_weight_scratch, mma_v2_output_scratch
 from .shared import (
     accumulator_buffers,
     affine_scales_stream,
@@ -915,6 +916,8 @@ def _tensor_2d_mma_sync_smem(c, args):
 def tensor_2d_smem(c, args) -> int:
     if not is_sm10x():
         arch = _tensor_2d_cuda_arch()
+        if arch == 89 and is_triton_greater_or_equal("3.8"):
+            return _fp8_2d_ada_smem(c, args, c.kwargs["BLOCK_SIZE_K"])
         if arch in (90, 120) and is_triton_greater_or_equal("3.7"):
             return _tensor_2d_mma_sync_smem(c, args)
         if arch == 121 and is_triton_greater_or_equal("3.9"):
@@ -1042,12 +1045,67 @@ def _block_static_2d_mma_sync_smem(c, args, arch) -> int:
     return shared_memory_end(sets * (a_tile + b_tile) + scale_scratch, ready)
 
 
+def _fp8_2d_ada_smem(c, args, bk, *, scale_in_loop=False):
+    """Ada lowers descriptors to synchronous loads and FP8 register exchanges."""
+    meta = c.kwargs
+    bm, bn = meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_N"]
+    rows = weight_rows(args, bn)
+    warps, sets = c.num_warps, c.num_stages - 1
+    a_tile, b_tile = bm * bk, rows * bk
+    synchronous = meta.get("WARP_SPEC") and warps == 4 and not args.get("GATE")
+    if meta.get("SWAP_AB"):
+        # The padded token tile stays live beside the weight, even on synchronous loads.
+        streams_a = not synchronous and _tensor_2d_streams_activation(args)
+        a_sets = token_row_stages(bk, warps, c.num_stages) if streams_a else 0
+        b_sets = sets if not synchronous and _tensor_2d_streams_weight(args) else 1
+        return (MMA_N_ATOM_WIDTH + a_sets) * bk + b_sets * b_tile
+
+    width = args["C"].element_size()
+    split_gate = args.get("GATE") and args["ACT_FN"] is not None
+    cols = bn if split_gate else rows
+    vector = min(16 // width, bm * cols // (32 * warps))
+    if args["stride_c_m"] % 16:
+        vector = 1
+    store = mma_v2_output_scratch(bm, cols, warps, width, vector=vector, matrix_store=False, split_gate=split_gate)
+    if args.get("PreAct") is not None:
+        pre_width = args["PreAct"].element_size()
+        pre_vector = min(16 // pre_width, bm * rows // (32 * warps))
+        if args["stride_pa_m"] % 16:
+            pre_vector = 1
+        store = max(store, mma_v2_output_scratch(bm, rows, warps, pre_width, vector=pre_vector, matrix_store=False))
+
+    if any(tma_operands(c)):
+        # Identical activation, weight, and output tile shapes share the coalesced layout.
+        descriptor_vector = vector if bm == rows and bk == cols else 1
+        loop = a_tile + mma_v2_fp8_weight_scratch(bm, rows, bk, warps, descriptor_vector)
+    elif synchronous:
+        loop = a_tile + b_tile
+    else:
+        a, b = _tensor_2d_streams_activation(args), _tensor_2d_streams_weight(args)
+        a_width = args["A"].element_size()
+        raw = a_width > 1
+        scales = 0
+        if scale_in_loop and b and (a or raw) and rows >= 32 * warps:
+            scales = args["Bs"].element_size() * min(rows, 128 * warps)
+        a_sets = sets if a else 1
+        b_sets = sets if b else 1
+        if raw:
+            loop = a_sets * a_tile * a_width * a + b_sets * b_tile + max(a_tile, scales)
+        elif a_tile < 128 * warps:
+            loop = b_sets * b_tile + max(a_tile, scales)
+        else:
+            loop = a_sets * a_tile + b_sets * b_tile + scales
+    return max(loop, store)
+
+
 def block_static_2d_smem(c, args) -> int:
     """Operand rings, column-scale exchange, and pipeline barriers for the static FP8 dot."""
     if not is_triton_greater_or_equal("3.8"):
         raise UnsupportedSharedMemoryTarget
     if not is_sm10x():
         arch = _tensor_2d_cuda_arch()
+        if arch == 89:
+            return _fp8_2d_ada_smem(c, args, args["block_k"], scale_in_loop=True)
         if arch in (90, 120) or arch == 121 and is_triton_greater_or_equal("3.9"):
             return _block_static_2d_mma_sync_smem(c, args, arch)
         raise UnsupportedSharedMemoryTarget

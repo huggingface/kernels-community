@@ -31,7 +31,7 @@ def _axis_bits(start, end):
 
 
 def _layout_bases(shape, levels):
-    """Flatten the register, lane and warp basis vectors in column-major bit order."""
+    """Flatten the register, lane and warp basis vectors with column bits first."""
     spans = [1, 1]
     shift = shape[1].bit_length() - 1
     bases = []
@@ -121,39 +121,82 @@ def _exchange_bytes(elements, width, src, dst, matrix_store):
 
     # When a vector instruction cannot be used, fill at least one four-byte bank.
     vector = common[:vec_bits]
-    if width == 2 and not vector:
+    bank_bits = (4 // width).bit_length() - 1
+    if len(vector) < bank_bits:
         candidates = (
-            tuple(bit for bit in src_regs if bit and bit in dst_warps),
-            tuple(bit for bit in dst_regs if bit and bit in src_warps),
+            tuple(bit for bit in src_regs if bit and bit in dst_warps and bit not in vector),
+            tuple(bit for bit in dst_regs if bit and bit in src_warps and bit not in vector),
         )
         best = max(candidates, key=lambda bits: (len(bits), -min(bits, default=0)))
         overlapping_warps = tuple(bit for bit in src_warps if bit and bit in dst_warps)
         warp_bits = tuple(bit for pair in zip(src_warps, dst_warps) for bit in pair if bit)
-        vector = (best or overlapping_warps or warp_bits)[:1]
-    phase_lanes = 5 - max(0, len(vector) - ((4 // width).bit_length() - 1))
+        vector = tuple(dict.fromkeys(vector + best + overlapping_warps + warp_bits))[:bank_bits]
+    phase_lanes = 5 - max(0, len(vector) - bank_bits)
     segment = _shared_segment(elements, width, vector, src_lanes[:phase_lanes], dst_lanes[:phase_lanes])
     return elements * width >> sum(bit in common for bit in segment)
 
 
-@lru_cache(maxsize=2048)
-def mma_v2_output_scratch(rows, cols, warps, width, *, vector, matrix_store):
-    """Bytes of one MMA v2 to blocked output exchange for a rank-two store."""
+def _mma_v2_warps(rows, cols, warps):
     mma_m, mma_n = 16, 8
     while mma_m * mma_n < 16 * 8 * warps:
         if rows // mma_m >= cols // mma_n:
             mma_m *= 2
         else:
             mma_n *= 2
-    shape = (rows, cols)
-    registers, lanes, row_repeat, warp_bases, repeats = _layout_bases(
-        shape, (((1, 2), (1, 0)), ((8, 4), (1, 0)), ((2, 1), (0, 1)), ((mma_m // 16, mma_n // 8), (1, 0))),
-    )
-    source = registers + row_repeat + repeats, lanes, warp_bases
+    return mma_m // 16, mma_n // 8
 
+
+def _blocked_layout(shape, warps, vector):
+    cols = shape[1]
     col_lanes = min(32, cols // vector)
     col_warps = min(warps, cols // (col_lanes * vector))
     registers, lanes, warp_bases, repeats = _layout_bases(
         shape, (((1, vector), (1, 0)), ((32 // col_lanes, col_lanes), (1, 0)),
                 ((warps // col_warps, col_warps), (1, 0))),
     )
-    return _exchange_bytes(rows * cols, width, source, (registers + repeats, lanes, warp_bases), matrix_store)
+    return registers + repeats, lanes, warp_bases
+
+
+def _accumulator_layout(shape, warp_shape, instr_cols, warp_order):
+    registers, lanes, instr_repeats, warp_bases, repeats = _layout_bases(
+        shape, (((1, 2), (1, 0)), ((8, 4), (1, 0)), ((2, instr_cols // 8), (0, 1)), (warp_shape, warp_order)),
+    )
+    return registers + instr_repeats + repeats, lanes, warp_bases
+
+
+@lru_cache(maxsize=2048)
+def mma_v2_output_scratch(rows, cols, warps, width, *, vector, matrix_store=True, split_gate=False):
+    """Bytes of one MMA v2 to blocked output exchange for a rank-two store."""
+    mma_cols = cols * (2 if split_gate else 1)
+    warp_shape = _mma_v2_warps(rows, mma_cols, warps)
+    source = _accumulator_layout((rows, mma_cols), warp_shape, 8, (1, 0))
+    if split_gate:
+        # The fused gate selects one value from each adjacent accumulator pair.
+        source = tuple(tuple(bit >> 1 for bit in level) for level in source)
+    destination = _blocked_layout((rows, cols), warps, vector)
+    return _exchange_bytes(rows * cols, width, source, destination, matrix_store)
+
+
+@lru_cache(maxsize=2048)
+def mma_v2_fp8_weight_scratch(bm, rows, bk, warps, vector):
+    """Exchange from an emulated descriptor's blocked FP8 weight to MMA v2."""
+    row_warps, col_warps = _mma_v2_warps(bm, rows, warps)
+    shape = (rows, bk)
+    source = _blocked_layout(shape, warps, vector)
+    registers, lanes, warp_bases, repeats = _layout_bases(
+        shape, (((1, 4), (1, 0)), ((8, 4), (1, 0)), ((col_warps, 1), (0, 1))),
+    )
+    # Each warp computing a distinct M panel reads the same weight panel.
+    warp_bases += (0,) * (row_warps.bit_length() - 1)
+    return _exchange_bytes(rows * bk, 1, source, (registers + repeats, lanes, warp_bases), False)
+
+
+@lru_cache(maxsize=2048)
+def wgmma_output_scratch(rows, cols, warps, width, *, vector):
+    """Bytes of a Hopper warp-group MMA to blocked output exchange."""
+    row_warps = min(warps, rows // 16)
+    col_warps = warps // row_warps
+    instr_cols = min(256, max(8, cols // col_warps))
+    shape = rows, cols
+    source = _accumulator_layout(shape, (row_warps, col_warps), instr_cols, (0, 1))
+    return _exchange_bytes(rows * cols, width, source, _blocked_layout(shape, warps, vector), True)

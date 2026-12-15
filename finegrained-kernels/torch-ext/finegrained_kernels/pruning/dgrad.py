@@ -520,19 +520,19 @@ def dgrad_mma_smem(c, args):
             meta = c.kwargs
             if meta.get("WARP_SPEC"):
                 return None
+            zeros = args.get("Bz")
+            direct_int = integer and args.get("BsGlobal") is None and (
+                zeros is None or zeros.dtype == torch.int32 and zeros.is_contiguous()
+            )
             if major == 9:
                 if meta.get("SWAP_AB") or meta.get("K_SLICES", 1) > 1 or args["SWIZZLED_SCALES"]:
                     return None
-                if integer and any(args.get(name) is not None for name in ("Bz", "Perm", "BsGlobal")):
+                if integer and not direct_int:
                     return None
                 return hopper_quantized_dgrad_smem(c, args, dgrad_wgmma(c))
             exponent_fp8 = (
                 not integer and args["WEIGHT_VALUES_PER_BYTE"] == 1
                 and args["Bs"].dtype == torch.uint8 and not args["SWIZZLED_SCALES"]
-            )
-            zeros = args.get("Bz")
-            direct_int = integer and args.get("BsGlobal") is None and (
-                zeros is None or zeros.dtype == torch.int32 and zeros.is_contiguous()
             )
             if (exponent_fp8 or direct_int) and not meta.get("SWAP_AB") and meta.get("K_SLICES", 1) == 1:
                 return sm12_quantized_mma_smem(c, args)

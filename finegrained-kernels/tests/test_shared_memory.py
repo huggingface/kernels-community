@@ -125,7 +125,7 @@ def test_tensor_2d_pruning_matches_compiled_limit(epilogue, weight_layout):
         assert (repr(config) in kept) == (compiled <= limit), str(config)
 
 
-@pytest.mark.parametrize("cuda_arch", (90, 120, sm121))
+@pytest.mark.parametrize("cuda_arch", (89, 90, 120, sm121))
 @pytest.mark.parametrize(
     "m, gate, bias, layout, padding",
     (
@@ -140,6 +140,13 @@ def test_tensor_2d_warp_mma_shared_matches_compiled_limit(m, gate, bias, layout,
     launch = tensor_launch(
         gate, bias, torch.float32 if bias else torch.bfloat16, m=m, weight_layout=layout, row_padding=padding
     )
+    assert_compiled_shared_limit(tensor_kernel, launch, dense.tensor_2d_smem)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (89,))
+def test_tensor_2d_strided_gate_shared_matches_compiled_limit():
+    launch = tensor_launch(True, True, torch.float32, n=1025, row_padding=1, save_pre_activation=True)
     assert_compiled_shared_limit(tensor_kernel, launch, dense.tensor_2d_smem)
 
 
@@ -874,7 +881,7 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled, use_
     )
     + tuple(
         pytest.param(arch, weights, offset, group, act_order, marks=requires_triton_39 if arch == 121 else ())
-        for arch in (120, 121)
+        for arch in (90, 120, 121)
         for weights in ("int2", "int4", "int8")
         for offset, group, act_order in ((False, 32, False), (True, 128, False), (False, None, True), (True, 32, True))
     ),
@@ -1283,7 +1290,7 @@ def test_block_fp8_dynamic_2d_shared_matches_compiled_limit(cuda_arch, gate, off
 
 
 @requires_triton_38
-@pytest.mark.parametrize("cuda_arch", (90, 100, 120, sm121))
+@pytest.mark.parametrize("cuda_arch", (89, 90, 100, 120, sm121))
 @pytest.mark.parametrize("path", ("inline_quant", "offline_quant"))
 @pytest.mark.parametrize("weights,gate", (("fp8_128x128", False), ("fp8_128x128_ue8m0", True)))
 def test_block_fp8_static_2d_shared_matches_compiled_limit(path, weights, gate):
@@ -1306,6 +1313,27 @@ def test_block_fp8_static_2d_shared_matches_compiled_limit(path, weights, gate):
         assert compiled.shared <= shared.sm_shared_memory_limit()
         assert dense.block_static_2d_tmem(config, launch) == compiled.tmem > shared.TMEM_COLUMNS
         assert repr(config) not in {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (89,))
+def test_block_fp8_static_2d_offset_activation_exchange():
+    a = torch.empty(32 * 2048 + 1, dtype=torch.bfloat16)[1:].view(32, 2048)
+    b = torch.empty((4096, 2048), dtype=torch.float8_e4m3fn)
+    weight_scales = torch.ones((16, 32))
+    kernel = internals.matmul.w8a8_block_static_fp8_matmul_kernel
+    wrapper = internals.matmul.w8a8_block_static_fp8_matmul
+    with patch.object(wrapper.paths, "forced", "inline_quant"):
+        launch = capture_launch(kernel, wrapper, a, b, torch.ones(1), weight_scales, [256, 64],
+                                gate=True, output_dtype=torch.float32)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["BLOCK_SIZE_M"] == 16 and c.kwargs["BLOCK_SIZE_N"] == 256
+        and c.num_warps in (4, 16) and c.num_stages == 2
+    ]
+    assert configs
+    for config in configs:
+        assert dense.block_static_2d_smem(config, launch) == allocate_config(kernel, config, launch).shared
 
 
 @requires_triton_38

@@ -4,7 +4,7 @@ import torch
 import triton
 
 from ..compat import is_triton_greater_or_equal
-from .layout import mma_v2_output_scratch
+from .layout import mma_v2_output_scratch, wgmma_output_scratch
 from .shared import (
     mma_v2_store_smem,
     shared_memory_end,
@@ -243,6 +243,20 @@ def _warp_mma_scale_panel(rows, bk, group, warps):
     return min(rows, panel_rows) * max(1, bk // group)
 
 
+def _integer_output_smem(bm, bk, warps, args, *, split, wgmma=False):
+    permuted = args.get("Perm") is not None
+    width = args["C"].element_size()
+    vector = 1 if permuted else min(16 // width, bm * bk // (32 * warps))
+    exchange = wgmma_output_scratch if wgmma else mma_v2_output_scratch
+    store = exchange(bm, bk, warps, width, vector=vector)
+    if split:
+        # Split-K writes an independently vectorized FP32 tile before the output.
+        partial_vector = min(4, bm * bk // (32 * warps))
+        store = max(store, exchange(bm, bk, warps, 4, vector=partial_vector))
+    # The column-index exchange and the accumulator exchange have disjoint lifetimes.
+    return max(store, 4 * bk) if permuted else store
+
+
 def hopper_quantized_dgrad_smem(c, args, wgmma):
     """Operand staging for Hopper's register-decoded weight dot."""
     meta = c.kwargs
@@ -269,9 +283,15 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     decoded = 2 * b_values
     scales = 0
     if integer:
+        has_zeros = args.get("Bz") is not None
+        if has_zeros:
+            scales = 4 * scale_tile * sets
         if integer < 8 and not wgmma:
             # The narrow integer unpack converts one warp-distributed panel.
             per_warp = 2048 if bk == 16 * warps and bk <= 128 else 1024
+            if bk == group == 128 and bn >= 128 and warps >= 8 and (has_zeros or args.get("Perm") is not None):
+                # The indexed or asymmetric path retains one decoded register repetition.
+                per_warp //= 2
             decoded = min(decoded, per_warp * warps)
     elif fp32_scales:
         if tma_b and not wgmma:
@@ -302,6 +322,8 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     loop = shared_memory_end(loop, (size for size in ready if size))
 
     width = 4 if "STORE" in args or split else args["C"].element_size()
+    if integer and (args.get("Bz") is not None or args.get("Perm") is not None):
+        return max(loop, _integer_output_smem(bm, bk, warps, args, split=split, wgmma=wgmma))
     store = wgmma_store_smem(bm, bk, warps, width) if wgmma else mma_v2_store_smem(bm, bk, bk, warps, width)
     return max(loop, store)
 
@@ -361,13 +383,7 @@ def sm12_quantized_mma_smem(c, args):
     queues = (8 * sets,) * (tma_a + tma_b if cast else int(tma_a or tma_b))
     loop = shared_memory_end(activation + weights + exchange, queues)
     if integer and args.get("Perm") is not None:
-        width = args["C"].element_size()
-        store = mma_v2_output_scratch(bm, bk, warps, width, vector=1, matrix_store=True)
-        if split:
-            vector = min(4, bm * bk // (32 * warps))
-            store = max(store, mma_v2_output_scratch(bm, bk, warps, 4, vector=vector, matrix_store=True))
-        # The column-index exchange and the accumulator exchange have disjoint lifetimes.
-        return max(loop, store, 4 * bk)
+        return max(loop, _integer_output_smem(bm, bk, warps, args, split=split))
     width = 4 if "STORE" in args or split else args["C"].element_size()
     return max(loop, mma_v2_store_smem(bm, bk, bk, warps, width))
 
