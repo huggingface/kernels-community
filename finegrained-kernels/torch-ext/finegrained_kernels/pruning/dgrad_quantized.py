@@ -7,8 +7,8 @@ from ..compat import is_triton_greater_or_equal
 from .shared import mma_v2_store_smem, shared_memory_end, tma_operands, warp_shared_memory_end
 
 
-def int_dgrad_mma_v2_smem(c, args):
-    """Packed value ring, decoded-weight exchange and store for SM8x integer dgrad."""
+def dgrad_mma_v2_quantized_smem(c, args):
+    """Decoded-weight exchange and store for SM8x with emulated descriptors."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     warps, sets = c.num_warps, c.num_stages - 1
     values = bn * bk
@@ -17,18 +17,27 @@ def int_dgrad_mma_v2_smem(c, args):
     if not descriptor_a and args["A"].data_ptr() % 16 == 0 and activation >= 128 * warps:
         activation *= sets
     bits = args["INT_BITS"]
-    packed = sets * values * bits // 8
     decoded = 2 * values
-    if bits in (2, 4):
-        # A 16-element K span per warp preserves a second decoded register repetition.
-        exchange = (2048 if bk == 16 * warps else 1024) * warps
-        decoded = min(decoded, exchange)
+    if bits:
+        packed = sets * values * bits // 8
+        if bits in (2, 4):
+            # A 16-element K span per warp preserves a second decoded register repetition.
+            decoded = min(decoded, (2048 if bk == 16 * warps else 1024) * warps)
+    else:
+        # Decoding MXFP4 needs only the converted tile. FP8 with FP32 scales
+        # also stages the per-row affine scales across the refill iterations.
+        fp4 = args["WEIGHT_VALUES_PER_BYTE"] > 1
+        scale_groups = max(1, bk // args["SCALE_GROUP_K"])
+        packed = 0 if fp4 else sets * 4 * bn * scale_groups
+        if descriptor_a and args["A"].dtype == torch.float16:
+            # Emulated A descriptor exchange and decoded B reuse the same slot.
+            activation, decoded = max(activation, decoded), 0
     width = args["C"].element_size()
-    if width == 2 and warps == 16:
+    if width == 2 and (warps == 16 or not bits and warps == 8 and bk >= 128 and bm >= 256):
         store = 2 * bm * min(bk, 256)
     else:
         store = mma_v2_store_smem(bm, bk, bk, warps, width)
-    if width == 2 and bm <= 32 * warps and bk <= 128:
+    if bits and width == 2 and bm <= 32 * warps and bk <= 128:
         # Vectorized contiguous stores can retain the whole shared row span.
         store = max(store, 2 * bm * min(bk, 16 * warps))
     return max(activation + packed + decoded, store)

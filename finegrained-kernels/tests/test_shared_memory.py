@@ -744,27 +744,34 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
 
 
 @requires_triton_38
-@pytest.mark.parametrize("cuda_arch", (80, 89))
-@pytest.mark.parametrize("bits", (2, 4, 8))
+@pytest.mark.parametrize(
+    "cuda_arch,weights",
+    tuple((arch, weights) for arch in (80, 89) for weights in ("int2", "int4", "int8"))
+    + tuple((89, weights) for weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4")),
+)
 @pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
-def test_integer_dgrad_mma_v2_shared_matches_compiled_limit(bits, layout):
+def test_dgrad_mma_v2_shared_matches_compiled_limit(weights, layout):
     n, k = 1024, 2048
     experts = 1 if layout == "dense" else 4
-    weight, scales, _ = WEIGHTS[f"int{bits}"]["make"](n, k, experts)
+    weight, scales, _ = WEIGHTS[weights]["make"](n, k, experts)
     dy = torch.zeros((16 if layout == "dense" else 256, n), dtype=torch.float16)
     backward = internals.backward
-    group_k = k // scales.shape[-1]
+    bits = int(weights.removeprefix("int")) if weights.startswith("int") else 0
+    if bits:
+        group_k, row_div = k // scales.shape[-1], 1
+    else:
+        weight, scales, group_k, row_div = backward._dgrad_operands(weight, scales)
     if layout == "dense":
         kernel = backward.dgrad_matmul_2d_kernel
         launch = capture_launch(
-            kernel, backward.dgrad_matmul_2d, dy, weight[0], scales[0], group_k, 1, int_bits=bits,
+            kernel, backward.dgrad_matmul_2d, dy, weight[0], scales[0], group_k, row_div, int_bits=bits,
         )
     else:
         order = torch.arange(dy.shape[0], dtype=torch.int32) if layout == "scattered" else None
         starts = torch.arange(experts + 1, dtype=torch.int32) * 64
         kernel = backward.dgrad_matmul_grouped_kernel
         launch = capture_launch(
-            kernel, backward.dgrad_matmul_grouped, dy, weight, scales, starts, group_k, 1,
+            kernel, backward.dgrad_matmul_grouped, dy, weight, scales, starts, group_k, row_div,
             int_bits=bits, gather_idx=order, scatter_idx=order,
         )
     dgrad = internals.pruning.dgrad
