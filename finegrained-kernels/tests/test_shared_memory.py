@@ -603,21 +603,20 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
     "layout,offset,output_dtype",
     (
         ("dense", "", None), ("sorted", "", None), ("scattered", "", None), ("accumulate", "", None),
-        ("dense", "A", None), ("scattered", "B", None),
+        ("dense", "A", None), ("sorted", "A", None), ("scattered", "B", None),
         ("dense", "", torch.float32), ("dense", "A", torch.float32),
     ),
 )
 @pytest.mark.parametrize("cast", ("none", "activation", "weight", "both"))
 def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dtype, cast, cuda_arch):
-    if cuda_arch == 90 and offset == "A":
-        pytest.skip("Hopper WGMMA coverage uses aligned activations")
     n = k = 1024
     grouped = layout != "dense"
     backward = internals.backward
     dgrad = internals.pruning.dgrad
     dy_dtype = torch.float16 if cast in ("activation", "both") else torch.bfloat16
     weight_dtype = torch.float16 if cast in ("weight", "both") else torch.bfloat16
-    dy = torch.zeros((256 if grouped else 16, n), dtype=dy_dtype)
+    tokens = 256 if grouped else 64 if cuda_arch == 90 and offset == "A" else 16
+    dy = torch.zeros((tokens, n), dtype=dy_dtype)
     weight = torch.zeros((4, n, k) if grouped else (n, k), dtype=weight_dtype)
     if offset == "A":
         dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
@@ -643,7 +642,14 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
     if cuda_arch == 90:
         configs = [config for config in configs if dgrad.dgrad_mma_smem(config, launch) is not None]
     assert configs
-    for config in allocation_cases(configs, launch, dgrad.dgrad_mma_smem, limit, mma_path=dgrad.dgrad_tcgen05):
+    witnesses = list(allocation_cases(configs, launch, dgrad.dgrad_mma_smem, limit, mma_path=dgrad.dgrad_tcgen05))
+    if cuda_arch == 90 and offset == "A" and cast in ("activation", "both"):
+        # A wide WGMMA tile exchanges the FP16 activation in a single panel.
+        witnesses.extend(
+            c for c in configs if c.num_warps == 16 and c.num_stages == 6 and shared.tma_operands(c)[1]
+            and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (128, 256, 64)
+        )
+    for config in witnesses:
         actual = allocate_config(kernel, config, launch)
         predicted = (dgrad.dgrad_mma_smem(config, launch), dgrad.dgrad_mma_tmem(config, launch))
         assert predicted == (actual.shared, actual.tmem), (str(config), predicted, actual[:2])

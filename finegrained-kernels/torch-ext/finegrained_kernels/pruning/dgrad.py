@@ -323,13 +323,16 @@ def _hopper_wgmma_smem(c, args):
     grouped = "STORE" in args
     split = m.get("SPLIT_K", 1) > 1
     width = 4 if split or grouped else args["C"].element_size()
+    offset_a = args["A"].data_ptr() % 16 != 0
     a_sets, b_sets = stages - int(cast_a), stages - int(cast_b)
-    a = a_tile if swap and not tma_a and a_tile < 128 * warps else (a_sets + int(cast_a and swap)) * a_tile
+    a = (a_sets + int(cast_a and swap)) * a_tile
+    if offset_a or swap and not tma_a and a_tile < 128 * warps:
+        a = a_tile
     b = b_sets * b_tile if tma_b else 0
     if not (tma_b and (not cast_b or swap)):
         if swap and cast_b:
             exchange = min(b_tile, (1024 if warps == 16 and bn > bk and bk > 64 else 512) * warps)
-            if not is_triton_greater_or_equal("3.9") and not cast_a and b_tile >= 65536:
+            if not is_triton_greater_or_equal("3.9") and not (cast_a or offset_a) and b_tile >= 65536:
                 exchange = b_tile // 2
             b += exchange
             if cast_a:
@@ -337,6 +340,17 @@ def _hopper_wgmma_smem(c, args):
         else:
             b += b_tile
 
+    if offset_a and not swap and cast_a:
+        if cast_b or not tma_b:
+            # Synchronous activation conversion can reuse the weight's scratch.
+            a = max(0, a - b_tile)
+        elif bn >= 128:
+            # With a descriptor B, the FP16 conversion exchanges one warp-group panel.
+            panel_warps = 2 * warps if bn >= 256 and not is_triton_greater_or_equal("3.9") else warps
+            panel_rows = min(bm, 16 * panel_warps)
+            full_panel = warps == 16 or warps > 4 and bm <= 64 and bn <= 128
+            panel_cols = bn if full_panel else bn // 2
+            a = 2 * panel_rows * panel_cols
     ready_a, ready_b = 8 * a_sets * tma_a, 8 * b_sets * tma_b
     split_queues = tma_a and tma_b and (cast_a != cast_b or cast_a and not swap)
     queues = tuple(sorted((ready_a, ready_b), reverse=True)) if split_queues else (max(ready_a, ready_b),)
@@ -344,13 +358,32 @@ def _hopper_wgmma_smem(c, args):
     if subtiles > 1:
         # The carried accumulator exchanges layouts only when the next MMA
         # uses a different warp-group order. The weight tiles share a slot.
-        if bm < 16 * warps:
-            a += 4 * min(bm, 64) * min(bk, 2 * warps)
+        exchange = 4 * min(bm, 64) * min(bk, 2 * warps) if bm < 16 * warps else 0
+        if offset_a and tma_b:
+            # The subtiles reuse the synchronous activation slot.
+            a = a_tile // subtiles
+            if cast_a:
+                if cast_b:
+                    weight_tile = b_tile // subtiles
+                    # With a full weight subtile of activation scratch left over,
+                    # the next accumulator exchange fits beside the converted weight.
+                    reusable = a >= 2 * weight_tile and warps == 16
+                    a = max(a - weight_tile, exchange) if reusable else max(0, a - weight_tile) + exchange
+                else:
+                    a = max(a, exchange)
+            else:
+                a += exchange
+        else:
+            if offset_a and not cast_a:
+                a //= subtiles
+            a += exchange
         if not tma_b or cast_b:
-            b -= b_tile // 2
+            b -= b_tile // subtiles
     loop = _aligned_buffers(a + b, *(queues * subtiles))
     # FP32 stores exchange one WGMMA layout across the participating warps.
     store = 4 * min(bm, 16 * warps) * bk if width == 4 else 2 * min(bm, 64) * min(bk, 256)
+    if offset_a and swap and cast_b and not tma_b:
+        store = min(store, 2048 * warps)
     return max(loop, store)
 
 
@@ -398,9 +431,8 @@ def dgrad_mma_smem(c, args):
         bm, bk = m["BLOCK_SIZE_M"], m["BLOCK_SIZE_K"]
         rows, cols = (bk, bm) if m.get("SWAP_AB") else (bm, bk)
         wgmma = rows >= 64 and cols >= 8 and c.num_warps >= 4 and m.get("K_SLICES", 1) == 1
-        aligned_a = a.data_ptr() % 16 == 0
         ws = m.get("WARP_SPEC") and c.num_warps == 4
-        use_wgmma = wgmma and aligned_a and not ws
+        use_wgmma = wgmma and not ws
         return _hopper_wgmma_smem(c, args) if use_wgmma else None
     if major == 8:
         if b.is_contiguous() or b.stride(-2) == 1 and b.data_ptr() % 16 == 0 and "STORE" not in args:
