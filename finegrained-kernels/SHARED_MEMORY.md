@@ -34,7 +34,8 @@ The target fixture supplies device limits and the operand-alignment checks use r
    those configs.
 3. Use `allocation_cases` to select one or two tiles per lowering. Cover every changed categorical path. These
    include pointer versus descriptor loads for each operand, the actual MMA lowering, operand swap, warp
-   specialization, CTA count, loop or schedule kind, and input and output format. Include alignment, gather,
+   specialization, CTA count, reduction subtile count, loop or schedule kind, and input and output format.
+   Include alignment, gather,
    scale placement, bias, and fused versus raw gate output when they change the generated operations. For tile
    sizes, warps, and stages, pick points that distinguish the formulas. Include a point on each side of a known
    lowering threshold or of the device limit when the grid spans it.
@@ -110,7 +111,11 @@ weight decode worker holds that subtile in BF16 or FP32. Triton estimates twice 
 of the largest tensor in each partition. It repeatedly halves a partition when that tensor fits in the
 new per-thread register budget and the partition still meets its instruction minimum. The allocator rounds
 the extra warps up to a multiple of four. Verify the partition sizes before modeling where their state
-bytes fit among the barriers. [Triton partition warp optimizer](https://github.com/triton-lang/triton/blob/v3.9.0/lib/Dialect/TritonGPU/Transforms/WarpSpecialization/OptimizePartitionWarps.cpp)
+bytes fit among the barriers. In the dense and grouped dgrad formulas, a shared memdesc capture
+takes eight bytes plus four per dimension. A TMA descriptor or TMEM handle takes eight bytes.
+The paired FP16 casts share captures, and Triton 3.8 carries a separate TMEM worker across two
+subtiles. Those changes affect both the capture size and the order of the barrier and worker-state
+allocations. [Triton partition warp optimizer](https://github.com/triton-lang/triton/blob/v3.9.0/lib/Dialect/TritonGPU/Transforms/WarpSpecialization/OptimizePartitionWarps.cpp)
 
 Treat tensor-memory rows and columns as separate dimensions. Two live 64-row accumulators can share a
 column range by using different rows. A 64-by-512 layout can interleave its two 256-column blocks across
@@ -127,8 +132,9 @@ assert model(config, launch) == allocation.shared
 assert (repr(config) in kept) == (allocation.shared <= device_limit)
 ```
 
-Build `kept` with the production early pruner and `device_limit` with `sm_shared_memory_limit()`. When the grid
-spans the limit, verify examples that fit and examples that exceed it. Report byte
+Build `kept` with the production early pruner and `device_limit` with `sm_shared_memory_limit()`.
+If the path uses tensor memory, lift both limits when collecting candidates. Compare the predicted
+columns with `allocation.tmem` and use both limits for the fit assertion. When the grid spans a limit, verify examples that fit and examples that exceed it. Report byte
 mismatches, false keeps, and false drops separately, with the GPU and Triton version. A byte mismatch still
 requires investigation when the fit decision agrees.
 

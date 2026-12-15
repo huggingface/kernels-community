@@ -873,13 +873,15 @@ def exact_memory_pruner(smem, tmem=None, fallback=None):
 
     def prune(configs, named_args, **kwargs):
         args = {**named_args, **kwargs}
-        try:
-            if not is_nvidia():
-                raise UnsupportedSharedMemoryTarget
-            limit = sm_shared_memory_limit()
-            kept = [c for c in configs if smem(c, args) <= limit and (tmem is None or tmem(c, args) <= TMEM_COLUMNS)]
-        except UnsupportedSharedMemoryTarget:
+        if not is_nvidia():
             return configs if fallback is None else fallback(configs, named_args, **kwargs)
+        limit = sm_shared_memory_limit()
+        try:
+            kept = [c for c in configs if smem(c, args) <= limit]
+        except UnsupportedSharedMemoryTarget:
+            kept = configs if fallback is None else fallback(configs, named_args, **kwargs)
+        if tmem is not None:
+            kept = [c for c in kept if tmem(c, args) <= TMEM_COLUMNS]
         if not kept:
             raise ValueError("no GEMM config fits shared and tensor memory")
         return kept

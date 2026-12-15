@@ -365,7 +365,11 @@ def full_precision_batched_smem(c, args) -> int:
 
 def block_fp8_weight_only_batched_smem(c, args) -> int:
     """Shared staging of the batched FP8 weight-only dot and its block scales."""
-    if not (is_nvidia() and is_triton_greater_or_equal("3.8") and torch.cuda.get_device_capability()[0] in (9, 10, 12)):
+    if not (is_nvidia() and is_triton_greater_or_equal("3.8")):
+        raise UnsupportedSharedMemoryTarget
+    major, minor = torch.cuda.get_device_capability()
+    ada = (major, minor) == (8, 9)
+    if not (ada or major in (9, 10, 12)):
         raise UnsupportedSharedMemoryTarget
 
     meta = c.kwargs
@@ -391,6 +395,31 @@ def block_fp8_weight_only_batched_smem(c, args) -> int:
     stream_a = a_aligned and a_tile >= 4 * threads
     stream_b = tma_b or args["B"].data_ptr() % 16 == 0
     b_tile = rows * bk
+    scale_tile = rows * groups
+    stream_exponents = (
+        not fp32_scale and groups >= 4 and scales.data_ptr() % 16 == 0
+        and affine_scales_stream(scales, rows, groups, warps)
+    )
+    if ada and tma_b:
+        # The descriptor is emulated with synchronous loads on SM89.
+        # Tile scaling can stage decoded BF16 weights. The other modes
+        # reuse the layout exchange for their synchronous FP8 operand.
+        a_bytes = a_tile * (sets if stream_a else int(not swap and mode != "act"))
+        b_exchange = b_tile if swap and mode != "tile" else min(b_tile, 4 * threads**2)
+        if mode == "tile" and (fp32_scale or stream_exponents):
+            scale_width = 4 if fp32_scale else 1
+            if not stream_a and swap and fp32_scale and a_aligned and a_tile > 2 * threads:
+                a_bytes = min(a_tile, 4 * bm * threads)
+            return a_bytes + 2 * b_tile + scale_width * sets * scale_tile
+        if mode == "act":
+            if not stream_a:
+                a_exchange = 4 * bm * threads if swap else min(a_tile, 16 * threads)
+                if swap or bm > 1 or bk >= 2 * threads:
+                    b_exchange = max(b_exchange, a_exchange)
+            scale_ring = sets * groups * (4 if fp32_scale else int(packed_act_scale))
+            return a_bytes + b_exchange + scale_ring
+        return a_bytes + b_exchange
+
     # A synchronous load stages decoded weights for tile scaling and one
     # raw weight tile for the other placements.
     b_bytes = (sets if stream_b else 2 if mode == "tile" else 1) * b_tile
@@ -408,6 +437,11 @@ def block_fp8_weight_only_batched_smem(c, args) -> int:
                 a_bytes = a_tile if a_bytes else 0
             elif newer and not gate and fp32_scale and (groups >= 8 and warps >= 4 or wide_exchange):
                 a_bytes = a_tile
+        if ada and bm <= 2 and mode in ("tile", "act"):
+            if bm == 1 and swap and groups >= 2 or groups >= 4 and (mode == "tile" or newer or not packed_act_scale):
+                a_bytes = a_tile
+            if bm == 2 and not newer and mode == "act" and packed_act_scale and swap:
+                a_bytes = min(a_bytes, exchange)
 
     scale_ring = 0
     if fp32_scale and mode in ("tile", "act"):
@@ -419,20 +453,23 @@ def block_fp8_weight_only_batched_smem(c, args) -> int:
     if mode == "acc" and stream_b:
         scale_threads = threads // 2 if gate and not fp32_scale and bm == 1 and not swap else threads
         if rows >= scale_threads:
-            biased_gate_block = gate and args["BLOCK_N"] == bk == block_k == 128 and args.get("Bias") is not None
+            biased_gate_block = (
+                gate and args.get("Bias") is not None
+                and (args["BLOCK_N"] == bk == block_k == 128 or ada and bk < block_k)
+            )
             wide_exchange = not gate or biased_gate_block
             scale_scratch = 4 * (rows if swap and wide_exchange else min(rows, 4 * threads))
             # With a gated bias, the older compiler can keep the exponents
             # packed when the scale row does not fit the destination lanes.
             scale_lanes = bm * threads if swap else (1 if bm == 1 else 4) * threads
             packed = not fp32_scale and not newer and biased_gate_block and rows > scale_lanes
+            packed |= ada and stream_a and not swap and not fp32_scale
             scale_scratch = rows if packed else scale_scratch
             if not stream_a:
                 a_bytes = a_bytes + scale_scratch if packed and not swap else max(a_bytes, scale_scratch)
                 scale_scratch = 0
     if mode == "tile" and not fp32_scale:
-        scale_tile = groups * rows
-        if groups >= 4 and scales.data_ptr() % 16 == 0 and affine_scales_stream(scales, rows, groups, warps):
+        if stream_exponents:
             scale_ring = sets * scale_tile
         elif scale_tile >= threads:
             # Swapping the operands materializes the full exponent layout.
@@ -441,7 +478,10 @@ def block_fp8_weight_only_batched_smem(c, args) -> int:
             scale_scratch = min(scale_tile, 4 * threads) if vector_exchange else scale_tile
         if not stream_b and not scale_ring:
             # The FP8 layout conversion reuses its scale scratch.
-            b_bytes = min(b_tile, threads * min(threads, max(128, bk)))
+            exchange_cols = min(threads, max(128, bk))
+            if ada:
+                exchange_cols = 256 if groups >= 4 else max(128, exchange_cols)
+            b_bytes = min(b_tile, threads * exchange_cols)
             scale_scratch = 0
         elif not stream_a and (swap or tma_b and newer):
             a_bytes = max(a_bytes, scale_scratch)

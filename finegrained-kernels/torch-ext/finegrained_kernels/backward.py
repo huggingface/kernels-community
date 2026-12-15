@@ -81,6 +81,7 @@ from .descriptors import maybe_descriptor, rebind_dgrad_descriptors, rebind_dgra
 from . import batched, grouped, matmul, moe
 from .matmul import split_k_reduce, split_k_workspace
 from .pruning.batched import dgrad_batched_smem
+from .pruning.dgrad import dgrad_mma_smem, dgrad_mma_tmem
 from .pruning.shared import (
     PATH_ANCHOR_AXES,
     block_within_dim_pruner,
@@ -379,7 +380,7 @@ def _dgrad_2d_configs():
             warp_spec_small_act_box_pruner(),
             dgrad_subtile_pruner(),
             descriptor_support_pruner(),
-            smem_pruner(),
+            exact_memory_pruner(dgrad_mma_smem, dgrad_mma_tmem, fallback=smem_pruner()),
         )
     },
 )
@@ -655,7 +656,7 @@ def dgrad_matmul_2d(
             warp_spec_compile_guard_pruner(),
             dgrad_subtile_pruner(),
             descriptor_support_pruner(),
-            smem_pruner(),
+            exact_memory_pruner(dgrad_mma_smem, dgrad_mma_tmem, fallback=smem_pruner()),
         )
     },
 )

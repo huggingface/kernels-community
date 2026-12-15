@@ -554,6 +554,92 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
 
 
 @requires_triton_38
+@pytest.mark.parametrize(
+    "layout,offset",
+    (("dense", ""), ("sorted", ""), ("scattered", ""), ("accumulate", ""), ("dense", "A"), ("scattered", "B")),
+)
+@pytest.mark.parametrize("cast", ("none", "activation", "weight", "both"))
+def test_full_precision_dgrad_matches_compiled_memory(layout, offset, cast):
+    n = k = 1024
+    grouped = layout != "dense"
+    backward = internals.backward
+    dgrad = internals.pruning.dgrad
+    dy_dtype = torch.float16 if cast in ("activation", "both") else torch.bfloat16
+    weight_dtype = torch.float16 if cast in ("weight", "both") else torch.bfloat16
+    dy = torch.zeros((256 if grouped else 16, n), dtype=dy_dtype)
+    weight = torch.zeros((4, n, k) if grouped else (n, k), dtype=weight_dtype)
+    if offset == "A":
+        dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
+    if offset == "B":
+        weight = weight.new_empty(weight.numel() + 1)[1:].view_as(weight)
+    if grouped:
+        expert_start = torch.arange(5, dtype=torch.int32) * 64
+        order = torch.arange(dy.shape[0], dtype=torch.int32)
+        indices = {}
+        if layout == "scattered":
+            indices = {"gather_idx": order, "scatter_idx": order}
+        elif layout == "accumulate":
+            indices = {"gather_idx": order // 2, "routed_idx": order, "num_input_rows": dy.shape[0] // 2}
+        kernel = backward.dgrad_matmul_grouped_kernel
+        launch = capture_launch(kernel, backward.dgrad_matmul_grouped, dy, weight, None, expert_start, 32, 1, **indices)
+    else:
+        kernel = backward.dgrad_matmul_2d_kernel
+        launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, weight, None, 32, 1)
+    limit = shared.sm_shared_memory_limit()
+    with patch.object(shared, "TMEM_COLUMNS", float("inf")):
+        configs = configs_without_shared_memory_pruning(kernel, launch)
+    kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
+    assert configs
+    for config in allocation_cases(configs, launch, dgrad.dgrad_mma_smem, limit, mma_path=dgrad.dgrad_tcgen05):
+        actual = allocate_config(kernel, config, launch)
+        predicted = (dgrad.dgrad_mma_smem(config, launch), dgrad.dgrad_mma_tmem(config, launch))
+        assert predicted == (actual.shared, actual.tmem), (str(config), predicted, actual[:2])
+        assert (repr(config) in kept) == (actual.shared <= limit and actual.tmem <= shared.TMEM_COLUMNS), str(config)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("grouped", (False, True))
+@pytest.mark.parametrize("weights", ("fp8_128x128", "mxfp4", "int4"))
+def test_quantized_dgrad_tensor_memory(grouped, weights):
+    backward = internals.backward
+    n = k = 1024
+    experts = 4 if grouped else 1
+    w, scales, _ = WEIGHTS[weights]["make"](n, k, experts)
+    bits = 4 if weights == "int4" else 0
+    if bits:
+        group, row_div = k // scales.shape[-1], 1
+    else:
+        w, scales, group, row_div = backward._dgrad_operands(w, scales)
+    dy = torch.zeros((256, n), dtype=torch.bfloat16)
+    if grouped:
+        start = torch.arange(experts + 1, dtype=torch.int32) * 64
+        kernel = backward.dgrad_matmul_grouped_kernel
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_grouped, dy, w, scales, start, group, row_div, int_bits=bits,
+        )
+    else:
+        kernel = backward.dgrad_matmul_2d_kernel
+        launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, w[0], scales[0], group, row_div, int_bits=bits)
+    with patch.object(shared, "sm_shared_memory_limit", return_value=float("inf")):
+        kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
+        with patch.object(shared, "TMEM_COLUMNS", float("inf")):
+            configs = configs_without_shared_memory_pruning(kernel, launch)
+    dgrad = internals.pruning.dgrad
+    sample = [
+        c for c in configs if c.num_stages == 2 and c.num_warps == 4 and c.kwargs.get("GROUP_SIZE_M") in (None, 1)
+        and c.kwargs["BLOCK_SIZE_M"] in (64, 128) and c.kwargs["BLOCK_SIZE_N"] == 128
+        and c.kwargs["BLOCK_SIZE_K"] in (64, 512)
+        and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+        and (bits != 4 or shared.is_triton_greater_or_equal("3.9") or c.kwargs.get("N_SUBTILES", 1) == 1)
+    ]
+    assert sample
+    for config in sample:
+        actual = allocate_config(kernel, config, launch).tmem
+        assert dgrad.dgrad_mma_tmem(config, launch) == actual, str(config)
+        assert (repr(config) in kept) == (actual <= shared.TMEM_COLUMNS), str(config)
+
+
+@requires_triton_38
 @pytest.mark.parametrize("bits", (2, 4))
 @pytest.mark.parametrize("grouped", (False, True))
 def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):
@@ -906,7 +992,7 @@ def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, 
 
 
 @requires_triton_38
-@pytest.mark.parametrize("cuda_arch", (90, 100, 120, sm121))
+@pytest.mark.parametrize("cuda_arch", (89, 90, 100, 120, sm121))
 @pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
 @pytest.mark.parametrize(
     "gate,offset,k",

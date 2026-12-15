@@ -208,7 +208,7 @@ def configs_without_shared_memory_pruning(kernel, launch):
     return sweep_configs(configs)
 
 
-def allocation_cases(configs, launch, model, limit=None):
+def allocation_cases(configs, launch, model, limit=None, *, mma_path=None):
     """Take two tiles per lowering, covering the allocation range or the fit boundary."""
     cases = defaultdict(list)
     for config in configs:
@@ -216,11 +216,11 @@ def allocation_cases(configs, launch, model, limit=None):
         bm = shared.config_dim(config, launch, "BLOCK_SIZE_M")
         bn = shared.config_dim(config, launch, "BLOCK_SIZE_N")
         m_side = shared.weight_rows(launch, bn) if meta.get("SWAP_AB") else bm
-        mma = shared.tcgen05_dot(m_side, config.num_warps)
+        mma = shared.tcgen05_dot(m_side, config.num_warps) if mma_path is None else mma_path(config)
         choices = tuple((name, value) for name, value in sorted(meta.items()) if type(value) not in (int, float))
         split = (meta.get("K_SLICES", 1) > 1, meta.get("SPLIT_K", 1) > 1)
         size = model(config, launch)
-        cases[choices, mma, config.num_ctas, split].append((size, config))
+        cases[choices, mma, config.num_ctas, split, meta.get("N_SUBTILES", 1)].append((size, config))
 
     for tiles in cases.values():
         smallest = min(tiles, key=lambda tile: tile[0])

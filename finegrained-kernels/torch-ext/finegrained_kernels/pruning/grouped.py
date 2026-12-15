@@ -35,6 +35,7 @@ from ..compat import (
 )
 from ..descriptors import rebind_grouped_descriptors, rebind_grouped_mx_descriptors
 from ..scheduling import fill_packed_schedule
+from .dgrad import dgrad_descriptor_workers
 from .shared import (
     accumulator_buffers,
     affine_scales_stream,
@@ -91,6 +92,17 @@ def dgrad_subtile_pruner(min_rows: int = 16):
         bn = config_dim(c, args, "BLOCK_SIZE_N")
         if not meta.get("WARP_SPEC") or tma_a and not tma_b or bn // sub < min_rows:
             return False
+        if (
+            tma_a and tma_b and c.num_warps == 8 and meta["BLOCK_SIZE_M"] >= 64
+            and args["A"].dtype == torch.float16 and args["B"].dtype in (torch.bfloat16, torch.float16)
+            and args.get("Bs") is None and is_sm10x()
+            and is_triton_greater_or_equal("3.8") and not is_triton_greater_or_equal("3.9")
+        ):
+            cast_b = args["B"].dtype == torch.float16
+            workers = dgrad_descriptor_workers(c, True, cast_b, False)
+            # B200 / Triton 3.8: shrinking the FP16 to TMEM worker failed relayout in 94 two-subtile probes.
+            if workers[int(cast_b)] < c.num_warps and (not cast_b or c.num_stages > 2):
+                return False
         if (
             tma_b and not tma_a and c.num_warps in (4, 8) and meta["BLOCK_SIZE_M"] >= 64
             and args.get("INT_BITS") in (2, 4) and args.get("BsGlobal") is None and is_sm10x()
