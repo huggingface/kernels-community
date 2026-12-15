@@ -291,21 +291,36 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     return max(loop, store)
 
 
-def sm12_exponent_dgrad_smem(c, args):
-    """The scale and encoded-value exchanges of an ordinary SM12x warp-MMA loop."""
+def sm12_quantized_mma_smem(c, args):
+    """Operand rings and weight conversion of an ordinary SM12x warp-MMA loop."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     sets, warps = c.num_stages - 1, c.num_warps
     tma_a, tma_b = tma_operands(c)
     offset = args["A"].data_ptr() % 16 != 0
-    cast = args["A"].dtype == torch.float16
+    integer = args["INT_BITS"]
+    cast = not integer and args["A"].dtype == torch.float16
+    newer = is_triton_greater_or_equal("3.9")
     a_tile = 2 * bm * bn
     synchronous = offset or not tma_a and a_tile < 128 * warps
     activation = a_tile if synchronous else sets * a_tile
-    weights = sets * bn * bk * tma_b
+    values = bn * bk
     group = args["SCALE_GROUP_K"]
     groups = max(1, bk // group)
     split = c.kwargs.get("SPLIT_K", 1) > 1
-    if tma_b:
+    weights = sets * values * (integer or 8) // 8 if integer or tma_b else 0
+    if integer:
+        exchange = 2 * values
+        if integer < 8:
+            # With a single scale group, a warp that retains one decoded
+            # register repetition exchanges a half panel.
+            half_panel = bk <= group and (warps == 16 or bk == 8 * warps or warps == 2 and bk == 64 and bm >= 128)
+            exchange = min(exchange, (512 if half_panel else 1024) * warps)
+            if newer and tma_b and not tma_a:
+                if offset:
+                    activation, exchange = max(activation, exchange), 0
+                elif synchronous:
+                    activation = 0
+    elif tma_b:
         exchange = 0
         # With a shared exponent the loader can exchange the row panel even
         # when the subtile has fewer scale values than threads.
@@ -320,7 +335,7 @@ def sm12_exponent_dgrad_smem(c, args):
         # reusing that space for the scale exchange.
         exchange = min(bn * bk, (1024 if warps == 16 and bk == 64 else 512) * warps)
 
-    if synchronous and (cast or tma_b and is_triton_greater_or_equal("3.9")):
+    if not integer and synchronous and (cast or tma_b and newer):
         activation, exchange = max(activation, exchange), 0
     queues = (8 * sets,) * (tma_a + tma_b if cast else int(tma_a or tma_b))
     loop = shared_memory_end(activation + weights + exchange, queues)
