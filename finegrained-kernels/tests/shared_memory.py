@@ -2,7 +2,7 @@
 
 import math
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import product
 from unittest.mock import patch
 
@@ -64,6 +64,28 @@ def configs_without_shared_memory_pruning(kernel, launch):
     with patch.object(shared, "sm_shared_memory_limit", return_value=float("inf")):
         configs = kernel.early_config_prune(kernel.configs, launch)
     return sweep_configs(configs)
+
+
+def tensor_allocation_cases(configs, launch, limit=None):
+    """Take two tiles per lowering, covering the allocation range or the fit boundary."""
+    cases = defaultdict(list)
+    for config in configs:
+        meta = config.kwargs
+        m_side = shared.weight_rows(launch, meta["BLOCK_SIZE_N"]) if meta["SWAP_AB"] else meta["BLOCK_SIZE_M"]
+        mma = shared.tcgen05_dot(m_side, config.num_warps)
+        choices = tuple((name, value) for name, value in sorted(meta.items()) if type(value) not in (int, float))
+        size = dense.tensor_2d_smem(config, launch)
+        cases[choices, mma, config.num_ctas].append((size, config))
+
+    for tiles in cases.values():
+        smallest = min(tiles, key=lambda tile: tile[0])
+        largest = max(tiles, key=lambda tile: tile[0])
+        if limit is not None:
+            smallest = max((tile for tile in tiles if tile[0] <= limit), key=lambda tile: tile[0], default=smallest)
+            largest = min((tile for tile in tiles if tile[0] > limit), key=lambda tile: tile[0], default=largest)
+        yield smallest[1]
+        if smallest[1] is not largest[1]:
+            yield largest[1]
 
 
 def compile_config(kernel, config, launch):

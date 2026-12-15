@@ -784,6 +784,26 @@ def mx_grouped_smem(c, args) -> int:
             and args["A"].dtype == args["B"].dtype and 16 <= bm <= 128):
         return mx_affine_smem(c, args, bm, rows, bk, sb, per_set)
 
+    if swap and tcgen05_dot(rows, warps) and not k.get("WARP_SPEC"):
+        # The swapped MMA keeps its token scales affine below a 128-row tile.
+        a_scales = bm * sb
+        b_scales = rows * sb
+        a_stream = affine_scales_stream(args["As"], bm, sb, warps)
+        b_stream = swizzled or affine_scales_stream(args["Bs"], rows, sb, warps)
+        sets = stages - 1
+        size = sets * (per_set + a_stream * a_scales + b_stream * b_scales)
+        scratch = max(0 if a_stream else a_scales, 0 if b_stream else b_scales)
+        transfer = (8 * sets,) if any(tma_operands(c)) or swizzled else ()
+        # The MMA completion barrier reuses a full shared conversion tile.
+        completion = () if scratch >= 128 else (8,)
+        return shared_memory_end(size + scratch, transfer + completion, 16)
+
+    if swizzled and not swap and bm >= 128 and rows >= 128:
+        if not k.get("WARP_SPEC") or (
+            args.get("GatherIdx") is not None and args.get("OUTPUT_FORMAT") == "mxfp8"
+        ):
+            return _mx_grouped_swizzled_smem(c, args, bm, rows, sb, per_set, tc)
+
     if swizzled:
         per_set += (bm + rows) * sb
     else:
@@ -794,6 +814,44 @@ def mx_grouped_smem(c, args) -> int:
     # its decoded weight tile and the scale-broadcast scratch (<= 8 B a thread, measured)
     upcast = 2 * bk * rows + 256 * warps if tc and not swap and bm == 64 else 0
     return sets * per_set + upcast
+
+
+def _mx_grouped_swizzled_smem(c, args, bm, rows, sb, values, tc):
+    """Operand and swizzled-scale rings, with the partition handoffs of the grouped loop."""
+    k = c.kwargs
+    stages = c.num_stages
+    tma_a, tma_b = tma_operands(c)
+    scales = (bm + rows) * sb
+    if not k.get("WARP_SPEC"):
+        sets = stages if tc else stages - 1
+        # The native MMA and the newer warp MMA pipeline fold the activation
+        # transfer into its scale barrier.
+        transfers = 2 + tma_b + (tma_a and not tc and not is_triton_greater_or_equal("3.9"))
+        barriers = (8 * sets,) * transfers + ((16,) if tc else ())
+        return shared_memory_end(sets * (values + scales), barriers, 16)
+
+    if not tc:
+        size = (stages - 1) * values + stages * scales
+        return shared_memory_end(size, (8 * stages,) * 4, 16) + 4
+
+    size = stages * (values + scales)
+    transfer = (8 * stages, 8 * stages)
+    if k.get("PIPELINE", "k_loop") != "k_loop":
+        # The output layouts overlap the scale rings. Gather exchanges half the i32 row indices.
+        size += bm * k["BLOCK_SIZE_N"] * args["C"].element_size() // 4 + 2 * bm
+        schedule = () if k.get("PACKED_SCHEDULE") else (4 * args["NUM_EXPERTS_POW2"],) * 2
+        return shared_memory_end(size, transfer + schedule + (8, 8), 16) + 4
+
+    size += 4 * bm
+    if tma_a and tma_b:
+        # Two value rings, two rank-six scale rings, three barriers and a
+        # rank-one row-index memdesc. Also four descriptors, a TMEM handle
+        # and five scalar arguments.
+        captures = 2 * (8 + 3 * 4) + 2 * (8 + 6 * 4) + 3 * (8 + 2 * 4) + 12 + 5 * 8 + 5 * 4
+        return shared_memory_end(size + captures, transfer + (8, 8), 16) + 4
+    if not tma_b:
+        size += 4 * rows
+    return shared_memory_end(size, transfer + (16, 8, 8), 16) + 2 * c.num_warps
 
 
 def mx_weight_only_grouped_smem(c, args) -> int:
@@ -816,7 +874,7 @@ def mx_weight_only_grouped_smem(c, args) -> int:
     scaled = k.get("COMPUTE_MODE") == "dot_scaled"
     tc = tcgen05_dot(rows if scaled else bm, c.num_warps)
     b_tile = rows * k_bytes(args["B"], bk)
-    if not ws and c.num_warps in (4, 8) and args["Bs"].dtype == torch.uint8:
+    if not ws and c.num_warps in (2, 4, 8) and args["Bs"].dtype == torch.uint8:
         sets = stages - 1
         size = sets * (a_tile + b_tile)
         transfer = (8 * sets,) * (tma_a + tma_b)
@@ -837,14 +895,15 @@ def mx_weight_only_grouped_smem(c, args) -> int:
             return shared_memory_end(size + scratch, transfer, 16)
 
         size += 2 * rows * bk if tc else a_tile
-        narrow_scales = rows == 32 and bk == 128 and c.num_warps == 8
-        scale_copy = (not tma_b or (not fp4 if tc else older_lowering)) and not narrow_scales
+        threads = 32 * c.num_warps
+        scale_copy = scale_tile >= threads and (not tma_b or (not fp4 if tc else older_lowering))
         if scale_copy:
             if tc:
                 size += min(2 * scale_tile, 512 * c.num_warps)
             else:
-                size += min(rows, 32 * c.num_warps) * (bk // 32)
-        return shared_memory_end(size, ((16,) if tc else ()) + transfer, 16)
+                size += min(rows, threads) * (bk // 32)
+        barriers = ((16,) if tc else ()) + transfer
+        return shared_memory_end(size, sorted(barriers, reverse=True), 16)
 
     if scaled:
         extra = a_tile + (4 * rows * bm if ws and (tma_a or tma_b) else 0)

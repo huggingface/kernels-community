@@ -41,7 +41,11 @@ def int_weight_only_batched_smem(c, args) -> int:
     weight_tile = rows * (bk * 4 * args["B"].shape[-1] // args["K"])
     _, tma_b = tma_operands(c)
     if k.get("COMPUTE_MODE") == "scalar":
-        return shared_memory_end(weight_tile, (8,), 16) if tma_b else 0
+        transfer = shared_memory_end(weight_tile, (8,), 16) if tma_b else 0
+        if args["A"].dtype == args["Bs"].dtype == torch.bfloat16:
+            scratch = _int_scalar_bf16_scratch(rows, bk, warps, args["INT_BITS"], args["SCALE_GROUP_K"])
+            return max(transfer, scratch)
+        return transfer
     bm = config_dim(c, args, "BLOCK_SIZE_M")
     a_tile = bm * bk * args["A"].element_size()
     if args["A"].dtype not in (torch.bfloat16, torch.float16):
@@ -67,6 +71,24 @@ def int_weight_only_batched_smem(c, args) -> int:
     staging = max(a_tile, scratch) if reuse_a else a_tile + scratch
     size = (stages - 1) * weight_tile + a_stages * a_tile + max(staging, accumulator_scratch)
     return shared_memory_end(size, (8 * (stages - 1),), 16) if tma_b else size
+
+
+def _int_scalar_bf16_scratch(rows, bk, warps, bits, scale_group):
+    """Peak of the nonoverlapping layout conversions in the BF16 scalar dot."""
+    threads = 32 * warps
+    if bits == 8:
+        # Packed pairs use one byte per weight and up to 64 bytes per
+        # thread. The expanded product layout exchanges eight FP32 values per thread.
+        values = rows * bk
+        return max(min(values, 64 * threads), 4 * min(values, 8 * threads))
+
+    group_tile = rows * max(1, bk // scale_group)
+    scales = min(4 * group_tile, 16 * threads) if group_tile >= threads else 0
+    # The packed half-word products have one partial per eight K values.
+    # The cross-warp exchange has one i32 per thread until rows split the warp layout.
+    partials = bk // 8
+    reduction = 4 * max(threads, partials) if threads <= 8 * partials else 8 * partials
+    return max(4 * rows, scales, reduction)
 
 
 def gate_tile_cap_pruner(max_bn: int = 32):
@@ -217,6 +239,34 @@ def tensor_batched_smem(c, args) -> int:
     return shared_memory_end(sum(tiles) + scratch, barriers, 16)
 
 
+def _mx_batched_scalar_smem(c, args, rows, bk, weight_row_bytes, tma_b):
+    """Shared staging in the scalar reduction and its output conversion."""
+    if tma_b:
+        return shared_memory_end(rows * weight_row_bytes, (8,), 16)
+
+    threads = 32 * c.num_warps
+    groups = bk // args["SCALE_GROUP_K"]
+    scale_tile = rows * groups
+    store = rows * (4 if args.get("GATE") else args["C"].element_size())
+    activation_format = args.get("ACTIVATION_FORMAT")
+    if args["A"].dtype in FP4_STORAGE:
+        if args.get("SWIZZLED_SCALES") and rows >= 128:
+            # With pointer weights the swizzled scales have their own TMA buffer.
+            return shared_memory_end(scale_tile, (8,), 16)
+        token = 2 * bk if bk <= threads <= bk * rows // 32 else 0
+        reduced = 4 * min(scale_tile, 8 * threads) if scale_tile >= 4 * threads else 0
+    elif activation_format == "mxfp4":
+        token = 4 * threads if bk >= threads else 2 * bk if threads <= 4 * bk else 0
+        # A two-group layout exchanges twice as many rows per warp as the wider layouts.
+        groups_per_thread = 8 if groups == 2 else groups
+        reduced = 4 * min(scale_tile, groups_per_thread * threads) if scale_tile >= 2 * threads else 0
+    else:
+        # FP8 uses word products and exchanges the reduced scale groups.
+        token = bk
+        reduced = 4 * min(rows, 4 * threads) * groups if scale_tile >= threads else 0
+    return max(store, token, reduced)
+
+
 def mx_batched_smem(c, args) -> int:
     """Weight and scale rings, token staging, and barriers in the batched scaled dot."""
     k = c.kwargs
@@ -227,7 +277,7 @@ def mx_batched_smem(c, args) -> int:
     _, tma_b = tma_operands(c)
     b_k = k_bytes(b, bk)
     if k.get("COMPUTE_MODE") != "dot_scaled":
-        return shared_memory_end(rows * b_k, (8,), 16) if tma_b else 0
+        return _mx_batched_scalar_smem(c, args, rows, bk, b_k, tma_b)
     fp4_acts = a.dtype in FP4_STORAGE or args.get("ACTIVATION_FORMAT") in ("mxfp4", "nvfp4")
     swap = k.get("SWAP_AB")
     if swap and b.dtype in FP4_STORAGE and not fp4_acts and tcgen05_dot(rows, warps):

@@ -16,6 +16,7 @@ from shared_memory import (
     dense,
     measure_tensor_shared,
     shared,
+    tensor_allocation_cases,
     tensor_kernel,
     tensor_launch,
 )
@@ -44,6 +45,7 @@ def test_tensor_2d_shared_matches_compiled_kernel(epilogue):
     assert {config.kwargs["BLOCK_SIZE_N"] for config in plain_k_loop} == {32, 64, 128, 256}
     assert {config.kwargs["BLOCK_SIZE_K"] for config in plain_k_loop} == {64, 128, 256, 512}
     assert {config.kwargs["PIPELINE"] for config in configs} == {"k_loop", "tile_loop", "flattened"}
+    configs = list(tensor_allocation_cases(configs, launch))
     with ThreadPoolExecutor(max_workers=8) as executor:
         allocations = executor.map(measure_tensor_shared, configs, repeat(launch))
         for config, compiled in zip(configs, allocations, strict=True):
@@ -62,6 +64,7 @@ def test_tensor_2d_swapped_shared_matches_compiled_kernel(m, gate):
     launch = tensor_launch(gate, False, torch.bfloat16, m=m)
     configs = [c for c in configs_without_shared_memory_pruning(tensor_kernel, launch) if c.kwargs["SWAP_AB"]]
     assert configs
+    configs = list(tensor_allocation_cases(configs, launch))
     with ThreadPoolExecutor(max_workers=8) as executor:
         for config, compiled in zip(configs, executor.map(measure_tensor_shared, configs, repeat(launch)), strict=True):
             predicted = dense.tensor_2d_smem(config, launch)
@@ -78,22 +81,10 @@ def test_tensor_2d_swapped_shared_matches_compiled_kernel(m, gate):
 def test_tensor_2d_pruning_matches_compiled_limit(epilogue, weight_layout):
     launch = tensor_launch(*epilogue, m=272, weight_layout=weight_layout)
     limit = shared.sm_shared_memory_limit()
-    nearest = {}
-    for config in configs_without_shared_memory_pruning(tensor_kernel, launch):
-        meta = config.kwargs
-        predicted = dense.tensor_2d_smem(config, launch)
-        # Preserve distinct operand, pipeline, warp, and small/large MMA paths.
-        key = (
-            meta.get("A_MEMORY_MODE"), meta.get("B_MEMORY_MODE"), meta.get("SWAP_AB"),
-            meta.get("PIPELINE"), meta.get("WARP_SPEC"), meta["BLOCK_SIZE_M"], config.num_warps,
-            predicted <= limit,
-        )
-        distance = abs(predicted - limit)
-        if key not in nearest or distance < nearest[key][0]:
-            nearest[key] = distance, predicted, config
-    assert nearest
+    configs = configs_without_shared_memory_pruning(tensor_kernel, launch)
+    candidates = list(tensor_allocation_cases(configs, launch, limit))
+    assert candidates
     kept = {repr(c) for c in tensor_kernel.early_config_prune(tensor_kernel.configs, launch)}
-    candidates = [config for _, _, config in nearest.values()]
     with ThreadPoolExecutor(max_workers=8) as executor:
         allocations = executor.map(measure_tensor_shared, candidates, repeat(launch))
         for config, compiled in zip(candidates, allocations, strict=True):
@@ -315,6 +306,59 @@ def test_mx_grouped_affine_shared_matches_compiled_kernel(weights):
 @pytest.mark.slow
 @pytest.mark.skipif(
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="grouped scaled MMA allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize(("weights", "swizzled"), (("mxfp4", False), ("mxfp8", False), ("mxfp8", True)))
+def test_mx_grouped_swapped_shared_matches_compiled_kernel(weights, swizzled):
+    problem = Problem(weights=weights, S=64, E=4, N=1024, K=2048, swizzled=swizzled)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    configs = [
+        config for config in configs_without_shared_memory_pruning(kernel, launch)
+        if config.kwargs["SWAP_AB"] and not config.kwargs["WARP_SPEC"]
+        and config.kwargs["BLOCK_SIZE_N"] == 128 and config.num_warps == 4
+        and (config.kwargs["BLOCK_SIZE_M"], config.kwargs["BLOCK_SIZE_K"], config.num_stages)
+        in ((16, 128, 2), (32, 256, 4))
+    ]
+    assert configs
+    for config in configs:
+        compiled = compile_config(kernel, config, launch)
+        predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
+        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="grouped swizzled scales require Triton 3.8+ on sm_10x",
+)
+def test_mx_grouped_swizzled_shared_matches_compiled_kernel():
+    problem = Problem(
+        weights="mxfp8", activation_format="mxfp8", swizzled=True, gate=True, quantize_output=True,
+        S=64, E=4, N=1024, K=2048,
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    configs = [
+        config for config in configs_without_shared_memory_pruning(kernel, launch)
+        if not config.kwargs["SWAP_AB"] and config.kwargs["BLOCK_SIZE_M"] == 128
+        and config.kwargs["BLOCK_SIZE_N"] == config.kwargs["BLOCK_SIZE_K"] == 128
+        and (config.num_warps, config.num_stages) in ((2, 2), (4, 5), (16, 2))
+    ]
+    assert {config.kwargs["PIPELINE"] for config in configs} == {"k_loop", "tile_loop", "flattened"}
+    for config in configs:
+        compiled = compile_config(kernel, config, launch)
+        predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
+        assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
     reason="dense MX TMA allocation model requires Triton 3.8+ on sm_10x",
 )
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))
@@ -393,6 +437,36 @@ def test_int_batched_dot_shared_matches_compiled_kernel():
         compiled = compile_config(kernel, config, launch)
         predicted = internals.pruning.batched.int_weight_only_batched_smem(config, launch)
         assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="scalar shared-memory layouts require Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("weights", ("int2", "int4", "int8", "mxfp4", "mxfp8", "nvfp4"))
+def test_batched_scalar_shared_matches_compiled_kernel(weights):
+    integer = weights.startswith("int")
+    problem = Problem(weights=weights, gate=True, swizzled=weights == "nvfp4", zero_points=integer, S=32, N=512, K=1024)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    if integer:
+        kernel = internals.batched.int_weight_only_matmul_batched_kernel
+        model = internals.pruning.batched.int_weight_only_batched_smem
+    else:
+        kernel = internals.batched.mx_dynamic_matmul_batched_kernel
+        model = internals.pruning.batched.mx_batched_smem
+    launch = capture_launch(kernel, _op, problem, "batched", a, ids, b, scales, global_scale)
+    configs = [
+        config for config in configs_without_shared_memory_pruning(kernel, launch)
+        if config.kwargs["COMPUTE_MODE"] == "scalar" and config.num_stages == 2
+        and (config.kwargs["BLOCK_SIZE_N"], config.kwargs["BLOCK_SIZE_K"], config.num_warps)
+        in ((32, 64, 8), (128, 512, 4))
+    ]
+    assert {config.kwargs["B_MEMORY_MODE"] for config in configs} == {"pointer", "host_descriptor"}
+    for config in configs:
+        compiled = compile_config(kernel, config, launch)
+        assert model(config, launch) == compiled.metadata.shared, str(config)
 
 
 @pytest.mark.skipif(
