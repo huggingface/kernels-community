@@ -747,7 +747,7 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
 @pytest.mark.parametrize(
     "cuda_arch,weights",
     tuple((arch, weights) for arch in (80, 89) for weights in ("int2", "int4", "int8"))
-    + tuple((89, weights) for weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4")),
+    + tuple((89, weights) for weights in ("fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4")),
 )
 @pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
 def test_dgrad_mma_v2_shared_matches_compiled_limit(weights, layout):

@@ -13,7 +13,7 @@ def dgrad_mma_v2_quantized_smem(c, args):
     warps, sets = c.num_warps, c.num_stages - 1
     values = bn * bk
     activation = 2 * bm * bn
-    descriptor_a, _ = tma_operands(c)
+    descriptor_a, descriptor_b = tma_operands(c)
     if not descriptor_a and args["A"].data_ptr() % 16 == 0 and activation >= 128 * warps:
         activation *= sets
     bits = args["INT_BITS"]
@@ -24,11 +24,23 @@ def dgrad_mma_v2_quantized_smem(c, args):
             # A 16-element K span per warp preserves a second decoded register repetition.
             decoded = min(decoded, (2048 if bk == 16 * warps else 1024) * warps)
     else:
-        # Decoding MXFP4 needs only the converted tile. FP8 with FP32 scales
-        # also stages the per-row affine scales across the refill iterations.
         fp4 = args["WEIGHT_VALUES_PER_BYTE"] > 1
-        scale_groups = max(1, bk // args["SCALE_GROUP_K"])
-        packed = 0 if fp4 else sets * 4 * bn * scale_groups
+        packed = 0
+        if not fp4 and args["Bs"].dtype == torch.float32:
+            # The affine scale tile is pipelined beside the FP32-scale decode.
+            scale_groups = max(1, bk // args["SCALE_GROUP_K"])
+            packed = sets * 4 * bn * scale_groups
+        elif not fp4:
+            # Exponent-scaled FP8 exchanges the encoded values before decoding.
+            lane_exchange = 512 * warps
+            if warps == 16 and bn >= 256 and bk == 64:
+                lane_exchange = values
+            if descriptor_b and "STORE" not in args and bn == 128:
+                if bm == 128 and bk == 64:
+                    lane_exchange = values
+                elif not descriptor_a and bm >= 128 and bk >= 128:
+                    lane_exchange = 4096 * warps
+            decoded = min(values, lane_exchange)
         if descriptor_a and args["A"].dtype == torch.float16:
             # Emulated A descriptor exchange and decoded B reuse the same slot.
             activation, decoded = max(activation, decoded), 0

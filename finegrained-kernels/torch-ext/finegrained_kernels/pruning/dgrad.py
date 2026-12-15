@@ -362,10 +362,7 @@ def dgrad_mma_smem(c, args):
     major, minor = torch.cuda.get_device_capability() if is_nvidia() else (0, 0)
     if args["Bs"] is not None:
         integer = args["INT_BITS"]
-        affine_ada = minor == 9 and (
-            args["WEIGHT_VALUES_PER_BYTE"] > 1 or args["Bs"].dtype == torch.float32
-        )
-        if major == 8 and (integer or affine_ada) and b.is_contiguous():
+        if major == 8 and (integer or minor == 9) and b.is_contiguous():
             meta = c.kwargs
             if meta.get("WARP_SPEC") or meta.get("SWAP_AB"):
                 return None
