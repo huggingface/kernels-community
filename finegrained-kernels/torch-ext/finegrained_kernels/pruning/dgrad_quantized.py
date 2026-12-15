@@ -7,6 +7,33 @@ from ..compat import is_triton_greater_or_equal
 from .shared import mma_v2_store_smem, shared_memory_end, tma_operands
 
 
+def int_dgrad_mma_v2_smem(c, args):
+    """Packed value ring, decoded-weight exchange and store for SM8x integer dgrad."""
+    bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    warps, sets = c.num_warps, c.num_stages - 1
+    values = bn * bk
+    activation = 2 * bm * bn
+    descriptor_a, _ = tma_operands(c)
+    if not descriptor_a and args["A"].data_ptr() % 16 == 0 and activation >= 128 * warps:
+        activation *= sets
+    bits = args["INT_BITS"]
+    packed = sets * values * bits // 8
+    decoded = 2 * values
+    if bits in (2, 4):
+        # A 16-element K span per warp preserves a second decoded register repetition.
+        exchange = (2048 if bk == 16 * warps else 1024) * warps
+        decoded = min(decoded, exchange)
+    width = args["C"].element_size()
+    if width == 2 and warps == 16:
+        store = 2 * bm * min(bk, 256)
+    else:
+        store = mma_v2_store_smem(bm, bk, bk, warps, width)
+    if width == 2 and bm <= 32 * warps and bk <= 128:
+        # Vectorized contiguous stores can retain the whole shared row span.
+        store = max(store, 2 * bm * min(bk, 16 * warps))
+    return max(activation + packed + decoded, store)
+
+
 def _swapped_tcgen_smem(c, packed, decoded, a_tile, b_ring, scale, *, cast_a, offset_a, integer):
     bn = c.kwargs["BLOCK_SIZE_N"]
     tma_a, tma_b = tma_operands(c)

@@ -18,7 +18,7 @@ import torch
 import triton
 
 from ..compat import is_nvidia, is_sm10x, is_triton_greater_or_equal
-from .dgrad_quantized import quantized_dgrad_smem
+from .dgrad_quantized import int_dgrad_mma_v2_smem, quantized_dgrad_smem
 from .shared import (
     UnsupportedSharedMemoryTarget,
     mma_v2_store_smem,
@@ -367,7 +367,17 @@ def dgrad_mma_smem(c, args):
     a, b = args["A"], args["B"]
     if not is_triton_greater_or_equal("3.8") or a.dtype not in (torch.bfloat16, torch.float16) or not a.is_contiguous():
         raise UnsupportedSharedMemoryTarget
+    major = torch.cuda.get_device_capability()[0] if is_nvidia() else 0
     if args["Bs"] is not None:
+        if major == 8 and args["INT_BITS"] and b.is_contiguous():
+            meta = c.kwargs
+            if meta.get("WARP_SPEC") or meta.get("SWAP_AB"):
+                return None
+            if any(meta.get(axis, 1) > 1 for axis in ("K_SLICES", "N_SUBTILES", "SPLIT_K")):
+                return None
+            if any(args.get(tensor) is not None for tensor in ("Bz", "Perm", "BsGlobal")):
+                return None
+            return int_dgrad_mma_v2_smem(c, args)
         if not (is_sm10x() and b.is_contiguous()):
             raise UnsupportedSharedMemoryTarget
         tcgen = dgrad_tcgen05(c)
@@ -385,7 +395,6 @@ def dgrad_mma_smem(c, args):
         return quantized_dgrad_smem(c, args, tcgen)
     if b.dtype not in (torch.bfloat16, torch.float16):
         raise UnsupportedSharedMemoryTarget
-    major = torch.cuda.get_device_capability()[0] if is_nvidia() else 0
     if major == 9 and b.is_contiguous():
         m = c.kwargs
         bm, bk = m["BLOCK_SIZE_M"], m["BLOCK_SIZE_K"]

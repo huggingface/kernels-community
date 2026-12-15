@@ -729,6 +729,39 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
 
 
 @requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (80, 89))
+@pytest.mark.parametrize("bits", (2, 4, 8))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+def test_integer_dgrad_mma_v2_shared_matches_compiled_limit(bits, layout):
+    n, k = 1024, 2048
+    experts = 1 if layout == "dense" else 4
+    weight, scales, _ = WEIGHTS[f"int{bits}"]["make"](n, k, experts)
+    dy = torch.zeros((16 if layout == "dense" else 256, n), dtype=torch.float16)
+    backward = internals.backward
+    group_k = k // scales.shape[-1]
+    if layout == "dense":
+        kernel = backward.dgrad_matmul_2d_kernel
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_2d, dy, weight[0], scales[0], group_k, 1, int_bits=bits,
+        )
+    else:
+        order = torch.arange(dy.shape[0], dtype=torch.int32) if layout == "scattered" else None
+        starts = torch.arange(experts + 1, dtype=torch.int32) * 64
+        kernel = backward.dgrad_matmul_grouped_kernel
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_grouped, dy, weight, scales, starts, group_k, 1,
+            int_bits=bits, gather_idx=order, scatter_idx=order,
+        )
+    dgrad = internals.pruning.dgrad
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs.get("WARP_SPEC") and not c.kwargs.get("SWAP_AB")
+        and all(c.kwargs.get(axis, 1) == 1 for axis in ("K_SLICES", "SPLIT_K", "N_SUBTILES"))
+    ]
+    assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs)
+
+
+@requires_triton_38
 @pytest.mark.parametrize("bits", (2, 4))
 @pytest.mark.parametrize("grouped", (False, True))
 def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):
