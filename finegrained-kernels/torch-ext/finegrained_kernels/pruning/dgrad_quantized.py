@@ -194,6 +194,14 @@ def quantized_dgrad_smem(c, args, tcgen):
                 decode = min(512 * warps, 2 * b_values)
             elif tma_b and bk >= 512:
                 decode = min(4096 * warps, 2 * b_values)
+        if m.get("WARP_SPEC") and tma_a and tma_b:
+            # Separate producer queues feed the activation and the decoded weight.
+            queues = (8 * stages,) * 4 + (8,) * 4
+            gathered = args.get("ScatterIdx") is not None
+            captures = 208 + 4 * (grouped + (block_exponents or bool(integer))) + 8 * gathered
+            exchange = 2 * full_scale if (mx_exponents or integer == 8) and full_scale >= 32 * warps else 0
+            tiles = stages * (a_tile + packed) + decoded + 4 * bm * gathered
+            return shared_memory_end(tiles + max(captures, scale, decode, exchange), queues) + 4
         transfer = (8 * sets,) if cast_a and (tma_a or tma_b) else (8 * stages * tma_a, 8 * sets * tma_b)
         buffers = tuple(sorted((16, *(size for size in transfer if size)), reverse=True))
         return shared_memory_end(activation + b_ring + decoded + scale + decode, buffers)

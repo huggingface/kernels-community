@@ -10,6 +10,8 @@ lowering.
 TTGIR is target-specific. Check its `ttg.target` attribute before comparing allocations. The same `tl.dot`
 can lower to `mma.sync` on Ada, `warp_group_dot` on Hopper, or `tc_gen5_mma` on datacenter Blackwell, with
 different operand lifetimes and completion barriers.
+Check the emitted operations as well as the config flags. On Ada, a descriptor load is emulated, and the
+ordered grouped FP8 schedule can use ordinary pipelining even when the config requests warp specialization.
 
 The CUDA backend runs both allocators after TTGIR lowering, at the start of the LLVM lowering stage.
 An allocation-only probe can stop there for debugging. It still pays for selecting layouts, scheduling the
@@ -35,10 +37,10 @@ The target fixture supplies device limits and the operand-alignment checks use r
 3. Use `allocation_cases` to select one or two tiles per lowering. Cover every changed categorical path. These
    include pointer versus descriptor loads for each operand, the actual MMA lowering, operand swap, warp
    specialization, CTA count, reduction subtile count, loop or schedule kind, and input and output format.
-   Include alignment, gather,
-   scale placement, bias, and fused versus raw gate output when they change the generated operations. For tile
-   sizes, warps, and stages, pick points that distinguish the formulas. Include a point on each side of a known
-   lowering threshold or of the device limit when the grid spans it.
+   Include alignment, gather, scale placement, bias, and fused versus raw gate output when they change the
+   generated operations. Use tile sizes, warp counts, and stage depths that distinguish the formulas. Sample
+   both sides of a known lowering threshold or a device limit. A small tile can expose a different pack or
+   scale exchange even when every configuration near the limit has matching bytes.
 4. Use `allocate_config` for each selected config. It runs the production pre-hook, lowers the specialization
    to TTGIR, and runs the CUDA allocator stages. It returns the TTGIR with allocation offsets, the shared-memory
    bytes, and the tensor-memory columns. Save those with the config, Triton version, and target when a count

@@ -363,8 +363,13 @@ def dgrad_mma_smem(c, args):
         if not (is_sm10x() and b.is_contiguous()):
             raise UnsupportedSharedMemoryTarget
         tcgen = dgrad_tcgen05(c)
-        if c.kwargs.get("WARP_SPEC") and any(tma_operands(c)):
-            return None
+        if c.kwargs.get("WARP_SPEC"):
+            descriptors = tma_operands(c)
+            if any(descriptors) and not (
+                tcgen and all(descriptors) and c.kwargs.get("N_SUBTILES", 1) == 1 and a.dtype == torch.bfloat16
+                and all(args.get(name) is None for name in ("BsGlobal", "Bz", "Perm"))
+            ):
+                return None
         if c.kwargs.get("N_SUBTILES", 1) > 1:
             aligned = a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
             if not (tcgen and aligned and a.dtype == torch.bfloat16 and args.get("BsGlobal") is None):

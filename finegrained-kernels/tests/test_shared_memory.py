@@ -621,7 +621,7 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
 
 
 @requires_triton_38
-@pytest.mark.parametrize("grouped", (False, True))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
 @pytest.mark.parametrize(
     "weights,swizzled",
     tuple(
@@ -631,9 +631,10 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
         )
     ) + (("mxfp4", True), ("mxfp8", True), ("nvfp4", True)),
 )
-def test_quantized_dgrad_matches_compiled_memory(grouped, weights, swizzled):
+def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
     backward = internals.backward
     n = k = 1024
+    grouped = layout != "dense"
     experts = 4 if grouped else 1
     w, scales, _ = WEIGHTS[weights]["make"](n, k, experts)
     bits = int(weights.removeprefix("int")) if weights.startswith("int") else 0
@@ -647,8 +648,11 @@ def test_quantized_dgrad_matches_compiled_memory(grouped, weights, swizzled):
     if grouped:
         start = torch.arange(experts + 1, dtype=torch.int32) * 64
         kernel = backward.dgrad_matmul_grouped_kernel
+        # The wrapper swaps the forward's maps. The dgrad A descriptor gathers rows.
+        order = torch.arange(dy.shape[0], dtype=torch.int32) if layout == "scattered" else None
         launch = capture_launch(
             kernel, backward.dgrad_matmul_grouped, dy, w, scales, start, group, row_div, int_bits=bits,
+            gather_idx=order, scatter_idx=order,
         )
     else:
         kernel = backward.dgrad_matmul_2d_kernel

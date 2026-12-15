@@ -219,8 +219,9 @@ def allocation_cases(configs, launch, model, limit=None, *, mma_path=None):
         mma = shared.tcgen05_dot(m_side, config.num_warps) if mma_path is None else mma_path(config)
         choices = tuple((name, value) for name, value in sorted(meta.items()) if type(value) not in (int, float))
         split = (meta.get("K_SLICES", 1) > 1, meta.get("SPLIT_K", 1) > 1)
+        ordered = (meta.get("GROUP_SIZE_M") or 1) > 1
         size = model(config, launch)
-        cases[choices, mma, config.num_ctas, split, meta.get("N_SUBTILES", 1)].append((size, config))
+        cases[choices, mma, config.num_ctas, split, ordered, meta.get("N_SUBTILES", 1)].append((size, config))
 
     for tiles in cases.values():
         smallest = min(tiles, key=lambda tile: tile[0])
