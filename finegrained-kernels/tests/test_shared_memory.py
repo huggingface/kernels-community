@@ -770,14 +770,17 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
     + tuple((89, weights, False) for weights in (
         "fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4",
     ))
-    + tuple((120, weights, offset) for weights in ("fp8_tensor", "fp8_128x128") for offset in (False, True))
+    + tuple(
+        (arch, weights, offset)
+        for arch in (90, 120) for weights in ("fp8_tensor", "fp8_128x128") for offset in (False, True)
+    )
     + tuple(
         pytest.param(121, weights, offset, marks=requires_triton_39)
         for weights in ("fp8_tensor", "fp8_128x128") for offset in (False, True)
     ),
 )
 @pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
-def test_dgrad_mma_v2_shared_matches_compiled_limit(cuda_arch, weights, offset, layout):
+def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(cuda_arch, weights, offset, layout):
     n, k = 1024, 2048
     experts = 1 if layout == "dense" else 4
     weight, scales, _ = WEIGHTS[weights]["make"](n, k, experts)
@@ -806,11 +809,12 @@ def test_dgrad_mma_v2_shared_matches_compiled_limit(cuda_arch, weights, offset, 
     dgrad = internals.pruning.dgrad
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)
-        if not c.kwargs.get("WARP_SPEC") and (cuda_arch >= 120 or (
-            not c.kwargs.get("SWAP_AB") and all(c.kwargs.get(axis, 1) == 1 for axis in ("K_SLICES", "SPLIT_K"))
-        ))
+        if not c.kwargs.get("WARP_SPEC")
+        and (cuda_arch >= 90 or c.kwargs.get("SPLIT_K", 1) == 1)
+        and (cuda_arch >= 120 or not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1)
     ]
-    assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs)
+    mma_path = dgrad.dgrad_wgmma if cuda_arch == 90 else dgrad.dgrad_tcgen05
+    assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs, mma_path=mma_path)
 
 
 @requires_triton_38

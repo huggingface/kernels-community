@@ -4,7 +4,14 @@ import torch
 import triton
 
 from ..compat import is_triton_greater_or_equal
-from .shared import mma_v2_store_smem, shared_memory_end, tma_operands, warp_partition_state, warp_shared_memory_end
+from .shared import (
+    mma_v2_store_smem,
+    shared_memory_end,
+    tma_operands,
+    warp_partition_state,
+    warp_shared_memory_end,
+    wgmma_store_smem,
+)
 
 
 def dgrad_mma_v2_quantized_smem(c, args):
@@ -158,6 +165,35 @@ def _fp8_weight_descriptor_subtile_smem(c, args, rings, scale_bytes):
     elif gathered and (bn, bk, warps, stages) == (32, 128, 4, 3):
         state = 0
     return warp_shared_memory_end(rings + scale_bytes, state, queues + (16,) + (8,) * 9)
+
+
+def hopper_fp8_dgrad_smem(c, args, wgmma):
+    """Operand staging for Hopper's register-decoded FP8 dgrad dot."""
+    meta = c.kwargs
+    bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    stages, warps = c.num_stages, c.num_warps
+    sets = stages - 1
+    tma_a, tma_b = tma_operands(c)
+    cast = args["A"].dtype == torch.float16
+    a_tile, b_tile = 2 * bm * bn, bn * bk
+    synchronous = args["A"].data_ptr() % 16 != 0 or not tma_a and a_tile < 128 * warps
+    a_sets = 1 if synchronous else stages if wgmma and not cast else sets
+    activation = a_sets * a_tile
+    decoded = 2 * b_tile if wgmma or not tma_b else 0
+    if synchronous and cast:
+        activation, decoded = max(activation, decoded), 0
+
+    scales = 4 * bn * max(1, bk // args["SCALE_GROUP_K"]) * sets
+    if wgmma or cast:
+        ready = (8 * a_sets * tma_a, 8 * sets * tma_b)
+    else:
+        ready = (8 * sets * (tma_a or tma_b),)
+    loop = activation + sets * b_tile * tma_b + decoded + scales
+    loop = shared_memory_end(loop, (size for size in ready if size))
+
+    width = 4 if "STORE" in args or meta.get("SPLIT_K", 1) > 1 else args["C"].element_size()
+    store = wgmma_store_smem(bm, bk, warps, width) if wgmma else mma_v2_store_smem(bm, bk, bk, warps, width)
+    return max(loop, store)
 
 
 def quantized_dgrad_smem(c, args, tcgen):

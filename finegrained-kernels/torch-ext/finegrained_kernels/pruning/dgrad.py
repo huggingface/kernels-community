@@ -18,7 +18,7 @@ import torch
 import triton
 
 from ..compat import is_nvidia, is_sm10x, is_triton_greater_or_equal
-from .dgrad_quantized import dgrad_mma_v2_quantized_smem, quantized_dgrad_smem
+from .dgrad_quantized import dgrad_mma_v2_quantized_smem, hopper_fp8_dgrad_smem, quantized_dgrad_smem
 from .shared import (
     UnsupportedSharedMemoryTarget,
     mma_v2_store_smem,
@@ -29,6 +29,7 @@ from .shared import (
     warp_partition_state,
     warp_partition_warps,
     warp_shared_memory_end,
+    wgmma_store_smem,
 )
 
 
@@ -371,7 +372,7 @@ def _hopper_wgmma_smem(c, args):
             b -= b_tile // subtiles
     loop = _aligned_buffers(a + b, *(queues * subtiles))
     # FP32 stores exchange one WGMMA layout across the participating warps.
-    store = 4 * min(bm, 16 * warps) * bk if width == 4 else 2 * min(bm, 64) * min(bk, 256)
+    store = wgmma_store_smem(bm, bk, warps, width)
     if offset_a and swap and cast_b and not tma_b:
         store = min(store, 2048 * warps)
     return max(loop, store)
@@ -394,9 +395,14 @@ def dgrad_mma_smem(c, args):
             if any(args.get(tensor) is not None for tensor in ("Bz", "Perm", "BsGlobal")):
                 return None
             return dgrad_mma_v2_quantized_smem(c, args)
-        if major == 12 and b.is_contiguous():
-            if integer or args["Bs"].dtype != torch.float32 or c.kwargs.get("WARP_SPEC"):
+        if major in (9, 12) and b.is_contiguous():
+            meta = c.kwargs
+            if integer or args["Bs"].dtype != torch.float32 or meta.get("WARP_SPEC"):
                 return None
+            if major == 9:
+                if meta.get("SWAP_AB") or meta.get("K_SLICES", 1) > 1:
+                    return None
+                return hopper_fp8_dgrad_smem(c, args, dgrad_wgmma(c))
             return quantized_dgrad_smem(c, args, False)
         if not (is_sm10x() and b.is_contiguous()):
             raise UnsupportedSharedMemoryTarget

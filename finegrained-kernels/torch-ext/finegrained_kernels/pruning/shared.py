@@ -1074,6 +1074,12 @@ def emulated_mma_v2_weight_smem(bm, rows, bk, warps, weight_bytes, *, ampere, co
     return min(weight_bytes, limit)
 
 
+def wgmma_store_smem(rows, cols, warps, width):
+    if width == 4:
+        return 4 * min(rows, 16 * warps) * cols
+    return width * min(rows, 64) * min(cols, 256)
+
+
 def mma_v2_store_smem(bm, mma_cols, store_cols, warps, width, *, chained=False):
     # Triton's MMA v2 warp layout balances 16x8 instruction tiles. For
     # chained dots, AccelerateMatmul puts the warps on the longer axis.
