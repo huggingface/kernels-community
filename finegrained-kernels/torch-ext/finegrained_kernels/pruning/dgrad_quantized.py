@@ -4,7 +4,7 @@ import torch
 import triton
 
 from ..compat import is_triton_greater_or_equal
-from .shared import mma_v2_store_smem, shared_memory_end, tma_operands
+from .shared import mma_v2_store_smem, shared_memory_end, tma_operands, warp_shared_memory_end
 
 
 def int_dgrad_mma_v2_smem(c, args):
@@ -221,6 +221,21 @@ def quantized_dgrad_smem(c, args, tcgen):
                 decode = min(512 * warps, 2 * b_values)
             elif tma_b and bk >= 512:
                 decode = min(4096 * warps, 2 * b_values)
+        if m.get("WARP_SPEC") and tma_a and not tma_b:
+            # The decode worker handles packed FP4 words or byte operands.
+            # One- and two-warp decodes fit with the producer in one warpgroup.
+            worker_tile = 32768 if fp4 else 8192
+            decode_warps = min(warps, max(1, warps * b_values // worker_tile))
+            state = 4 if decode_warps <= 2 else decode_warps + 4
+            gathered = args.get("ScatterIdx") is not None
+            scale_ring = 4 * full_scale * sets if fp32_scales else 0
+            tiles = stages * a_tile + b_ring + decoded + scale_ring + 4 * bm * gathered
+            width = 4 if split else args["C"].element_size()
+            store = width * bm * bk // 4
+            queues = (8 * stages, 8 * stages, 8, 8)
+            if newer:
+                return warp_shared_memory_end(max(tiles, store), state, queues)
+            return max(warp_shared_memory_end(tiles, state, queues), store + state * grouped)
         if m.get("WARP_SPEC") and tma_a and tma_b:
             # Separate producer queues feed the activation and the decoded weight.
             queues = (8 * stages,) * 4 + (8,) * 4

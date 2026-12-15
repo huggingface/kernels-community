@@ -943,6 +943,15 @@ def shared_memory_end(size, buffers, *, alignment=16):
     return size
 
 
+def warp_shared_memory_end(size, state, barriers):
+    """Place the word-aligned warp IDs and 16-byte-aligned barrier arrays."""
+    buffers = [(width, 16) for width in barriers]
+    buffers.append((state, 4))
+    for width, alignment in sorted(buffers, key=lambda buffer: -buffer[0]):
+        size = triton.cdiv(size, alignment) * alignment + width
+    return size
+
+
 def persistent_store_smem(loop_bytes, store_bytes, transfer_barriers):
     """Shared bytes for a persistent warp-MMA epilogue with four worker warps."""
     # Triton 3.9 keeps the descriptor queues' ready and empty barriers live at the store.

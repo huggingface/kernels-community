@@ -26,6 +26,7 @@ from .shared import (
     shared_memory_end,
     tcgen05_dot,
     tma_operands,
+    warp_shared_memory_end,
 )
 
 
@@ -54,15 +55,6 @@ def warp_partition_state(default_warps, register_counts, minimum_warps):
 def _pointer_worker_state(warps, elements):
     # Each pointer takes two registers. The TMA producer takes two warps.
     return warp_partition_state(warps, (2 * elements, 0), (1, 2))
-
-
-def _state_and_barriers(size, state, barriers):
-    # The warp ID array is word-aligned. Barriers require 16-byte alignment.
-    buffers = [(width, 16) for width in barriers]
-    buffers.append((state, 4))
-    for width, alignment in sorted(buffers, key=lambda buffer: -buffer[0]):
-        size = triton.cdiv(size, alignment) * alignment + width
-    return size
 
 
 def _aligned_buffers(size, *buffers):
@@ -167,7 +159,7 @@ def _specialized_tcgen05(c, a, b, indices, cast_a, cast_b, offset_a, grouped, ne
                 loop += b
                 fixed += 2 * subtiles
             state = _weight_descriptor_state(c, cast_a, cast_b, newer)
-            return _state_and_barriers(loop, state, transfers + (8,) * fixed)
+            return warp_shared_memory_end(loop, state, transfers + (8,) * fixed)
     if offset_a and not cast_b:
         # Each synchronous activation subtile has a live MMA operand and a refill.
         if not tma_b:
@@ -181,7 +173,7 @@ def _specialized_tcgen05(c, a, b, indices, cast_a, cast_b, offset_a, grouped, ne
         if warps == 8 and stages > 2:
             state = (16 if bm >= 128 else 8) if subtiles == 1 else (8 if newer else 16) if bm >= 128 else 4
         state = max(state, _pointer_worker_state(warps, bm * bn // subtiles))
-        return _state_and_barriers(stages * b + live_a + indices, state, transfers + queues)
+        return warp_shared_memory_end(stages * b + live_a + indices, state, transfers + queues)
 
     if tma_a and tma_b:
         live = stages * (a + b) + b * cast_b + indices
@@ -192,7 +184,7 @@ def _specialized_tcgen05(c, a, b, indices, cast_a, cast_b, offset_a, grouped, ne
         captures = 124 + conversion + (subtiles - 1) * (72 + conversion + 56 * (not newer))
         captures += 4 * grouped + 8 * bool(indices)
         if not casts:
-            return _state_and_barriers(live + captures, 4, transfers + carried)
+            return warp_shared_memory_end(live + captures, 4, transfers + carried)
 
         fixed = 2 + 2 * casts + (subtiles - 1) * (2 * casts + 2 * (not newer))
         barriers = transfers + transfers + (8,) * fixed
@@ -205,7 +197,7 @@ def _specialized_tcgen05(c, a, b, indices, cast_a, cast_b, offset_a, grouped, ne
         else:
             workers = dgrad_descriptor_workers(c, cast_a, cast_b, newer)
             state = 4 * triton.cdiv(sum(workers), 4)
-        return _state_and_barriers(live + captures, state, barriers)
+        return warp_shared_memory_end(live + captures, state, barriers)
 
     if tma_a:
         # A single descriptor overlaps a pointer-loaded weight tile. A cast weight needs only its decoded copy.
@@ -231,11 +223,11 @@ def _specialized_tcgen05(c, a, b, indices, cast_a, cast_b, offset_a, grouped, ne
                 fixed = (8,) * 9 if cast_a else (16,) + (8,) * 9
                 live -= int(not cast_a) * a // 2
             state = _weight_descriptor_state(c, cast_a, cast_b, newer)
-            return _state_and_barriers(live + b, state, transfers + fixed)
+            return warp_shared_memory_end(live + b, state, transfers + fixed)
         if cast_b:
             state = _weight_descriptor_state(c, cast_a, cast_b, newer)
             fixed = (8,) * 5 if cast_a else (16,) + (8,) * 4
-            return _state_and_barriers(live + b, state, transfers + fixed)
+            return warp_shared_memory_end(live + b, state, transfers + fixed)
         if cast_a:
             fixed = (8,) * (2 if newer or subtiles == 1 else 4)
             return _aligned_buffers(live, *transfers, *fixed) + 8
@@ -383,8 +375,10 @@ def dgrad_mma_smem(c, args):
         tcgen = dgrad_tcgen05(c)
         if c.kwargs.get("WARP_SPEC"):
             descriptors = tma_operands(c)
+            activation_descriptor = descriptors[0] and not args["INT_BITS"] and b.data_ptr() % 16 == 0
             if any(descriptors) and not (
-                tcgen and all(descriptors) and c.kwargs.get("N_SUBTILES", 1) == 1 and a.dtype == torch.bfloat16
+                tcgen and (all(descriptors) or activation_descriptor)
+                and c.kwargs.get("N_SUBTILES", 1) == 1 and a.dtype == torch.bfloat16
                 and all(args.get(name) is None for name in ("BsGlobal", "Bz", "Perm"))
             ):
                 return None
