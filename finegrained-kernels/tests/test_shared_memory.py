@@ -835,19 +835,20 @@ def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):
             kernel, backward.dgrad_matmul_2d, dy, weights[0], scales[0], group_k, 1, int_bits=bits,
         )
     sample = {
-        config.kwargs["BLOCK_SIZE_K"]: config
+        (config.kwargs["A_MEMORY_MODE"], config.kwargs["BLOCK_SIZE_K"]): config
         for config in configs_without_shared_memory_pruning(kernel, launch)
         if config.num_warps == 4 and config.num_stages == 2 and config.kwargs["WARP_SPEC"]
         and config.kwargs.get("N_SUBTILES") == 2 and config.kwargs["BLOCK_SIZE_M"] == 64
         and config.kwargs["BLOCK_SIZE_N"] == 128 and config.kwargs["BLOCK_SIZE_K"] in (128, 256)
-        and config.kwargs["A_MEMORY_MODE"] == "pointer" and config.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+        and config.kwargs["B_MEMORY_MODE"] == "host_descriptor"
     }
-    assert sample.keys() == ({128, 256} if shared.is_triton_greater_or_equal("3.9") else {256})
+    tiles = (128, 256) if shared.is_triton_greater_or_equal("3.9") else (256,)
+    assert sample.keys() == {(mode, tile) for mode in ("pointer", "host_descriptor") for tile in tiles}
     for config in sample.values():
         assert compile_config(kernel, config, launch).metadata.shared <= shared.sm_shared_memory_limit()
     if grouped:
         # Isolate the partition legality check from the byte and column limits.
-        boundary = sample[256]
+        boundary = sample["pointer", 256]
         wide_decode = internals.compat.clone_config(boundary, num_warps=8, BLOCK_SIZE_K=512)
         pruner = internals.pruning.grouped.dgrad_subtile_pruner()
         kept = pruner([boundary, wide_decode], launch)

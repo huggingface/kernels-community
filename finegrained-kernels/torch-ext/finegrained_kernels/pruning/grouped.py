@@ -96,6 +96,7 @@ def dgrad_subtile_pruner(min_rows: int = 16):
         bn = config_dim(c, args, "BLOCK_SIZE_N")
         if not meta.get("WARP_SPEC") or tma_a and not tma_b or bn // sub < min_rows:
             return False
+        legacy_blackwell = is_sm10x() and is_triton_greater_or_equal("3.8") and not is_triton_greater_or_equal("3.9")
         if (
             is_sm90() and is_triton_greater_or_equal("3.9") and "STORE" not in args and args.get("Bs") is None
             and tma_b and c.num_warps == 16 and meta["BLOCK_SIZE_M"] == 64
@@ -105,20 +106,18 @@ def dgrad_subtile_pruner(min_rows: int = 16):
             # H100, Triton 3.9: 20 FP16 activation probes failed PTXAS register allocation at this WGMMA geometry.
             return False
         if (
-            tma_b and not tma_a and c.num_warps == 8 and dgrad_tcgen05(c)
+            legacy_blackwell and tma_b and not tma_a and c.num_warps == 8 and dgrad_tcgen05(c)
             and args["A"].dtype == torch.bfloat16 and args.get("Bs") is not None and args["Bs"].dtype == torch.float32
             and not args.get("INT_BITS") and args["A"].data_ptr() % 16 == 0 and args["B"].is_contiguous()
             and args.get("BsGlobal") is None
-            and is_triton_greater_or_equal("3.8") and not is_triton_greater_or_equal("3.9")
         ):
             # B200 / Triton 3.8: 125 two-subtile allocations used 36 warps, exceeding the 1,024-thread CTA limit.
             if c.num_warps + fp8_weight_descriptor_worker_warps(c) > 32:
                 return False
         if (
-            tma_a and tma_b and c.num_warps == 8 and meta["BLOCK_SIZE_M"] >= 64
+            legacy_blackwell and tma_a and tma_b and c.num_warps == 8 and meta["BLOCK_SIZE_M"] >= 64
             and args["A"].dtype == torch.float16 and args["B"].dtype in (torch.bfloat16, torch.float16)
-            and args.get("Bs") is None and is_sm10x()
-            and is_triton_greater_or_equal("3.8") and not is_triton_greater_or_equal("3.9")
+            and args.get("Bs") is None
         ):
             cast_b = args["B"].dtype == torch.float16
             workers = dgrad_descriptor_workers(c, True, cast_b, False)
@@ -126,16 +125,16 @@ def dgrad_subtile_pruner(min_rows: int = 16):
             if workers[int(cast_b)] < c.num_warps and (not cast_b or c.num_stages > 2):
                 return False
         if (
-            tma_b and not tma_a and c.num_warps in (4, 8) and meta["BLOCK_SIZE_M"] >= 64
-            and args.get("INT_BITS") in (2, 4) and args.get("BsGlobal") is None and is_sm10x()
-            and is_triton_greater_or_equal("3.8") and not is_triton_greater_or_equal("3.9")
+            legacy_blackwell and tma_b and c.num_warps in (4, 8) and meta["BLOCK_SIZE_M"] >= 64
+            and args.get("INT_BITS") in (2, 4) and args.get("BsGlobal") is None
         ):
             bk, bm = meta["BLOCK_SIZE_K"], meta["BLOCK_SIZE_M"]
-            # B200, Triton 3.8.0: 147 mixed INT2/INT4 probes below this bound failed partition relayout.
-            if bn // sub * bk < 16384:
-                return False
             symmetric = args.get("Bz") is None and args.get("Perm") is None
-            if symmetric and "STORE" in args and c.num_warps == 8 and args["A"].dtype == torch.bfloat16:
+            bf16 = args["A"].dtype == torch.bfloat16
+            # B200 / Triton 3.8: 147 mixed and 286 dual-descriptor INT2/4 probes failed relayout below this extent.
+            if bn // sub * bk < 16384 and (not tma_a or symmetric and bf16):
+                return False
+            if not tma_a and symmetric and "STORE" in args and c.num_warps == 8 and bf16:
                 bits = args["INT_BITS"]
                 sorted_rows = args.get("ScatterIdx") is None and args.get("GatherIdx") is None
                 # B200, Triton 3.8.0: 16 sorted and three routed/sorted INT2/4 probes failed PTXAS allocation.
