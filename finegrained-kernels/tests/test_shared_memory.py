@@ -615,7 +615,8 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
     dgrad = internals.pruning.dgrad
     dy_dtype = torch.float16 if cast in ("activation", "both") else torch.bfloat16
     weight_dtype = torch.float16 if cast in ("weight", "both") else torch.bfloat16
-    tokens = 256 if grouped else 64 if cuda_arch == 90 and offset == "A" else 16
+    wide_activation = cuda_arch == 90 and offset == "A" and cast in ("activation", "both")
+    tokens = 256 if grouped else 64 if wide_activation else 16
     dy = torch.zeros((tokens, n), dtype=dy_dtype)
     weight = torch.zeros((4, n, k) if grouped else (n, k), dtype=weight_dtype)
     if offset == "A":
@@ -644,11 +645,17 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
     assert configs
     mma_path = dgrad.dgrad_wgmma if cuda_arch == 90 else dgrad.dgrad_tcgen05
     witnesses = list(allocation_cases(configs, launch, dgrad.dgrad_mma_smem, limit, mma_path=mma_path))
-    if cuda_arch == 90 and offset == "A" and cast in ("activation", "both"):
+    if wide_activation:
         # A wide WGMMA tile exchanges the FP16 activation in a single panel.
         witnesses.extend(
             c for c in configs if c.num_warps == 16 and c.num_stages == 6 and shared.tma_operands(c)[1]
             and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (128, 256, 64)
+        )
+    if cuda_arch == 90 and offset == "A" and not grouped and not wide_activation:
+        witnesses.extend(
+            c for c in configs if c.kwargs.get("SWAP_AB") and c.num_warps == 2 and c.num_stages == 2
+            and shared.tma_operands(c) == (False, False)
+            and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (16, 32, 64)
         )
     for config in witnesses:
         actual = allocate_config(kernel, config, launch)

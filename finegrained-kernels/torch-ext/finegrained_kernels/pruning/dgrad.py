@@ -378,6 +378,30 @@ def _hopper_wgmma_smem(c, args):
     return max(loop, store)
 
 
+def _hopper_sliced_smem(c, args):
+    """Warp-MMA exchanges before and after a sliced Hopper dot."""
+    meta = c.kwargs
+    bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    sets, warps = c.num_stages - 1, c.num_warps
+    slices = meta["K_SLICES"]
+    tma_a, tma_b = tma_operands(c)
+    a, b = 2 * bm * bn, 2 * bn * bk
+    if args["A"].data_ptr() % 16:
+        panel = max(512 * warps, min(1024 * warps, 4096))
+        a_live = min(a // (2 if warps < slices else 1), panel) if tma_b else 0
+    else:
+        a_live = sets * a if tma_a or a >= 128 * warps else a if tma_b else 0
+    # The weight crosses to the warp layout one reduction slice at a time.
+    lanes = min(warps, 8) * min(warps, slices)
+    exchange = min(b, (1024 if warps >= 8 else 512) * lanes)
+    loop = _aligned_buffers(a_live + (sets * b if tma_b else exchange), *((8 * sets,) * (tma_a + tma_b)))
+    # Triton 3.9 exchanges the FP32 partials before casting the output.
+    per_warp = 512 if is_triton_greater_or_equal("3.9") else 256
+    reduction = min(4 * bm * bk * slices, per_warp * warps)
+    store = args["C"].element_size() * bm * min(bk, 64)
+    return max(loop, reduction, store)
+
+
 def dgrad_mma_smem(c, args):
     """Shared allocation of the dense and grouped dgrad loops."""
     a, b = args["A"], args["B"]
@@ -431,10 +455,12 @@ def dgrad_mma_smem(c, args):
         if dgrad_wgmma(c):
             return _hopper_wgmma_smem(c, args)
         k = c.kwargs
-        if k.get("SWAP_AB") or k.get("K_SLICES", 1) > 1 or k.get("N_SUBTILES", 1) > 1:
+        if k.get("N_SUBTILES", 1) > 1:
             return None
         if k.get("WARP_SPEC") and ("STORE" not in args or c.num_warps == 4):
             return None
+        if k.get("K_SLICES", 1) > 1:
+            return _hopper_sliced_smem(c, args)
     if major == 8:
         if b.is_contiguous() or b.stride(-2) == 1 and b.data_ptr() % 16 == 0 and "STORE" not in args:
             return _mma_sync_smem(c, args)
@@ -495,13 +521,16 @@ def dgrad_mma_smem(c, args):
             if tma_a:
                 return triton.cdiv(b + 8, alignment) * alignment + (sets + int(cast_a)) * a + ready
             return (1 if offset_a else sets + int(cast_a)) * a + b + 8
-        store = width * min(bm, 64) * min(bk, 32 if 2 < warps < 16 else 64)
+        store_cols = 32 if 2 < warps < 16 else 64
+        if hopper and offset_a and not tma_b and warps == 2 and bk <= 64 and width == 2:
+            store_cols = 32  # The synchronous two-warp exchange retains half of the output panel.
+        store = width * min(bm, 64) * min(bk, store_cols)
         a_ring = sets * a if tma_a or not offset_a and a >= 128 * warps else 0
         if tma_b:
             a_copy = min(a, 512 * warps) if offset_a else a_ring or (0 if warps <= 2 and not split else a)
             return max(_aligned_buffers(sets * b + a_copy, ready, ready * tma_a), store)
         b_copy = min(b, 512 * warps)
-        if sm12x:
+        if sm12x or hopper:
             # The swapped MMA v2 exchange and the activation ring overlap in
             # lifetime. Split-K stores repack up to 512 FP32 values per warp.
             loop = _aligned_buffers(a_ring + b_copy, ready * tma_a)
