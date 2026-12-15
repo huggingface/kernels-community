@@ -5,6 +5,10 @@ The model takes the launch arguments and the candidate config and returns shared
 where applicable, have their own formula. Keep compilation and inspection in the tests. Production pruning uses
 the formula directly and the device's shared-memory limit.
 
+TTGIR is target-specific. Check its `ttg.target` attribute before comparing allocations. The same `tl.dot`
+can lower to `mma.sync` on Ada, `warp_group_dot` on Hopper, or `tc_gen5_mma` on datacenter Blackwell, with
+different operand lifetimes and completion barriers.
+
 ## Capture the real lowering
 
 Start with the kernel decorator on the PR's base branch. Find its model in

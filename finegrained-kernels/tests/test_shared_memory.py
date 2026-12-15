@@ -93,6 +93,35 @@ def test_tensor_2d_pruning_matches_compiled_limit(epilogue, weight_layout):
             assert (repr(config) in kept) == (compiled <= limit), str(config)
 
 
+@pytest.mark.skipif(
+    shared.is_sm10x() or not dense.tensor_2d_smem_supported(),
+    reason="requires the Hopper or consumer Blackwell FP8 allocation model",
+)
+@pytest.mark.parametrize(
+    "m, gate, bias, layout, padding",
+    (
+        (1, False, False, "row_major", 0),
+        (16, True, True, "row_major", 0),
+        (33, False, True, "offset", 1),
+        (33, False, True, "transposed", 0),
+        (256, True, False, "row_major", 16),
+    ),
+)
+def test_tensor_2d_warp_mma_shared_matches_compiled_limit(m, gate, bias, layout, padding):
+    launch = tensor_launch(
+        gate, bias, torch.float32 if bias else torch.bfloat16, m=m, weight_layout=layout, row_padding=padding
+    )
+    limit = shared.sm_shared_memory_limit()
+    configs = configs_without_shared_memory_pruning(tensor_kernel, launch)
+    sampled = list(allocation_cases(configs, launch, dense.tensor_2d_smem, limit))
+    kept = {repr(config) for config in tensor_kernel.early_config_prune(tensor_kernel.configs, launch)}
+    assert sampled
+    for config in sampled:
+        actual = compile_config(tensor_kernel, config, launch).metadata.shared
+        assert dense.tensor_2d_smem(config, launch) == actual, (str(config), actual)
+        assert (repr(config) in kept) == (actual <= limit), str(config)
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),

@@ -864,11 +864,11 @@ def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
     return is_sm10x() and m_rows >= 64 and num_warps in (4, 8)
 
 
-def exact_memory_pruner(smem, tmem=None, fallback=None):
+def exact_memory_pruner(smem, tmem=None, fallback=None, supported=is_sm10x):
     """Filter by modeled shared-memory bytes and, when supplied, tensor-memory columns."""
 
     def prune(configs, named_args, **kwargs):
-        if not is_sm10x():
+        if not supported():
             return configs if fallback is None else fallback(configs, named_args, **kwargs)
 
         args = {**named_args, **kwargs}

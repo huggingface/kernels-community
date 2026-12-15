@@ -14,6 +14,8 @@
 
 """Tuning grids and config pruners of the 2D GEMMs (``matmul``)."""
 
+from functools import cache
+
 import torch
 import triton
 
@@ -21,6 +23,7 @@ from ..compat import (
     clone_config,
     get_accelerator_autotuning_configs,
     get_active_device_type,
+    is_nvidia,
     is_sm10x,
     is_triton_greater_or_equal,
     pipeline_autotuning_configs,
@@ -562,16 +565,24 @@ def _tensor_2d_streams_activation(args):
 
 
 def tensor_2d_warp_spec_pruner():
-    """B200/Triton 3.7.1 fails 16-warp WS with an aligned swapped or unaligned unswapped weight load."""
+    """Triton 3.7.1 rejects pointer WS with an aligned swapped or unaligned unswapped weight load."""
 
     def ok(c, args):
         k = c.kwargs
+        if _tensor_2d_cuda_arch() == 120:
+            return (
+                not k.get("WARP_SPEC") or k["B_MEMORY_MODE"] != "pointer"
+                or bool(k["SWAP_AB"]) != _tensor_2d_streams_weight(args)
+            )
         return (
             not k.get("WARP_SPEC") or c.num_warps != 16
             or k["B_MEMORY_MODE"] != "pointer" or bool(k["SWAP_AB"]) != _tensor_2d_streams_weight(args)
         )
 
-    return config_filter(ok, when=lambda args: is_sm10x() and not is_triton_greater_or_equal("3.8"))
+    # Triton 3.7.1: all eight sampled SM120 pointer cases in this regime failed during lowering.
+    return config_filter(
+        ok, when=lambda args: (is_sm10x() or _tensor_2d_cuda_arch() == 120) and not is_triton_greater_or_equal("3.8")
+    )
 
 
 def _tensor_2d_pointer_handoff(c, tile_rows, bk):
@@ -673,7 +684,80 @@ def _tensor_2d_scalar_store_scratch(c, args, bm, cols):
     return rows * cols * width
 
 
+@cache
+def _tensor_2d_cuda_arch():
+    if not is_nvidia():
+        return 0
+    major, minor = torch.cuda.get_device_capability()
+    return 10 * major + minor
+
+
+def tensor_2d_smem_supported():
+    arch = _tensor_2d_cuda_arch()
+    return (
+        is_sm10x()
+        or (arch in (90, 120) and is_triton_greater_or_equal("3.7"))
+        or (arch == 121 and is_triton_greater_or_equal("3.9"))
+    )
+
+
+def _tensor_2d_mma_sync_smem(c, args):
+    """Allocation of the Hopper and consumer Blackwell warp-MMA paths."""
+    arch = _tensor_2d_cuda_arch()
+    k = c.kwargs
+    bm, bn, bk = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_N"], k["BLOCK_SIZE_K"]
+    a_tile, b_tile = bm * bk, weight_rows(args, bn) * bk
+    stages, warps = c.num_stages, c.num_warps
+    sets = stages - 1
+    gated, ws = args.get("GATE"), k.get("WARP_SPEC")
+    tma, _ = tma_operands(c)
+    stream_a = _tensor_2d_streams_activation(args)
+    stream_b = _tensor_2d_streams_weight(args)
+    if k.get("SWAP_AB"):
+        token_sets = token_row_stages(bk, warps, stages) if stream_a else 0
+        promoted_token = arch == 90 and is_triton_greater_or_equal("3.9")
+        padded = MMA_N_ATOM_WIDTH * bk * (2 if promoted_token else 1)
+        if arch >= 120 and ws and token_sets and stream_b:
+            # When both loads can stream, warp specialization uses one
+            # synchronous weight tile and one padded token tile.
+            return padded + b_tile
+        if stream_b:
+            return sets * b_tile + token_sets * bk + padded
+        return token_sets * bk + max(b_tile, padded)
+
+    width = args["C"].element_size()
+    if arch >= 120:
+        if tma and ws:
+            # SM120 uses four ready/empty arrays and a four-byte worker state.
+            captures = 132
+            if k["PIPELINE"] != "k_loop":
+                wide_store = bn >= 256 or width == 2 and (gated or bn >= 128)
+                cols = 32 if wide_store else 16
+                captures = max(144 if gated else 140, bm * min(bn, cols) * width)
+            return shared_memory_end(stages * (a_tile + b_tile) + captures, (8 * stages,) * 4) + 4
+        if tma:
+            return shared_memory_end(sets * (a_tile + b_tile), (8 * sets,))
+        a_sets = sets if stream_a and (not ws or not stream_b) else 1
+        b_sets = sets if stream_b and (not ws or not stream_a) else 1
+        store = bm * min(bn, 32) * width if not gated else 0
+        return max(a_sets * a_tile + b_sets * b_tile, store)
+
+    transposed = args["B"].stride(-1) != 1
+    if ws and not gated and not transposed:
+        return max(a_tile, b_tile) + (8 if tma else 0)
+
+    a_bytes = a_tile * (sets if stream_a or tma else 1)
+    b_bytes = b_tile * (sets if stream_b or tma else 1)
+    if not tma and not (stream_a or stream_b):
+        store = min(bm, 64) * min(bn, 64) * width if bm >= 64 else 0
+        return max(a_tile, b_tile, store)
+    return shared_memory_end(a_bytes + b_bytes, (8 * sets,) * 2 if tma else ())
+
+
 def tensor_2d_smem(c, args):
+    if not is_sm10x():
+        return _tensor_2d_mma_sync_smem(c, args)
+
     k = c.kwargs
     if k.get("SWAP_AB"):
         _, _, size = _tensor_2d_swap_allocation(c, args, weight_rows(args, k["BLOCK_SIZE_N"]), k["BLOCK_SIZE_K"])
