@@ -691,10 +691,8 @@ def mxfp4_operand_warps_pruner():
 
 
 def dgrad_grouped_warps_pruner():
-    """``early_config_prune`` for a Triton 3.6 miscompile in the grouped dgrad kernel's top-k accumulate launch: one
-    config, 2 warps / 3 stages with a BM=128 BN=128 BK=256 pointer-dY / descriptor-W tile, returns WRONG values (B200,
-    MXFP8 W, relative error 1.39 in 3/3 processes). Every other admitted config is correct on 3.6, and this one at
-    4 warps or on 3.7.1 / 3.9 is too. Applies below Triton 3.7 only."""
+    """Prune grouped dgrad configurations with known compile or numerical failures."""
+    legacy_miscompile = not is_triton_greater_or_equal("3.7")
     bad = {
         "BLOCK_SIZE_M": 128,
         "BLOCK_SIZE_N": 128,
@@ -706,10 +704,20 @@ def dgrad_grouped_warps_pruner():
     }
 
     def ok(c, args):
-        kw = c.all_kwargs()
-        return not all(kw.get(k) == v for k, v in bad.items())
+        # B200, Triton 3.8 and 3.9: the partition relayout failed every specialized descriptor gather of dY.
+        if (
+            args.get("ScatterIdx") is not None and c.kwargs.get("WARP_SPEC")
+            and c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
+            and is_sm10x() and is_triton_greater_or_equal("3.8")
+        ):
+            return False
+        # B200, Triton 3.6: the two-warp MXFP8 top-k config had 1.39 relative error in all three runs.
+        if legacy_miscompile:
+            kw = c.all_kwargs()
+            return not all(kw.get(k) == v for k, v in bad.items())
+        return True
 
-    return config_filter(ok, when=lambda args: not is_triton_greater_or_equal("3.7"))
+    return config_filter(ok)
 
 
 def gated_pointer_weight_warp_spec_pruner():

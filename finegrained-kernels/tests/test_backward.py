@@ -196,17 +196,16 @@ def test_dgrad_grouped_routed():
     gather_idx = torch.arange(S, device=TEST_DEVICE, dtype=torch.int32)
     scatter_idx = torch.arange(S, device=TEST_DEVICE, dtype=torch.int32)
 
-    dX = dgrad_matmul_grouped(
-        dY,
-        Wq,
-        Ws,
-        expert_start,
-        32,
-        1,
-        gather_idx=gather_idx,
-        scatter_idx=scatter_idx,
-        output_dtype=torch.float32,
-    )
+    operands = (dY, Wq, Ws, expert_start, 32, 1)
+    options = dict(gather_idx=gather_idx, scatter_idx=scatter_idx, output_dtype=torch.float32)
+    if internals.compat.is_sm10x() and internals.compat.is_triton_greater_or_equal("3.8"):
+        kernel = dgrad_matmul_grouped_kernel
+        launch = capture_launch(kernel, dgrad_matmul_grouped, *operands, **options)
+        assert all(
+            not c.kwargs.get("WARP_SPEC") or c.kwargs["A_MEMORY_MODE"] == "pointer"
+            for c in kernel.early_config_prune(kernel.configs, launch)
+        )
+    dX = dgrad_matmul_grouped(*operands, **options)
     assert dX.shape == (S, Ke), f"expected {(S, Ke)}, got {tuple(dX.shape)}"
 
     Wdeq = Wq.float() * torch.pow(2.0, Ws.view(torch.uint8).float() - 127).repeat_interleave(32, -1)[..., :Ke]

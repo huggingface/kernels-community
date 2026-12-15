@@ -49,7 +49,10 @@ alongside the byte check. [Allocation tests](tests/test_shared_memory.py)
 - **Barriers and warp-specialized state.** Identify the ready and completion arrays separately. Check which are
   shared between transfers and which are separately aligned. A 64-bit barrier contributes eight bytes before
   padding. Use `shared_memory_end` for buffers that the allocator places consecutively with that helper's
-  alignment. Check the order in the compiler output before using it.
+  alignment. Check the order in the compiler output before using it. Warp specialization also packs its
+  captured arguments and reserves one state byte per worker warp in the largest partition set. Count the
+  worker warps from `ttg.warp_specialize` after warp allocation. The launch's `num_warps` counts the default
+  warp group. [Triton allocation pass](https://github.com/triton-lang/triton/blob/v3.9.0/lib/Analysis/Allocation.cpp)
 - **Layout-conversion scratch.** Some `ttg.convert_layout` operations reserve shared memory without an explicit
   `ttg.local_alloc`. Check the shared-memory allocation pass's `allocation.offset` and `allocation.size`
   attributes when the explicit allocations alone cannot explain the total. Trace where the conversions run
