@@ -162,6 +162,7 @@ from .pruning.grouped import (
     block_static_grouped_smem,
     full_precision_grouped_configs,
     full_precision_grouped_smem,
+    full_precision_grouped_tmem,
     gated_pointer_weight_warp_spec_pruner,
     grouped_mx_swap_scope_pruner,
     grouped_scalar_decode_pruner,
@@ -1903,7 +1904,7 @@ def int_weight_only_matmul_grouped_kernel(
             packed_schedule_scope_pruner(),
             descriptor_support_pruner(),
             gate_stacked_tmem_trap_pruner(),
-            exact_memory_pruner(full_precision_grouped_smem, fallback=smem_pruner()),
+            exact_memory_pruner(full_precision_grouped_smem, full_precision_grouped_tmem, fallback=smem_pruner()),
             grouped_swap_scope_pruner(),
         )
     },

@@ -224,34 +224,6 @@ def test_tensor_batched_shared_matches_compiled_kernel(dtype, gate, cuda_arch, o
 
 
 @requires_triton_38
-@pytest.mark.parametrize("cuda_arch", (80, 89, 90, 120, sm121))
-@pytest.mark.parametrize("layout", ("sorted", "gather", "offset_a", "offset_b"))
-@pytest.mark.parametrize("gate", (False, True))
-def test_full_precision_grouped_ordinary_pipeline_memory(cuda_arch, layout, gate):
-    problem = Problem(weights="bf16", S=256, E=4, N=2048, K=2048, gate=gate)
-    a, ids = _routed(problem)
-    b, _, _ = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
-    starts, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
-    if layout != "gather":
-        a = a[gather].contiguous()
-        gather = scatter = None
-    if layout == "offset_a":
-        a = a.new_empty(a.numel() + 1)[1:].view_as(a).copy_(a)
-    if layout == "offset_b":
-        b = b.new_empty(b.numel() + 1)[1:].view_as(b).copy_(b)
-    kernel = internals.grouped.full_precision_matmul_grouped_kernel
-    launch = capture_launch(
-        kernel, internals.grouped.full_precision_matmul_grouped, a, b, starts,
-        gate=gate, gather_idx=gather, scatter_idx=scatter, output_dtype=problem.dtype,
-    )
-    configs = [
-        c for c in configs_without_shared_memory_pruning(kernel, launch)
-        if not c.kwargs["WARP_SPEC"] and c.kwargs["PIPELINE"] == "k_loop"
-    ]
-    assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.full_precision_grouped_smem, configs=configs)
-
-
-@requires_triton_38
 @pytest.mark.parametrize("static", (False, True))
 def test_tensor_grouped_swapped_shared_matches_compiled_kernel(static):
     problem = Problem(weights="fp8_tensor", static=static, S=64, N=1024, K=1024)
@@ -951,6 +923,8 @@ def test_full_precision_2d_shared_matches_compiled_limit(weights, dtype, m, gate
     "weights, dtype, layout, gate, act_fn, output_dtype, save_pre_activation",
     (
         ("fp16", torch.float16, "offset_b", False, "silu", torch.float16, False),
+        ("bf16", torch.bfloat16, "offset_a", False, "silu", torch.bfloat16, False),
+        ("fp16", torch.float16, "offset_a", True, "silu", torch.float16, False),
         ("bf16", torch.bfloat16, "gather", True, "silu", torch.float32, True),
         ("bf16", torch.bfloat16, "scatter", True, None, torch.float32, False),
         ("bf16", torch.bfloat16, "gather_scatter", False, "silu", torch.bfloat16, False),
@@ -966,20 +940,53 @@ def test_full_precision_grouped_shared_matches_compiled_limit(
     a, ids = _routed(problem)
     b, _, _ = _make_weights(problem, WEIGHTS[weights], problem.E)
     start, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
-    if layout in ("offset_b", "scatter"):
+    if layout in ("offset_a", "offset_b", "scatter"):
         a = a.index_select(0, gather.long())
         gather = None
-    if layout in ("offset_b", "gather"):
+    if layout in ("offset_a", "offset_b", "gather"):
         scatter = None
     if layout == "offset_b":
         offset = b.new_empty(b.numel() + 1)[1:].view_as(b)
         b = offset.copy_(b)
+    if layout == "offset_a":
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a).copy_(a)
     kernel = internals.grouped.full_precision_matmul_grouped_kernel
     launch = capture_launch(
         kernel, internals.grouped.full_precision_matmul_grouped, a, b, start, gate=gate, act_fn=act_fn,
         gather_idx=gather, scatter_idx=scatter, output_dtype=output_dtype, save_pre_activation=save_pre_activation,
     )
-    assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.full_precision_grouped_smem)
+    assert_compiled_shared_limit(
+        kernel, launch, internals.pruning.grouped.full_precision_grouped_smem,
+        tensor_memory=internals.pruning.grouped.full_precision_grouped_tmem,
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (80, 89, 90, 120, sm121))
+@pytest.mark.parametrize("layout", ("sorted", "gather", "offset_a", "offset_b"))
+@pytest.mark.parametrize("gate", (False, True))
+def test_full_precision_grouped_ordinary_pipeline_memory(cuda_arch, layout, gate):
+    problem = Problem(weights="bf16", S=256, E=4, N=2048, K=2048, gate=gate)
+    a, ids = _routed(problem)
+    b, _, _ = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    starts, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+    if layout != "gather":
+        a = a[gather].contiguous()
+        gather = scatter = None
+    if layout == "offset_a":
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a).copy_(a)
+    if layout == "offset_b":
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b).copy_(b)
+    kernel = internals.grouped.full_precision_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, internals.grouped.full_precision_matmul_grouped, a, b, starts,
+        gate=gate, gather_idx=gather, scatter_idx=scatter, output_dtype=problem.dtype,
+    )
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs["WARP_SPEC"] and c.kwargs["PIPELINE"] == "k_loop"
+    ]
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.full_precision_grouped_smem, configs=configs)
 
 
 @requires_triton_38

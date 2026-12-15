@@ -42,12 +42,14 @@ from .shared import (
     affine_scales_stream,
     config_dim,
     config_filter,
+    emulated_mma_v2_weight_smem,
     epilogue_store_scratch,
     FP4_STORAGE,
     k_bytes,
     mx_affine_smem,
     persistent_store_smem,
     shared_memory_end,
+    tcgen05_accumulator_columns,
     tcgen05_dot,
     tma_operands,
     UnsupportedSharedMemoryTarget,
@@ -674,6 +676,7 @@ def full_precision_grouped_smem(c, args) -> int | None:
     tc = tcgen05_dot(rows if swap else bm, warps)
     tma_a, tma_b = tma_operands(c)
     a_tile, b_tile = bm * bk * args["A"].element_size(), rows * bk * args["B"].element_size()
+    stream_a = tma_a or args["A"].data_ptr() % 16 == 0
     stream_b = tma_b or args["B"].data_ptr() % 16 == 0
     gathered = args["GatherIdx"] is not None
 
@@ -685,23 +688,13 @@ def full_precision_grouped_smem(c, args) -> int | None:
         a_live = (1 if a_sync else sets) * a_tile
         if emulated and tma_b:
             # Emulated descriptors feed a synchronous layout exchange.
-            if warps == 2:
-                b_live = 1024 if bm >= 2 * rows else 2048
-                # A small row tile can exchange its complete accumulator at the store.
-                if not args["GATE"] and bm <= 32 and rows <= 128:
-                    return max(a_live + b_live, args["C"].element_size() * bm * rows)
-            elif bk <= 16 * warps:
-                b_live = min(b_tile, 2048 * warps**2)
-            else:
-                # Wider reductions convert one warp-distributed panel at a time.
-                limit = min(512 * warps**2, 64 * warps * rows)
-                if rows <= 8 * warps and bm * rows >= 256 * warps:
-                    limit //= 2
-                narrow_ampere = minor < 9 and warps == 4 and bm >= 64
-                contiguous_order = k["GROUP_SIZE_M"] == 1 and bm >= 128
-                if bm >= rows and (narrow_ampere and bk == 128 or contiguous_order and bk >= 32 * warps):
-                    limit //= 2
-                b_live = min(b_tile, limit)
+            b_live = emulated_mma_v2_weight_smem(
+                bm, rows, bk, warps, b_tile, ampere=minor < 9,
+                contiguous_order=k["GROUP_SIZE_M"] == 1,
+            )
+            # A small row tile can exchange its complete accumulator at the store.
+            if warps == 2 and not args["GATE"] and bm <= 32 and rows <= 128:
+                return max(a_live + b_live, args["C"].element_size() * bm * rows)
             return a_live + b_live
         b_live = (sets if stream_b else 1) * b_tile
         queues = () if emulated or not (tma_a or tma_b) else (8 * sets,)
@@ -726,8 +719,17 @@ def full_precision_grouped_smem(c, args) -> int | None:
         return max(size + 4, reduction) + 8
 
     sets = stages if tc else stages - 1
+    a_sets = sets if stream_a else 2 if tc else 1
     b_sets = sets if stream_b else 2 if tc else 1
-    rings = sets * a_tile + b_sets * b_tile
+    a_live = a_sets * a_tile
+    if swap and not stream_a and not tc:
+        # A synchronous activation feeds the MMA v2 layout one panel at a time.
+        if warps == 16:
+            panel_rows = min(64, max(32, bm))
+            a_live = min(a_tile, 2 * 256 * panel_rows) if bk >= 512 else a_tile
+        else:
+            a_live = min(a_tile, max(512 * warps, 16 * bm if bm >= rows else 0))
+    rings = a_live + b_sets * b_tile
     if not ws:
         # Synchronous swapped MMAs schedule the TMA copies independently.
         ready_arrays = tma_a + tma_b if swap and not tc else int(tma_a or tma_b)
@@ -750,11 +752,17 @@ def full_precision_grouped_smem(c, args) -> int | None:
     gated = args["GATE"]
     full_gate = gated and (args["ACT_FN"] is None or args["PreAct"] is not None)
     if swap and warps == 16 and (gated or width == 4):
-        store = bm * min(rows, 256 if width == 4 else 128) * 4
+        # A native weight descriptor interleaves the gate and up halves at the store.
+        store_columns = 128 if tma_b and width == 2 else 256
+        store_values = bm * min(rows, store_columns)
+        store = 4 * (min(store_values, 1024 * warps) if width == 2 else store_values)
     elif swap:
         store = min(bm, 64) * min(rows, 128) * (4 if gated and not full_gate else width)
     else:
         store = bm * min(rows, 128) * width if full_gate else 0
+
+    if swap and not stream_a and not tma_b:
+        return max(rings, store)
 
     # Synchronous WS stages a descriptor one slot deeper. Pointer-only loops
     # reuse the staging tile after converting the swapped activation to registers.
@@ -769,6 +777,17 @@ def full_precision_grouped_smem(c, args) -> int | None:
         return max(pointer_a_sets * a_tile + b_tile, store)
 
     return persistent_store_smem(rings, store, barriers)
+
+
+def full_precision_grouped_tmem(c, args) -> int:
+    """Tensor-memory columns of the grouped BF16/FP16 accumulator."""
+    k = c.kwargs
+    bm = k["BLOCK_SIZE_M"]
+    bn = weight_rows(args, k["BLOCK_SIZE_N"])
+    rows, columns = (bn, bm) if k["SWAP_AB"] else (bm, bn)
+    if not tcgen05_dot(rows, c.num_warps):
+        return 0
+    return tcgen05_accumulator_columns(rows, columns, accumulator_buffers(c))
 
 
 # Widest N tile the raw-activation (per-expert calibrated) arm survives; see
