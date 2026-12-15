@@ -656,9 +656,12 @@ def block_dynamic_grouped_smem(c, args) -> int | None:
     return shared_memory_end(size + reduction, ready)
 
 
-def full_precision_grouped_smem(c, args) -> int:
+def full_precision_grouped_smem(c, args) -> int | None:
     """Allocation of the grouped BF16/FP16 dot, including the persistent store."""
-    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+    if not (is_nvidia() and is_triton_greater_or_equal("3.8")):
+        raise UnsupportedSharedMemoryTarget
+    major, minor = torch.cuda.get_device_capability()
+    if major not in (8, 9, 10, 12):
         raise UnsupportedSharedMemoryTarget
 
     k = c.kwargs
@@ -666,11 +669,43 @@ def full_precision_grouped_smem(c, args) -> int:
     rows = weight_rows(args, bn)
     stages, warps = c.num_stages, c.num_warps
     swap, ws = k["SWAP_AB"], k["WARP_SPEC"]
+    if major != 10 and (ws or k["PIPELINE"] != "k_loop"):
+        return None
     tc = tcgen05_dot(rows if swap else bm, warps)
     tma_a, tma_b = tma_operands(c)
     a_tile, b_tile = bm * bk * args["A"].element_size(), rows * bk * args["B"].element_size()
     stream_b = tma_b or args["B"].data_ptr() % 16 == 0
     gathered = args["GatherIdx"] is not None
+
+    if major != 10:
+        wgmma = major == 9 and (rows if swap else bm) >= 64 and warps >= 4
+        sets = stages if wgmma else stages - 1
+        emulated = major == 8
+        a_sync = (emulated and tma_a) or args["A"].data_ptr() % 16 != 0
+        a_live = (1 if a_sync else sets) * a_tile
+        if emulated and tma_b:
+            # Emulated descriptors feed a synchronous layout exchange.
+            if warps == 2:
+                b_live = 1024 if bm >= 2 * rows else 2048
+                # A small row tile can exchange its complete accumulator at the store.
+                if not args["GATE"] and bm <= 32 and rows <= 128:
+                    return max(a_live + b_live, args["C"].element_size() * bm * rows)
+            elif bk <= 16 * warps:
+                b_live = min(b_tile, 2048 * warps**2)
+            else:
+                # Wider reductions convert one warp-distributed panel at a time.
+                limit = min(512 * warps**2, 64 * warps * rows)
+                if rows <= 8 * warps and bm * rows >= 256 * warps:
+                    limit //= 2
+                narrow_ampere = minor < 9 and warps == 4 and bm >= 64
+                contiguous_order = k["GROUP_SIZE_M"] == 1 and bm >= 128
+                if bm >= rows and (narrow_ampere and bk == 128 or contiguous_order and bk >= 32 * warps):
+                    limit //= 2
+                b_live = min(b_tile, limit)
+            return a_live + b_live
+        b_live = (sets if stream_b else 1) * b_tile
+        queues = () if emulated or not (tma_a or tma_b) else (8 * sets,)
+        return shared_memory_end(a_live + b_live, queues)
 
     if k["PIPELINE"] != "k_loop":
         rings = stages * (a_tile + b_tile)
