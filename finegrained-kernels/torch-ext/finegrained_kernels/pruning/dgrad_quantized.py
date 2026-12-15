@@ -208,23 +208,25 @@ def _fp4_descriptor_subtile_smem(c, args, rings, scale_tile, e4m3):
     return warp_shared_memory_end(rings + max(captures, exchange), state, queues)
 
 
-def hopper_fp8_dgrad_smem(c, args, wgmma):
-    """Operand staging for Hopper's register-decoded FP8 dgrad dot."""
+def hopper_float_dgrad_smem(c, args, wgmma):
+    """Operand staging for Hopper's register-decoded FP8 and FP4 dgrad dots."""
     meta = c.kwargs
     bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     stages, warps = c.num_stages, c.num_warps
     sets = stages - 1
     tma_a, tma_b = tma_operands(c)
     cast = args["A"].dtype == torch.float16
-    a_tile, b_tile = 2 * bm * bn, bn * bk
+    fp4 = args["WEIGHT_VALUES_PER_BYTE"] > 1
+    a_tile, b_tile = 2 * bm * bn, bn * bk // (2 if fp4 else 1)
     synchronous = args["A"].data_ptr() % 16 != 0 or not tma_a and a_tile < 128 * warps
     a_sets = 1 if synchronous else stages if wgmma and not cast else sets
     activation = a_sets * a_tile
-    decoded = 2 * b_tile if wgmma or not tma_b else 0
+    decoded = 2 * bn * bk if fp4 or wgmma or not tma_b else 0
     if synchronous and cast:
         activation, decoded = max(activation, decoded), 0
 
-    scales = 4 * bn * max(1, bk // args["SCALE_GROUP_K"]) * sets
+    # FP4 scale exchange reuses space from the decoded or output tile.
+    scales = 0 if fp4 else 4 * bn * max(1, bk // args["SCALE_GROUP_K"]) * sets
     if wgmma or cast:
         ready = (8 * a_sets * tma_a, 8 * sets * tma_b)
     else:

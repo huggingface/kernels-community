@@ -672,20 +672,21 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
 @requires_triton_38
 @pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
 @pytest.mark.parametrize(
-    "weights,swizzled",
+    "weights,swizzled,use_global_scale",
     tuple(
-        (weights, False)
+        (weights, False, False)
         for weights in (
             "fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4", "int2", "int4", "int8",
         )
-    ) + (("mxfp4", True), ("mxfp8", True), ("nvfp4", True)),
+    ) + (("mxfp4", True, False), ("mxfp8", True, False), ("nvfp4", True, False), ("nvfp4", False, True)),
 )
-def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
+def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled, use_global_scale):
     backward = internals.backward
     n = k = 1024
     grouped = layout != "dense"
     experts = 4 if grouped else 1
-    w, scales, _ = WEIGHTS[weights]["make"](n, k, experts)
+    w, scales, global_scale = WEIGHTS[weights]["make"](n, k, experts)
+    global_scale = global_scale if use_global_scale else None
     bits = int(weights.removeprefix("int")) if weights.startswith("int") else 0
     if swizzled:
         scales = swizzle_mx_scales(scales)
@@ -701,12 +702,15 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
         order = torch.arange(dy.shape[0], dtype=torch.int32) if layout == "scattered" else None
         launch = capture_launch(
             kernel, backward.dgrad_matmul_grouped, dy, w, scales, start, group, row_div, int_bits=bits,
-            gather_idx=order, scatter_idx=order,
+            gather_idx=order, scatter_idx=order, w_global_scale=global_scale,
         )
     else:
         kernel = backward.dgrad_matmul_2d_kernel
         scales = scales if swizzled else scales[0]
-        launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, w[0], scales, group, row_div, int_bits=bits)
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_2d, dy, w[0], scales, group, row_div, int_bits=bits,
+            w_global_scale=global_scale.flatten()[0] if global_scale is not None else None,
+        )
     with patch.object(shared, "sm_shared_memory_limit", return_value=float("inf")):
         kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
         with patch.object(shared, "TMEM_COLUMNS", float("inf")):
@@ -790,7 +794,7 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
         "fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4",
     ))
     + tuple(
-        (90, weights, offset) for weights in ("fp8_tensor", "fp8_128x128") for offset in (False, True)
+        (90, weights, offset) for weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4") for offset in (False, True)
     )
     + tuple(
         pytest.param(arch, weights, offset, marks=requires_triton_39 if arch == 121 else ())
