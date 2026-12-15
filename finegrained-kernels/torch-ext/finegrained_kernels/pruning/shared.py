@@ -864,16 +864,22 @@ def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
     return is_sm10x() and m_rows >= 64 and num_warps in (4, 8)
 
 
-def exact_memory_pruner(smem, tmem=None, fallback=None, supported=is_sm10x):
-    """Filter by modeled shared-memory bytes and, when supplied, tensor-memory columns."""
+class UnsupportedSharedMemoryTarget(Exception):
+    """The allocation formula does not cover the active target or Triton release."""
+
+
+def exact_memory_pruner(smem, tmem=None, fallback=None):
+    """Filter by allocation bytes and optional tensor-memory columns."""
 
     def prune(configs, named_args, **kwargs):
-        if not supported():
-            return configs if fallback is None else fallback(configs, named_args, **kwargs)
-
         args = {**named_args, **kwargs}
-        limit = sm_shared_memory_limit()
-        kept = [c for c in configs if smem(c, args) <= limit and (tmem is None or tmem(c, args) <= TMEM_COLUMNS)]
+        try:
+            if not is_nvidia():
+                raise UnsupportedSharedMemoryTarget
+            limit = sm_shared_memory_limit()
+            kept = [c for c in configs if smem(c, args) <= limit and (tmem is None or tmem(c, args) <= TMEM_COLUMNS)]
+        except UnsupportedSharedMemoryTarget:
+            return configs if fallback is None else fallback(configs, named_args, **kwargs)
         if not kept:
             raise ValueError("no GEMM config fits shared and tensor memory")
         return kept
@@ -1002,12 +1008,24 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
     which keeps both tiles ``num_stages - 1`` deep. The persistent output-tile pipelines (``PIPELINE``
     ``"tile_loop"``/``"flattened"``) also stage a quarter of the output tile for the epilogue (fp32 and gate|up wide
     when the halves are stored unfused)."""
+    hopper_grouped = is_sm90() and is_triton_greater_or_equal("3.8") and not pointer_ws_extra_set
+    if not (is_sm10x() or hopper_grouped):
+        raise UnsupportedSharedMemoryTarget
+
     k = c.kwargs
     rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
     bm, bk, stages = config_dim(c, args, "BLOCK_SIZE_M"), k.get("BLOCK_SIZE_K", args.get("block_k")), c.num_stages
     a_es = args["A"].element_size()
     ws = k.get("WARP_SPEC")
     tma_a, tma_b = tma_operands(c)
+    if hopper_grouped:
+        # The Hopper legality guard leaves a warp MMA. The weight descriptor
+        # and ungathered activation descriptor each own one ready array.
+        sets = stages - 1
+        b_sets = sets if tma_b or args["B"].data_ptr() % 16 == 0 else 1
+        operands = sets * bm * bk * a_es + b_sets * rows * bk
+        return shared_memory_end(operands, (8 * sets,) * (tma_a + tma_b))
+
     swap = k.get("SWAP_AB")
     tc = tcgen05_dot(rows if swap else bm, c.num_warps)
     native_scaled = tc and bm >= 128 and getattr(args.get("As"), "dtype", None) == torch.uint8
@@ -1101,6 +1119,9 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
     symmetric from BM=64 or up to 64 values a thread, with zero points from BM=64 and one weight row a thread.
     Measured fit verdicts: 48420 block-FP8 and 42608 INT compiled configs over 15 launches, none mispredicted.
     ``two_d``: the dense 2D kernels' loop differences (see ``weight_only_2d_smem``)."""
+    if not is_sm10x():
+        raise UnsupportedSharedMemoryTarget
+
     k = c.kwargs
 
     if k.get("COMPUTE_MODE") == "scalar":

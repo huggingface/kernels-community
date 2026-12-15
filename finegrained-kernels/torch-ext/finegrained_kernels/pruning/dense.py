@@ -47,6 +47,7 @@ from .shared import (
     SM10X_SCALED_MMA_MAX_N,
     tcgen05_dot,
     tma_operands,
+    UnsupportedSharedMemoryTarget,
     TMEM_COLUMNS,
     token_row_stages,
     weight_only_grouped_smem,
@@ -564,12 +565,11 @@ def _tensor_2d_streams_activation(args):
     return args["A"].data_ptr() % 16 == 0 and args["stride_a_m"] % 16 == 0
 
 
-def full_precision_2d_smem_supported():
-    return is_sm10x() and is_triton_greater_or_equal("3.8")
-
-
-def full_precision_2d_smem(c, args):
+def full_precision_2d_smem(c, args) -> int:
     """Shared operand staging, MMA barriers, and layout exchanges of the plain dense dot."""
+    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+        raise UnsupportedSharedMemoryTarget
+
     k = c.kwargs
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     rows = weight_rows(args, bn)
@@ -787,15 +787,6 @@ def _tensor_2d_cuda_arch():
     return 10 * major + minor
 
 
-def tensor_2d_smem_supported():
-    arch = _tensor_2d_cuda_arch()
-    return (
-        is_sm10x()
-        or (arch in (90, 120) and is_triton_greater_or_equal("3.7"))
-        or (arch == 121 and is_triton_greater_or_equal("3.9"))
-    )
-
-
 def _tensor_2d_mma_sync_smem(c, args):
     """Allocation of the Hopper and consumer Blackwell warp-MMA paths."""
     arch = _tensor_2d_cuda_arch()
@@ -849,9 +840,14 @@ def _tensor_2d_mma_sync_smem(c, args):
     return shared_memory_end(a_bytes + b_bytes, (8 * sets,) * 2 if tma else ())
 
 
-def tensor_2d_smem(c, args):
+def tensor_2d_smem(c, args) -> int:
     if not is_sm10x():
-        return _tensor_2d_mma_sync_smem(c, args)
+        arch = _tensor_2d_cuda_arch()
+        if arch in (90, 120) and is_triton_greater_or_equal("3.7"):
+            return _tensor_2d_mma_sync_smem(c, args)
+        if arch == 121 and is_triton_greater_or_equal("3.9"):
+            return _tensor_2d_mma_sync_smem(c, args)
+        raise UnsupportedSharedMemoryTarget
 
     k = c.kwargs
     if k.get("SWAP_AB"):
@@ -930,6 +926,9 @@ def tensor_2d_smem(c, args):
 
 def block_dynamic_2d_smem(c, args) -> int:
     """Shared allocations for the block-scaled FP8 dot."""
+    if not is_sm10x():
+        raise UnsupportedSharedMemoryTarget
+
     k = c.kwargs
     bm, bn, stages = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_N"], c.num_stages
     rows = weight_rows(args, bn)
@@ -1055,6 +1054,8 @@ def weight_only_2d_smem(c, args) -> int:
       conversion scratch below BM=64).
 
     Measured fit verdicts: 53960 block-FP8 and 52600 INT compiled configs over 9 launches, none mispredicted."""
+    if not is_sm10x():
+        raise UnsupportedSharedMemoryTarget
     if (modeled := int_2d_descriptor_smem(c, args)) is not None:
         return modeled
 
@@ -1096,6 +1097,9 @@ def mx_dynamic_2d_smem(c, args) -> int:
     ``rows x BK >= 64K`` (a pre-quantized A also needs ``BM x BK >= 64K``) or a raw-A ``rows x BK < 16K`` (measured).
     Measured fit verdicts: 28695 compiled configs over 13 launches (MXFP8/MXFP4/NVFP4, swizzled and affine scales,
     raw and pre-quantized activations), none mispredicted."""
+    if not is_sm10x():
+        raise UnsupportedSharedMemoryTarget
+
     k = c.kwargs
     rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
     bm, bk, stages, warps = config_dim(c, args, "BLOCK_SIZE_M"), k["BLOCK_SIZE_K"], c.num_stages, c.num_warps

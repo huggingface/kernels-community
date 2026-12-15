@@ -95,7 +95,10 @@ def test_tensor_2d_pruning_matches_compiled_limit(epilogue, weight_layout):
 
 
 @pytest.mark.skipif(
-    shared.is_sm10x() or not dense.tensor_2d_smem_supported(),
+    not (
+        (dense._tensor_2d_cuda_arch() in (90, 120) and shared.is_triton_greater_or_equal("3.7"))
+        or (dense._tensor_2d_cuda_arch() == 121 and shared.is_triton_greater_or_equal("3.9"))
+    ),
     reason="requires the Hopper or consumer Blackwell FP8 allocation model",
 )
 @pytest.mark.parametrize(
@@ -247,6 +250,34 @@ def test_tensor_grouped_synchronous_mma_shared_matches_compiled_kernel():
         compiled = compile_config(kernel, config, launch)
         predicted = shared.fp8_dot_smem(config, launch)
         assert predicted == compiled.metadata.shared, (str(config), predicted, compiled.metadata.shared)
+
+
+@pytest.mark.skipif(
+    not (shared.is_sm90() and shared.is_triton_greater_or_equal("3.8")),
+    reason="requires the Hopper grouped FP8 allocation model",
+)
+@pytest.mark.parametrize("act_fn", ("silu", None))
+@pytest.mark.parametrize("static, gathered", ((False, False), (False, True), (True, False), (True, True)))
+def test_tensor_grouped_hopper_shared_matches_compiled_limit(static, gathered, act_fn):
+    problem = Problem(weights="fp8_rowwise", gate=True, S=64, N=1024, K=2048)
+    a, ids = _routed(problem)
+    b, scales, _ = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    start, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+    if not gathered:
+        a = a.index_select(0, gather.long())
+        gather = scatter = None
+    if static:
+        a_scales = torch.ones(problem.E, device=a.device)
+    else:
+        a = a.to(torch.float8_e4m3fn)
+        a_scales = torch.ones(a.shape[0], device=a.device)
+    kernel = internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped, a, b, a_scales, scales, start,
+        gate=True, act_fn=act_fn, gather_idx=gather, scatter_idx=scatter,
+        output_dtype=torch.float32 if act_fn is None else torch.bfloat16,
+    )
+    assert_compiled_shared_limit(kernel, launch, shared.fp8_dot_smem)
 
 
 @pytest.mark.slow
@@ -552,7 +583,7 @@ def test_full_precision_batched_shared_matches_compiled_limit(weights, dtype, ga
 
 
 @pytest.mark.skipif(
-    not dense.full_precision_2d_smem_supported(),
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
     reason="dense full-precision allocation model requires Triton 3.8+ on sm_10x",
 )
 @pytest.mark.parametrize(

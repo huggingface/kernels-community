@@ -3,7 +3,9 @@
 `exact_memory_pruner` applies a kernel's allocation formula to the autotune candidates before Triton compiles them.
 The model takes the launch arguments and the candidate config and returns shared-memory bytes. Tensor-memory columns,
 where applicable, have their own formula. Keep compilation and inspection in the tests. Production pruning uses
-the formula directly and the device's shared-memory limit.
+the formula directly and the device's shared-memory limit. The formula selects the lowering for the active GPU and
+Triton release. If that lowering has no byte formula, it raises `UnsupportedSharedMemoryTarget`, and the pruner
+uses the kernel's existing compatibility filter.
 
 TTGIR is target-specific. Check its `ttg.target` attribute before comparing allocations. The same `tl.dot`
 can lower to `mma.sync` on Ada, `warp_group_dot` on Hopper, or `tc_gen5_mma` on datacenter Blackwell, with

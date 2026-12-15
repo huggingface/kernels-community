@@ -27,6 +27,7 @@ from ..compat import (
     get_active_device_type,
     int_scale_mode_configs,
     is_sm10x,
+    is_sm90,
     is_triton_greater_or_equal,
     narrow_scalar_autotuning_configs,
     persistent_programs_per_sm,
@@ -46,6 +47,7 @@ from .shared import (
     shared_memory_end,
     tcgen05_dot,
     tma_operands,
+    UnsupportedSharedMemoryTarget,
     weight_rows,
 )
 
@@ -283,6 +285,16 @@ def tensor_grouped_configs():
             )
         ]
     return configs
+
+
+def tensor_grouped_warp_spec_pruner():
+    # H100 target, Triton 3.9: WS failed TaskIdPropagation in 24/24 packed or M-major schedule probes.
+    return config_filter(
+        lambda c, args: not (
+            c.kwargs.get("WARP_SPEC") and (c.kwargs.get("PACKED_SCHEDULE") or c.kwargs.get("GROUP_SIZE_M") == 1)
+        ),
+        when=lambda args: is_sm90() and is_triton_greater_or_equal("3.9"),
+    )
 
 
 def mx_weight_only_grouped_configs():
@@ -763,6 +775,9 @@ def mx_grouped_smem(c, args) -> int:
     adds the decoded weight tile. Unmodeled: the ``mma.sync`` upcast tiles of a 16-warp loop, which reuse the
     pipeline buffers and only show (<= 64 KB) when those are smaller. Measured fit verdicts: 31912 compiled configs
     over 14 launches (MXFP8/MXFP4/NVFP4/W4A8, swizzled and affine scales), none mispredicted."""
+    if not is_sm10x():
+        raise UnsupportedSharedMemoryTarget
+
     k = c.kwargs
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
     bm, bk, stages, warps = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
@@ -871,6 +886,9 @@ def mx_weight_only_grouped_smem(c, args) -> int:
     ``mma.sync`` ``dot`` restages A in its operand layout, and either ``dot`` may restage the UE8M0 scale tile outside
     warp specialization. The CUDA-core ``scalar`` arm stages nothing. Measured fit verdicts: 48792 compiled configs
     over 6 launches (GPT-OSS MXFP4 and MXFP8, decode to prefill), none mispredicted."""
+    if not is_sm10x():
+        raise UnsupportedSharedMemoryTarget
+
     k = c.kwargs
     if k.get("COMPUTE_MODE") == "scalar":
         return 0

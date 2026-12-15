@@ -181,8 +181,7 @@ from .pruning.dense import (
     fp4_act_gate_warp_spec_pruner,
     fp4_activation_unpack_pruner,
     fp8_dot_tmem,
-    full_precision_2d_smem as _full_precision_2d_smem,
-    full_precision_2d_smem_supported as _full_precision_2d_smem_supported,
+    full_precision_2d_smem,
     int_2d_warp_spec_pruner,
     matched_memory_modes_pruner,
     mx_2d_dot_scope_pruner,
@@ -197,9 +196,8 @@ from .pruning.dense import (
     scalar_max_m_pruner,
     swap_decode_scope_pruner,
     tensor_2d_configs,
-    tensor_2d_smem as _tensor_2d_smem,
-    tensor_2d_smem_supported as _tensor_2d_smem_supported,
-    tensor_2d_warp_spec_pruner as _tensor_2d_warp_spec_pruner,
+    tensor_2d_smem,
+    tensor_2d_warp_spec_pruner,
     weight_only_2d_smem,
 )
 
@@ -617,13 +615,8 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
             swap_decode_scope_pruner(),
             native_mma_m_pruner(),
             descriptor_support_pruner(),
-            _tensor_2d_warp_spec_pruner(),
-            exact_memory_pruner(
-                _tensor_2d_smem,
-                fp8_dot_tmem,
-                fallback=smem_pruner(),
-                supported=_tensor_2d_smem_supported,
-            ),
+            tensor_2d_warp_spec_pruner(),
+            exact_memory_pruner(tensor_2d_smem, fp8_dot_tmem, fallback=smem_pruner()),
         )
     },
 )
@@ -2284,9 +2277,7 @@ def block_fp8_weight_only_matmul_2d_kernel(
             gate_stacked_tmem_trap_pruner(),
             warp_spec_compile_guard_pruner(),
             k_slices_pruner(),
-            exact_memory_pruner(
-                _full_precision_2d_smem, fallback=smem_pruner(), supported=_full_precision_2d_smem_supported
-            ),
+            exact_memory_pruner(full_precision_2d_smem, fallback=smem_pruner()),
         )
     },
 )

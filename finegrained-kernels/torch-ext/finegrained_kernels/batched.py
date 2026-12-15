@@ -128,9 +128,9 @@ from .pruning.shared import (
     weight_only_grouped_tmem,
 )
 from .pruning.batched import (
-    block_fp8_batched_smem as _block_fp8_batched_smem,
+    block_fp8_batched_smem,
     dot_scaled_staging_pruner,
-    full_precision_batched_smem as _full_precision_batched_smem,
+    full_precision_batched_smem,
     gate_tile_cap_pruner,
     int_weight_only_batched_smem,
     mx_batched_smem,
@@ -210,7 +210,7 @@ def batched_weight_row(expert_id, pid_n, N, n_width: tl.constexpr, GATE: tl.cons
             scale_subblock_pruner(),
             fp8_dot_warp_pruner(),
             descriptor_support_pruner(),
-            exact_memory_pruner(_block_fp8_batched_smem),
+            exact_memory_pruner(block_fp8_batched_smem),
         )
     },
 )
@@ -411,7 +411,7 @@ def w8a8_block_dynamic_fp8_matmul_batched_kernel(
             scale_subblock_pruner(),
             fp8_dot_warp_pruner(),
             descriptor_support_pruner(),
-            exact_memory_pruner(_block_fp8_batched_smem),
+            exact_memory_pruner(block_fp8_batched_smem),
         )
     },
 )
@@ -1584,7 +1584,7 @@ def int_weight_only_matmul_batched_kernel(
             block_within_dim_pruner("K"),
             block_within_dim_pruner("N", "BLOCK_SIZE_N"),
             descriptor_support_pruner(),
-            exact_memory_pruner(_full_precision_batched_smem, fallback=smem_pruner()),
+            exact_memory_pruner(full_precision_batched_smem, fallback=smem_pruner()),
         )
     },
 )

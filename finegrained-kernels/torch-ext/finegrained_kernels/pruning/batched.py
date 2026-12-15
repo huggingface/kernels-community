@@ -28,6 +28,7 @@ from .shared import (
     shared_memory_end,
     tcgen05_dot,
     tma_operands,
+    UnsupportedSharedMemoryTarget,
     token_row_stages,
     weight_rows,
 )
@@ -35,6 +36,9 @@ from .shared import (
 
 def int_weight_only_batched_smem(c, args) -> int:
     """Shared staging for the batched integer-weight dot and scalar reduction."""
+    if not is_sm10x():
+        raise UnsupportedSharedMemoryTarget
+
     k = c.kwargs
     rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
     bk, stages, warps = k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
@@ -235,12 +239,17 @@ def tensor_batched_buffers(c, args):
 
 
 def tensor_batched_smem(c, args) -> int:
+    if not is_sm10x():
+        raise UnsupportedSharedMemoryTarget
     tiles, barriers, scratch = tensor_batched_buffers(c, args)
     return shared_memory_end(sum(tiles) + scratch, barriers)
 
 
-def full_precision_batched_smem(c, args):
+def full_precision_batched_smem(c, args) -> int:
     """Value rings and the synchronous token conversion of a batched BF16/FP16 dot."""
+    if not is_sm10x():
+        raise UnsupportedSharedMemoryTarget
+
     k = c.kwargs
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     warps = c.num_warps
@@ -263,8 +272,11 @@ def full_precision_batched_smem(c, args):
     return shared_memory_end(a_bytes + b_bytes, ready)
 
 
-def block_fp8_batched_smem(c, args):
+def block_fp8_batched_smem(c, args) -> int:
     """Value rings and scale conversion in the static and dynamic block-FP8 loops."""
+    if not is_sm10x():
+        raise UnsupportedSharedMemoryTarget
+
     k = c.kwargs
     bm, bn, bk = (config_dim(c, args, f"BLOCK_SIZE_{axis}") for axis in "MNK")
     rows = weight_rows(args, bn)
@@ -325,6 +337,9 @@ def _mx_batched_scalar_smem(c, args, rows, bk, weight_row_bytes, tma_b):
 
 def mx_batched_smem(c, args) -> int:
     """Weight and scale rings, token staging, and barriers in the batched scaled dot."""
+    if not is_sm10x():
+        raise UnsupportedSharedMemoryTarget
+
     k = c.kwargs
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
     bk, stages, warps = k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
