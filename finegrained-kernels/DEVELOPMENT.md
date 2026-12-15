@@ -194,6 +194,9 @@ Unknown modes or keys raise. Keys are the tuner's options:
 
 ## Tests
 
+When a kernel change can alter its lowering, follow the [shared-memory predictor guide](SHARED_MEMORY.md)
+to update the formula and check it against the compiled kernel.
+
 `pytest tests/` — op-level scenarios against an independent dequantize-and-matmul torch oracle
 (`tests/test_ops.py`), fused-vs-unfused MoE parity (`tests/test_moe.py`), quant-helper references
 (`tests/test_act_quant.py`), and autotuner/pruner guards (`tests/test_autotuner.py`). `pytest -n 8`

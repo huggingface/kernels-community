@@ -1,0 +1,77 @@
+# Updating the shared-memory predictor
+
+`exact_memory_pruner` applies a kernel's allocation formula to the autotune candidates before Triton compiles them.
+The model takes the launch arguments and the candidate config and returns shared-memory bytes. Tensor-memory columns,
+where applicable, have their own formula. Keep compilation and inspection in the tests. Production pruning uses
+the formula directly and the device's shared-memory limit.
+
+## Capture the real lowering
+
+Start with the kernel decorator on the PR's base branch. Find its model in
+[`pruning/`](torch-ext/finegrained_kernels/pruning/) and trace the new path through the load, MMA, and epilogue
+helpers. Identify the reduction tile and the physical operand shapes first. For example, dgrad reduces over
+`BLOCK_SIZE_N`, and fused gate/up can double the weight rows of a forward N tile.
+
+Use the [allocation test helpers](tests/shared_memory.py).
+
+1. Use `capture_launch` on the public operator loaded through `get_kernel`. For a path autotuner, pin the path in the
+   test so capture reaches the kernel being modeled.
+2. Get candidates with `configs_without_shared_memory_pruning`. It lifts only the byte limit, retaining the geometry,
+   compile guards, and any tensor-memory check. This makes over-limit byte counts observable without launching
+   those configs.
+3. Use `allocation_cases` to select one or two tiles per lowering. Cover every changed categorical path. These
+   include pointer versus descriptor loads for each operand, the actual MMA lowering, operand swap, warp
+   specialization, CTA count, loop or schedule kind, and input and output format. Include alignment, gather,
+   scale placement, bias, and fused versus raw gate output when they change the generated operations. For tile
+   sizes, warps, and stages, pick points that distinguish the formulas. Include a point on each side of a known
+   lowering threshold or of the device limit when the grid spans it.
+4. Use `compile_config` for each selected config. It runs the production pre-hook to rebind descriptor boxes and
+   prepare the schedule, then calls Triton with `warmup=True`. Save the failing config, Triton version, target,
+   `compiled.asm["ttgir"]`, and `compiled.metadata.shared` when a byte count disagrees.
+
+## Translate the allocation into a formula
+
+Read each `ttg.local_alloc` in TTGIR. Its memdesc gives the physical tile shape, storage type, and, for pipelined
+loads, the number of slots. Trace its users to distinguish the operand, scale, decoded tile, and barrier allocations.
+Check the inferred sizes by kind with `assert_shared_allocations`. The dense tensor-FP8 tests show this check
+alongside the byte check. [Allocation tests](tests/test_shared_memory.py)
+
+- **Operand and scale rings.** Count the slots Triton allocated. A consumer can keep a tile live across an async
+  MMA, and some pipelines lower with fewer slots than the requested stage count. Packed FP4 occupies one byte
+  per two values before decoding. Count the physical scale tile after broadcast or packing where it is staged.
+  On B200, offsetting a batched BF16/FP16 weight pointer can replace its staged ring with one synchronous tile.
+- **Barriers and warp-specialized state.** Identify the ready and completion arrays separately. Check which are
+  shared between transfers and which are separately aligned. A 64-bit barrier contributes eight bytes before
+  padding. Use `shared_memory_end` for buffers that the allocator places consecutively with that helper's
+  alignment. Check the order in the compiler output before using it.
+- **Layout-conversion scratch.** Some `ttg.convert_layout` operations reserve shared memory without an explicit
+  `ttg.local_alloc`. Check the shared-memory allocation pass's `allocation.offset` and `allocation.size`
+  attributes when the explicit allocations alone cannot explain the total. Trace where the conversions run
+  relative to the live buffers. The epilogue can reuse storage from the main loop. Count simultaneous live
+  regions and alignment, using a maximum for regions that reuse the same space. Include the physical store
+  width for FP32 raw gate output and packed output formats.
+
+Put the formula alongside the owning kernel family and reuse existing allocation helpers where the physical
+layouts agree. Derive the terms from the allocation shape and placement. Keep a short comment citing the
+compiler observation that explains any version or lowering branch. Recompile the same cases on each relevant
+released Triton version and GPU target. When the allocator changes, find the changed buffer or layout exchange
+and update that term. Keep per-config byte dumps in the test logs.
+
+## Check the result
+
+For each compiled probe, require both of these equalities in the regression test.
+
+```python
+assert model(config, launch) == compiled.metadata.shared
+assert (repr(config) in kept) == (compiled.metadata.shared <= device_limit)
+```
+
+Build `kept` with the production early pruner and `device_limit` with `sm_shared_memory_limit()`. When the grid
+spans the limit, assert that the test compiled examples that fit and examples that exceed it. Report byte
+mismatches, false keeps, and false drops separately, with the GPU and Triton version. A byte mismatch still
+requires investigation when the fit decision agrees.
+
+Run the focused tests with `FINEGRAINED_AUTOTUNE_CONFIG='{"n_trials": 24, "strict": true}'`, then force
+representative surviving configs through the existing numerical sweep. Verify the memory limit for each launch
+the sweep makes, including FP32 raw output when the gated numerical test also runs an unfused projection.
+Run `ruff check finegrained-kernels`. Keep performance choices as autotune candidates.
