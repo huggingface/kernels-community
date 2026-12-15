@@ -1045,6 +1045,28 @@ def _block_static_2d_mma_sync_smem(c, args, arch) -> int:
     return shared_memory_end(sets * (a_tile + b_tile) + scale_scratch, ready)
 
 
+def _mma_v2_dense_epilogue_smem(c, args, bm, bn, rows, *, matrix_store):
+    """Output layout exchange, including an independently stored gated pre-activation."""
+    warps = c.num_warps
+    width = args["C"].element_size()
+    split_gate = args.get("GATE") and args["ACT_FN"] is not None
+    cols = bn if split_gate else rows
+    vector = min(16 // width, bm * cols // (32 * warps))
+    if args["stride_c_m"] % 16:
+        vector = 1
+    store = mma_v2_output_scratch(
+        bm, cols, warps, width, vector=vector, matrix_store=matrix_store, split_gate=split_gate,
+    )
+    if args.get("PreAct") is not None:
+        pre_width = args["PreAct"].element_size()
+        pre_vector = min(16 // pre_width, bm * rows // (32 * warps))
+        if args["stride_pa_m"] % 16:
+            pre_vector = 1
+        pre_store = mma_v2_output_scratch(bm, rows, warps, pre_width, vector=pre_vector, matrix_store=matrix_store)
+        store = max(store, pre_store)
+    return store, cols, vector
+
+
 def _fp8_2d_ada_smem(c, args, bk, *, scale_in_loop=False):
     """Ada lowers descriptors to synchronous loads and FP8 register exchanges."""
     meta = c.kwargs
@@ -1060,19 +1082,7 @@ def _fp8_2d_ada_smem(c, args, bk, *, scale_in_loop=False):
         b_sets = sets if not synchronous and _tensor_2d_streams_weight(args) else 1
         return (MMA_N_ATOM_WIDTH + a_sets) * bk + b_sets * b_tile
 
-    width = args["C"].element_size()
-    split_gate = args.get("GATE") and args["ACT_FN"] is not None
-    cols = bn if split_gate else rows
-    vector = min(16 // width, bm * cols // (32 * warps))
-    if args["stride_c_m"] % 16:
-        vector = 1
-    store = mma_v2_output_scratch(bm, cols, warps, width, vector=vector, matrix_store=False, split_gate=split_gate)
-    if args.get("PreAct") is not None:
-        pre_width = args["PreAct"].element_size()
-        pre_vector = min(16 // pre_width, bm * rows // (32 * warps))
-        if args["stride_pa_m"] % 16:
-            pre_vector = 1
-        store = max(store, mma_v2_output_scratch(bm, rows, warps, pre_width, vector=pre_vector, matrix_store=False))
+    store, cols, vector = _mma_v2_dense_epilogue_smem(c, args, bm, bn, rows, matrix_store=False)
 
     if any(tma_operands(c)):
         # Identical activation, weight, and output tile shapes share the coalesced layout.
@@ -1589,23 +1599,29 @@ def mx_weight_only_2d_smem(c, args):
     if meta.get("WARP_SPEC") or meta.get("SWAP_AB"):
         return None
     a, b, scales = args["A"], args["B"], args["Bs"]
-    if any(not tensor.is_contiguous() or tensor.data_ptr() % 16 for tensor in (a, b, scales)):
+    offset_a = a.data_ptr() % 16 != 0
+    if not a.is_contiguous() or any(not tensor.is_contiguous() or tensor.data_ptr() % 16 for tensor in (b, scales)):
+        return None
+    if offset_a and a.element_size() != 2:
         return None
 
     bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     rows = weight_rows(args, bn)
     if meta["COMPUTE_MODE"] == "dot_scaled":
+        if offset_a:
+            return None
         return _mx_weight_only_scaled_smem(c, args, bm, rows, bk)
     if meta["COMPUTE_MODE"] != "dot":
         return None
     sets, warps = c.num_stages - 1, c.num_warps
     tcgen = tcgen05_dot(bm, warps)
     tma_a, tma_b = tma_operands(c)
-    a_sets = c.num_stages if tcgen else sets
+    a_sets = (2 if tcgen else 1) if offset_a else c.num_stages if tcgen else sets
     tile_a = a.element_size() * bm * bk
     tile_b = k_bytes(b, bk) * rows
     decoded = a.element_size() * rows * bk if tcgen else 0
-    rings = a_sets * tile_a + sets * tile_b + decoded
+    b_sets = 1 if offset_a and not tma_b and tile_b < 128 * warps else sets
+    rings = a_sets * tile_a + b_sets * tile_b + decoded
 
     scale_cols = bk // args["SCALE_GROUP_K"]
     scale_tile = rows * scale_cols
@@ -1617,19 +1633,24 @@ def mx_weight_only_2d_smem(c, args):
     elif tcgen and newer and (tma_a or tma_b) and scale_cols == 2 and rows >= 512:
         # The narrow descriptor tile exchanges scales in two layout halves.
         scale_bytes = 2 * scale_tile
+    elif offset_a and not tcgen and scales.dtype == torch.uint8 and bk == 64:
+        # The affine exponent tile stays synchronous alongside an offset activation.
+        scale_bytes = 0 if newer and tma_b or scale_tile < 32 * warps else scale_tile
     elif affine_scales_stream(scales, rows, scale_cols, warps):
         # A single refill can keep both halves of the narrow FP8 scale exchange live.
-        scale_sets = 2 if tcgen and b.dtype == torch.float8_e4m3fn and scale_cols == 2 and sets == 1 else sets
+        paired_scales = tcgen and b.dtype == torch.float8_e4m3fn and scale_cols == 2
+        scale_sets = 2 if paired_scales and (sets == 1 or offset_a) else sets
         scale_bytes = scale_sets * scale_tile
     elif scale_tile < 32 * warps:
         scale_bytes = 0
     elif not tcgen:
-        scale_bytes = scale_tile
+        # With a descriptor weight, the scale exchange precedes the synchronous A tile.
+        scale_bytes = 0 if newer and offset_a and tma_b else scale_tile
     else:
         fp4 = b.dtype in FP4_STORAGE
         e4m3_scales = scales.dtype == torch.uint8
         scale_bytes = min(2 * scale_tile, 512 * warps)
-        if fp4 and tma_b:
+        if fp4 and (tma_b or offset_a):
             scale_bytes = (
                 min((2 if newer else 1) * scale_tile, 512 * warps)
                 if e4m3_scales and scale_tile >= 64 * warps else 0
@@ -1644,7 +1665,11 @@ def mx_weight_only_2d_smem(c, args):
                 scale_bytes = scale_tile
 
     ready = (8 * a_sets * tma_a, 8 * sets * tma_b, 16) if tcgen else (8 * sets * (tma_a or tma_b),)
-    return shared_memory_end(rings + scale_bytes, sorted(filter(None, ready), reverse=True))
+    loop = shared_memory_end(rings + scale_bytes, sorted(filter(None, ready), reverse=True))
+    if offset_a and not tcgen:
+        store, _, _ = _mma_v2_dense_epilogue_smem(c, args, bm, bn, rows, matrix_store=True)
+        return max(loop, store)
+    return loop
 
 
 def mx_weight_only_2d_tmem(c, args):
