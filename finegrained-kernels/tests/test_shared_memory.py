@@ -1015,12 +1015,14 @@ def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):
     assert sample.keys() == {(mode, tile) for mode in ("pointer", "host_descriptor") for tile in tiles}
     for config in sample.values():
         assert compile_config(kernel, config, launch).metadata.shared <= shared.sm_shared_memory_limit()
+    # Isolate the worker count and register-allocation checks from the memory limits.
+    boundary = sample["pointer", 256]
+    wide_decode = internals.compat.clone_config(boundary, num_warps=8, BLOCK_SIZE_K=512)
+    wide_rows = internals.compat.clone_config(boundary, num_warps=8, BLOCK_SIZE_N=256)
+    pruner = internals.pruning.grouped.dgrad_layout_pruner()
+    kept = pruner([boundary, wide_decode, wide_rows], launch)
+    assert (wide_rows in kept) == shared.is_triton_greater_or_equal("3.9")
     if grouped:
-        # Isolate the partition legality check from the byte and column limits.
-        boundary = sample["pointer", 256]
-        wide_decode = internals.compat.clone_config(boundary, num_warps=8, BLOCK_SIZE_K=512)
-        pruner = internals.pruning.grouped.dgrad_layout_pruner()
-        kept = pruner([boundary, wide_decode], launch)
         assert (wide_decode in kept) == shared.is_triton_greater_or_equal("3.9")
 
 

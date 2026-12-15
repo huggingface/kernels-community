@@ -203,10 +203,12 @@ def _fp8_descriptor_subtile_smem(c, args, rings, scale_bytes, values):
     return size + 8
 
 
-def fp8_weight_descriptor_worker_warps(c):
-    """Extra warps for the FP8 decoder, pointer load, and descriptor worker."""
+def weight_descriptor_worker_warps(c, *, narrow_integer=False):
+    """Extra warps for the decoder, pointer load, and descriptor worker."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
-    registers, minimum = (bn * bk // 2, bm * bn, 0), (1, 1, 2)
+    # INT2 and INT4 unpack two register panels instead of one decoded tile.
+    decode = bn * bk // (4 if narrow_integer else 2)
+    registers, minimum = (decode, bm * bn, 0), (1, 1, 2)
     if not is_triton_greater_or_equal("3.9"):
         registers = (registers[0], bm * bk, *registers[1:])
         minimum = (1, 4, 1, 2)
@@ -220,7 +222,7 @@ def _fp8_weight_descriptor_subtile_smem(c, args, rings, scale_bytes):
     gathered = args.get("ScatterIdx") is not None
     rings += 4 * bm * gathered
     queues = (8 * stages,) * 4
-    state = fp8_weight_descriptor_worker_warps(c)
+    state = weight_descriptor_worker_warps(c)
     narrow = bn * bk == 2048
     if is_triton_greater_or_equal("3.9"):
         if narrow and (stages == 2 or gathered and stages in (4, 5)):
@@ -560,22 +562,20 @@ def quantized_dgrad_smem(c, args, tcgen):
     scale = 4 * full_scale * sets if fp32_scales else 0
     subtiles = m.get("N_SUBTILES", 1)
     if subtiles > 1:
-        if integer in (2, 4) and tma_a and tma_b:
-            rings = stages * (a_tile + packed) + decoded
-            return _integer_descriptor_subtile_smem(c, args, rings)
-        if mx_exponents and not args["SWIZZLED_SCALES"] and tma_a and tma_b:
-            rings = stages * (a_tile + packed) + decoded
-            return _mxfp8_descriptor_subtile_smem(c, args, rings, full_scale)
-        if block_exponents and group == args["SCALE_ROW_DIV"] == 128 and tma_a and tma_b:
-            rings = stages * (a_tile + packed) + decoded
-            return _block_fp8_descriptor_subtile_smem(c, args, rings, full_scale)
-        if fp4 and not args["SWIZZLED_SCALES"] and tma_a and tma_b:
-            rings = stages * (a_tile + packed) + decoded
-            return _fp4_descriptor_subtile_smem(c, args, rings, full_scale, e4m3_scales)
-        if fp32_scales and tma_b:
-            rings = stages * (a_tile + packed) + decoded
-            if tma_a:
+        rings = stages * (a_tile + packed) + decoded
+        if tma_a and tma_b:
+            if integer in (2, 4):
+                return _integer_descriptor_subtile_smem(c, args, rings)
+            if block_exponents and group == args["SCALE_ROW_DIV"] == 128:
+                return _block_fp8_descriptor_subtile_smem(c, args, rings, full_scale)
+            if not args["SWIZZLED_SCALES"]:
+                if mx_exponents:
+                    return _mxfp8_descriptor_subtile_smem(c, args, rings, full_scale)
+                if fp4:
+                    return _fp4_descriptor_subtile_smem(c, args, rings, full_scale, e4m3_scales)
+            if fp32_scales:
                 return _fp8_descriptor_subtile_smem(c, args, rings, scale, b_values)
+        if fp32_scales and tma_b:
             return _fp8_weight_descriptor_subtile_smem(c, args, rings, scale)
         # The MMA keeps a decoded tile and uses independent accumulator slots for the subtiles.
         exchange = 0

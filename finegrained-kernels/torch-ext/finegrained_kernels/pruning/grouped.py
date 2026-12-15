@@ -37,7 +37,7 @@ from ..compat import (
 from ..descriptors import rebind_grouped_descriptors, rebind_grouped_mx_descriptors
 from ..scheduling import fill_packed_schedule, single_buffered_acc
 from .dgrad import dgrad_descriptor_workers, dgrad_tcgen05, dgrad_wgmma
-from .dgrad_quantized import fp8_weight_descriptor_worker_warps
+from .dgrad_quantized import weight_descriptor_worker_warps
 from .shared import (
     accumulator_buffers,
     affine_scales_stream,
@@ -124,7 +124,7 @@ def dgrad_layout_pruner(min_rows: int = 16):
             and args.get("BsGlobal") is None
         ):
             # B200 / Triton 3.8: 125 two-subtile allocations used 36 warps, exceeding the 1,024-thread CTA limit.
-            if c.num_warps + fp8_weight_descriptor_worker_warps(c) > 32:
+            if c.num_warps + weight_descriptor_worker_warps(c) > 32:
                 return False
         if (
             legacy_blackwell and tma_a and tma_b and c.num_warps == 8 and meta["BLOCK_SIZE_M"] >= 64
@@ -146,6 +146,11 @@ def dgrad_layout_pruner(min_rows: int = 16):
             # B200 / Triton 3.8: 147 mixed and 286 dual-descriptor INT2/4 probes failed relayout below this extent.
             if bn // sub * bk < 16384 and (not tma_a or symmetric and bf16):
                 return False
+            aligned = args["A"].data_ptr() % 16 == 0 and args["B"].is_contiguous()
+            if not tma_a and symmetric and c.num_warps == 8 and bf16 and aligned:
+                # B200, Triton 3.8: 100 INT2/4 weight-descriptor probes exceeded the CTA limit at 36 warps.
+                if c.num_warps + weight_descriptor_worker_warps(c, narrow_integer=True) > 32:
+                    return False
             if not tma_a and symmetric and "STORE" in args and c.num_warps == 8 and bf16:
                 bits = args["INT_BITS"]
                 sorted_rows = args.get("ScatterIdx") is None and args.get("GatherIdx") is None
