@@ -113,7 +113,10 @@ weight decode worker holds that subtile in BF16 or FP32. Triton estimates twice 
 of the largest tensor in each partition. It repeatedly halves a partition when that tensor fits in the
 new per-thread register budget and the partition still meets its instruction minimum. The allocator rounds
 the extra warps up to a multiple of four. Verify the partition sizes before modeling where their state
-bytes fit among the barriers. In the dense and grouped dgrad formulas, a shared memdesc capture
+bytes fit among the barriers. Add the default warps to the rounded worker count and compare the
+result with `ttg.total-num-warps` and the CTA thread limit. The B200 Triton 3.8 FP8 weight-descriptor
+subtiles can allocate 36 warps even when both memory resources fit. In the dense and grouped dgrad
+formulas, a shared memdesc capture
 takes eight bytes plus four per dimension. A TMA descriptor or TMEM handle takes eight bytes.
 The paired FP16 casts share captures, and Triton 3.8 carries a separate TMEM worker across two
 subtiles. Those changes affect both the capture size and the order of the barrier and worker-state

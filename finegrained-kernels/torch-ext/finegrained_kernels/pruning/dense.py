@@ -1090,7 +1090,77 @@ def block_static_2d_tmem(c, args) -> int:
     return columns * (2 if pipelined and c.kwargs.get("WARP_SPEC") else 1)
 
 
-def block_dynamic_2d_smem(c, args) -> int | None:
+def _block_dynamic_2d_warp_mma_smem(c, args, bm, bn, rows, arch):
+    """Rings and scale exchanges for the software-rescaled block FP8 dot."""
+    k = c.kwargs
+    bk, block_n = args["block_k"], args["block_n"]
+    stages, warps = c.num_stages, c.num_warps
+    sets = stages - 1
+    a, b = bm * bk, rows * bk
+    tma, _ = tma_operands(c)
+    gate = args.get("GATE")
+    ws = k.get("WARP_SPEC")
+    split = k.get("SPLIT_K", 1) > 1
+    persistent = k.get("PIPELINE", "k_loop") != "k_loop"
+    ada, hopper = arch == 89, arch == 90
+    b_stream = tma or _tensor_2d_streams_weight(args)
+    width = args["C"].element_size()
+    store = width * bm * bn if ada and not gate and warps == 16 and bn > block_n else 0
+
+    if ada and tma:
+        # The synchronous B descriptor feeds a register-layout exchange.
+        weight = min(b, 8192 * warps)
+        if persistent:
+            return a + weight
+        if not gate and bm >= 128 and bn == block_n and warps <= 4:
+            weight //= 2
+        elif gate and rows >= 4 * block_n and warps == 4:
+            weight = b
+        store = min(4 * bm * rows, 2048 * warps) if split else store
+        return max(a + weight, store)
+    if persistent:
+        scratch = mma_v2_store_smem(bm, rows, bn, warps, width)
+        return shared_memory_end(stages * (a + b) + max(scratch, 132), (8 * stages,) * 4) + 4
+
+    if hopper and ws and warps == 4 and not gate:
+        # The two synchronous operands have disjoint lifetimes.
+        return max(a, b) + 8 * tma
+
+    # A weight scale group reduces across its contributing warps. A gate/up
+    # dot exchanges column scales instead of reducing them to scalars.
+    groups = triton.cdiv(bn, block_n)
+    reduction = 0 if gate else 4 * groups * min(warps, triton.cdiv(min(bn, block_n), 32))
+    b_scales = 4 * rows if gate and rows >= 32 * warps else 0
+    if warps == 2 and rows >= 4 * block_n:
+        b_scales //= 2
+    a_scales = 4 * bm if not gate and bm >= 32 * warps else 0
+    if tma and ws and not hopper:
+        scratch = max(132, a_scales, b_scales)
+        return shared_memory_end(stages * (a + b) + scratch, (8 * stages,) * 4) + 4
+
+    synchronous = ada and ws and warps == 4 and not gate
+    a_sets, b_sets = (1 if synchronous else sets), (sets if b_stream and not synchronous else 1)
+    ring = a_sets * a + b_sets * b
+    if not b_stream:
+        # The synchronous operand can reuse the scale scratch at one group.
+        exchange = 0
+        if not hopper and groups > 1:
+            exchange = max(reduction, a_scales if is_triton_greater_or_equal("3.9") else 0)
+        return max(ring + exchange, store)
+    if synchronous:
+        return max(ring, store)
+    if not tma:
+        return max(ring + max(reduction, a_scales, b_scales), store)
+    ready = (8 * sets,) * (2 if hopper else 1)
+    # The reduction is 128-byte-aligned. A larger exchange starts at the
+    # end of the rings and the readiness arrays follow it.
+    scratch = max(a_scales, b_scales)
+    if gate or scratch or not hopper and reduction > ready[0]:
+        return shared_memory_end(ring + max(scratch, reduction), ready)
+    return shared_memory_end(shared_memory_end(ring, ready), (reduction,), alignment=128)
+
+
+def block_dynamic_2d_smem(c, args) -> int:
     """Shared allocations for the block-scaled FP8 dot."""
     k = c.kwargs
     bm, bn, stages = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_N"], c.num_stages
@@ -1098,19 +1168,9 @@ def block_dynamic_2d_smem(c, args) -> int | None:
     persistent = k.get("PIPELINE", "k_loop") != "k_loop"
     if not is_sm10x():
         arch = _tensor_2d_cuda_arch()
-        if arch not in (89, 120, 121) or not is_triton_greater_or_equal("3.8"):
+        if arch not in (89, 90, 120, 121) or not is_triton_greater_or_equal("3.8"):
             raise UnsupportedSharedMemoryTarget
-        if not persistent:
-            return None
-        bk = args["block_k"]
-        if arch == 89:
-            # Emulated descriptor loads are synchronous and reuse one B exchange.
-            return bm * bk + min(rows * bk, 8192 * c.num_warps)
-        width = args["C"].element_size()
-        scratch = mma_v2_store_smem(bm, rows, bn, c.num_warps, width)
-        rings = stages * (bm + rows) * bk
-        # The output exchange shares capacity with the partition's captures.
-        return shared_memory_end(rings + max(scratch, 132), (8 * stages,) * 4) + 4
+        return _block_dynamic_2d_warp_mma_smem(c, args, bm, bn, rows, arch)
 
     if is_triton_greater_or_equal("3.8") and persistent:
         rings = stages * (bm + rows) * args["block_k"]
