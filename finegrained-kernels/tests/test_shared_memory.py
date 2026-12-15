@@ -189,11 +189,17 @@ def test_tensor_2d_strided_shared_matches_compiled_kernel(row_padding):
 @requires_triton_38
 @pytest.mark.parametrize("dtype", (torch.float8_e4m3fn, torch.bfloat16))
 @pytest.mark.parametrize("gate", (False, True))
-def test_tensor_batched_shared_matches_compiled_kernel(dtype, gate):
-    experts, m, n, k = 4, 32, 256, 512
+@pytest.mark.parametrize("cuda_arch", (89, 90, 100, 120, sm121))
+@pytest.mark.parametrize("offset", ("", "A", "B"))
+def test_tensor_batched_shared_matches_compiled_kernel(dtype, gate, cuda_arch, offset):
+    experts, m, n, k = 4, 32, 1024, 2048
     rows = n * (1 + gate)
     a = torch.empty((m, k), device="cpu", dtype=dtype)
     b = torch.empty((experts, rows, k), device="cpu", dtype=torch.float8_e4m3fn)
+    if offset == "A":
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a)
+    if offset == "B":
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b)
     a_scale = torch.ones(m if dtype == torch.float8_e4m3fn else experts, device="cpu")
     b_scale = torch.ones((experts, rows, 1), device="cpu")
     ids = torch.arange(m, device="cpu", dtype=torch.int32) % experts
@@ -202,25 +208,19 @@ def test_tensor_batched_shared_matches_compiled_kernel(dtype, gate):
         kernel, internals.batched.w8a8_tensor_dynamic_fp8_matmul_batched,
         a, b, a_scale, b_scale, ids, gate=gate,
     )
-    configs = [
-        c for c in configs_without_shared_memory_pruning(kernel, launch)
-        if c.num_stages in (2, 6) and c.kwargs["BLOCK_SIZE_N"] in (32, 256)
-    ]
-    assert {c.kwargs["SWAP_AB"] for c in configs} == {False, True}
-    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    batched = internals.pruning.batched
+    model = batched.tensor_batched_smem
     limit = shared.sm_shared_memory_limit()
-
-    def compile_shared(config):
-        compiled = allocate_config(kernel, config, launch)
-        rings, barriers, _ = internals.pruning.batched.tensor_batched_buffers(config, launch)
-        assert_shared_allocations(compiled, config, rings, barriers)
-        return compiled.shared
-
-    for config in configs:
-        compiled = compile_shared(config)
-        predicted = internals.pruning.batched.tensor_batched_smem(config, launch)
-        assert predicted == compiled, (config, predicted, compiled)
-        assert (repr(config) in kept) == (compiled <= limit), config
+    configs = configs_without_shared_memory_pruning(kernel, launch)
+    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    assert {c.kwargs["SWAP_AB"] for c in configs} == {False, True}
+    for c in allocation_cases(configs, launch, model, limit):
+        compiled = allocate_config(kernel, c, launch)
+        if cuda_arch == 100 and not offset:
+            rings, barriers, _ = batched.tensor_batched_buffers(c, launch)
+            assert_shared_allocations(compiled, c, rings, barriers)
+        assert model(c, launch) == compiled.shared, (str(c), model(c, launch), compiled.shared)
+        assert (repr(c) in kept) == (compiled.shared <= limit), str(c)
 
 
 @requires_triton_38

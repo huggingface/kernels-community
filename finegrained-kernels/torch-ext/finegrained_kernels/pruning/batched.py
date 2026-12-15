@@ -288,34 +288,50 @@ def tensor_batched_buffers(c, args):
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
     bk, stages, warps = k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
     swap = k.get("SWAP_AB")
+    arch = torch.cuda.get_device_capability()[0]
+    _, tma_b = tma_operands(c)
+    emulated_b = tma_b and arch == 8
+    offset_a, offset_b = (args[name].data_ptr() % 16 != 0 for name in ("A", "B"))
     tcgen = swap and tcgen05_dot(rows, warps)
+
     weight_stages = stages if tcgen else stages - 1
+    if emulated_b or offset_b:
+        weight_stages = 2 if tcgen else 1
+    weight = rows * bk
+    if emulated_b and not swap:
+        weight = min(weight, 16384 if warps == 2 else 8192 * warps)
+    tiles = (weight_stages * weight,)
+
     row_bytes = bk * args["A"].element_size()
     raw_token = row_bytes != bk
-    token_stages = token_row_stages(row_bytes, warps, stages)
-    tiles = (weight_stages * rows * bk,)
+    token_stages = 0 if offset_a else token_row_stages(row_bytes, warps, stages)
     if token_stages:
         tiles += (token_stages * row_bytes,)
     scratch = 0
-    if swap:
+    reused = offset_b and arch in (9, 10) and not tcgen
+    if swap and not reused:
         tiles += (MMA_N_ATOM_WIDTH * bk,)
         # Quantization or a synchronous token load leaves a row for the lane exchange before padding.
         if tcgen and bk > MMA_N_ATOM_WIDTH * warps and (raw_token or not token_stages):
             scratch = bk
-    elif raw_token:
-        # A full warp's K tile converts through FP16 before the warp MMA.
-        tiles += (row_bytes if bk >= 32 * warps else bk,)
-    elif not token_stages:
-        tiles += (bk,)
-    _, tma_b = tma_operands(c)
-    barriers = (8 * weight_stages,) if tma_b else ()
+    elif not swap and (raw_token or not token_stages) and not reused:
+        # Hopper and B200 stage the full FP16 row after the conversion.
+        fp16_row = raw_token and arch in (9, 10) and bk >= 32 * warps
+        tiles += (row_bytes if fp16_row else bk,)
+    elif not swap and reused and not token_stages and bk < 32 * warps:
+        scratch = bk
+
+    barriers = (8 * weight_stages,) if tma_b and not emulated_b else ()
     if tcgen:
         barriers += (16,)
     return tiles, barriers, scratch
 
 
 def tensor_batched_smem(c, args) -> int:
-    if not is_sm10x():
+    if not is_nvidia():
+        raise UnsupportedSharedMemoryTarget
+    major, minor = torch.cuda.get_device_capability()
+    if major != 10 and not ((major in (9, 12) or (major, minor) == (8, 9)) and is_triton_greater_or_equal("3.8")):
         raise UnsupportedSharedMemoryTarget
     tiles, barriers, scratch = tensor_batched_buffers(c, args)
     return shared_memory_end(sum(tiles) + scratch, barriers)
