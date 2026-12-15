@@ -1328,3 +1328,71 @@ def _mx_raw_descriptor_smem(c, args, bm, rows, bk, sb, operands, fp4):
     else:
         staged_a = bm * (bk // 2 if fp4 else bk)
     return shared_memory_end(size + staged_a, transfer)
+
+
+def mx_weight_only_2d_smem(c, args):
+    """Operand rings and scale exchange for dense register-decoded MX weights."""
+    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+        raise UnsupportedSharedMemoryTarget
+    meta = c.kwargs
+    if meta.get("WARP_SPEC") or meta["COMPUTE_MODE"] != "dot" or meta.get("SWAP_AB"):
+        return None
+    a, b, scales = args["A"], args["B"], args["Bs"]
+    if any(not tensor.is_contiguous() or tensor.data_ptr() % 16 for tensor in (a, b, scales)):
+        return None
+
+    bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    rows = weight_rows(args, bn)
+    sets, warps = c.num_stages - 1, c.num_warps
+    tcgen = tcgen05_dot(bm, warps)
+    tma_a, tma_b = tma_operands(c)
+    a_sets = c.num_stages if tcgen else sets
+    tile_a = a.element_size() * bm * bk
+    tile_b = k_bytes(b, bk) * rows
+    decoded = a.element_size() * rows * bk if tcgen else 0
+    rings = a_sets * tile_a + sets * tile_b + decoded
+
+    scale_cols = bk // args["SCALE_GROUP_K"]
+    scale_tile = rows * scale_cols
+    newer = is_triton_greater_or_equal("3.9")
+    if tcgen and newer and (tma_a or tma_b) and scale_cols == 2 and rows >= 512:
+        # The narrow descriptor tile exchanges scales in two layout halves.
+        scale_bytes = 2 * scale_tile
+    elif affine_scales_stream(scales, rows, scale_cols, warps):
+        scale_bytes = sets * scale_tile
+    elif scale_tile < 32 * warps:
+        scale_bytes = 0
+    elif not tcgen:
+        scale_bytes = scale_tile
+    else:
+        fp4 = b.dtype in FP4_STORAGE
+        e4m3_scales = scales.dtype == torch.uint8
+        scale_bytes = min(2 * scale_tile, 512 * warps)
+        if fp4 and tma_b:
+            scale_bytes = (
+                min((2 if newer else 1) * scale_tile, 512 * warps)
+                if e4m3_scales and scale_tile >= 64 * warps else 0
+            )
+        elif fp4 and a.element_size() == 4 and bk == 64:
+            # The narrow TF32 dot reuses its decoded-operand layout for the scale exchange.
+            scale_bytes = 0
+        elif fp4 and (rows == 32 or args.get("GATE") and rows == 64):
+            if not e4m3_scales or (rows == 32 and bk <= 128):
+                scale_bytes = 0
+            elif not newer:
+                scale_bytes = scale_tile
+
+    ready = (8 * a_sets * tma_a, 8 * sets * tma_b, 16) if tcgen else (8 * sets * (tma_a or tma_b),)
+    return shared_memory_end(rings + scale_bytes, sorted(filter(None, ready), reverse=True))
+
+
+def mx_weight_only_2d_tmem(c, args):
+    """Tensor-memory columns of the unswapped plain-dot accumulator."""
+    meta = c.kwargs
+    bm = meta["BLOCK_SIZE_M"]
+    if meta.get("SWAP_AB") or meta["COMPUTE_MODE"] != "dot" or not tcgen05_dot(bm, c.num_warps):
+        return 0
+    columns = weight_rows(args, meta["BLOCK_SIZE_N"])
+    if bm == 64 and columns > 256:
+        return columns // 2
+    return triton.cdiv(bm, 128) * columns

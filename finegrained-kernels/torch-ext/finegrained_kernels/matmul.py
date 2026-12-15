@@ -191,6 +191,8 @@ from .pruning.dense import (
     mx_auxiliary_pruner,
     mx_dynamic_2d_smem,
     mx_matmul_configs,
+    mx_weight_only_2d_smem,
+    mx_weight_only_2d_tmem,
     native_mma_m_pruner,
     nvfp4_requant_warps_pruner,
     persistent_tmem_pruner,
@@ -1532,7 +1534,7 @@ assert all(
             gate_stacked_tmem_trap_pruner(),
             warp_spec_compile_guard_pruner(),
             descriptor_support_pruner(),
-            smem_pruner(),
+            exact_memory_pruner(mx_weight_only_2d_smem, mx_weight_only_2d_tmem, fallback=smem_pruner()),
         )
     },
 )

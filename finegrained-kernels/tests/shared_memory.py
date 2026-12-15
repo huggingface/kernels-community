@@ -307,7 +307,7 @@ def allocate_config(kernel, config, launch, *, target=None):
     return Allocation(mod.get_int_attr("ttg.shared") or 0, mod.get_int_attr("ttg.tensor_memory_size") or 0, str(mod))
 
 
-def assert_compiled_shared_limit(kernel, launch, model, *, configs=None):
+def assert_compiled_shared_limit(kernel, launch, model, *, configs=None, tensor_memory=None):
     limit = shared.sm_shared_memory_limit()
     if configs is None:
         configs = configs_without_shared_memory_pruning(kernel, launch)
@@ -315,10 +315,14 @@ def assert_compiled_shared_limit(kernel, launch, model, *, configs=None):
     kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
     assert sampled
     for config in sampled:
-        actual = allocate_config(kernel, config, launch).shared
+        actual = allocate_config(kernel, config, launch)
         predicted = model(config, launch)
-        assert predicted == actual, (str(config), predicted, actual)
-        assert (repr(config) in kept) == (actual <= limit), str(config)
+        assert predicted == actual.shared, (str(config), predicted, actual.shared)
+        if tensor_memory is not None:
+            predicted_columns = tensor_memory(config, launch)
+            assert predicted_columns == actual.tmem, (str(config), predicted_columns, actual.tmem)
+        fits_tensor_memory = tensor_memory is None or actual.tmem <= shared.TMEM_COLUMNS
+        assert (repr(config) in kept) == (actual.shared <= limit and fits_tensor_memory), str(config)
 
 
 def measure_tensor_shared(config, launch):
