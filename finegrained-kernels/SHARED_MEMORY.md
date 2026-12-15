@@ -11,6 +11,12 @@ TTGIR is target-specific. Check its `ttg.target` attribute before comparing allo
 can lower to `mma.sync` on Ada, `warp_group_dot` on Hopper, or `tc_gen5_mma` on datacenter Blackwell, with
 different operand lifetimes and completion barriers.
 
+The CUDA backend runs both allocators after TTGIR lowering, at the start of the LLVM lowering stage.
+An allocation-only probe can stop there for debugging. It still pays for selecting layouts, scheduling the
+pipeline, and partitioning warps for that candidate. On B200 with stock Triton 3.8, the previous dense FP8
+probe took a median 215 ms across 13 fitting cold specializations, compared with 426 ms for a full compile.
+[Triton CUDA backend](https://github.com/triton-lang/triton/blob/v3.8.0/third_party/nvidia/backend/compiler.py#L367)
+
 ## Capture the real lowering
 
 Start with the kernel decorator on the PR's base branch. Find its model in
@@ -70,6 +76,45 @@ layouts agree. Derive the terms from the allocation shape and placement. Keep a 
 compiler observation that explains any version or lowering branch. Recompile the same cases on each relevant
 released Triton version and GPU target. When the allocator changes, find the changed buffer or layout exchange
 and update that term. Keep per-config byte dumps in the test logs.
+
+### Reuse the same rules across kernels
+
+Describe each lowering by its physical operations. For each operand, record its tile dimensions, storage
+width, load instruction, number of in-flight copies, and any decode or layout exchange. For each barrier
+or capture, record its size, alignment, and the operations that keep it live. Use those inputs to find the
+largest allocation extent. Check a size or stage count on both sides of any change in instruction, layout,
+or lifetime.
+
+A persistent warp-MMA loop is one example. The operand tiles and the output conversion can share space.
+The ready and empty barriers survive the conversion in the confirmed Triton 3.9 path, so their space is
+added after taking the maximum of the two regions. In Triton 3.8 the barriers belong to the loop's region.
+Both grouped BF16 and swizzled grouped MX use `persistent_store_smem` for this rule. Their callers supply
+the operand and output sizes because the packed MX store has a different physical layout.
+
+Treat padding and buffer order as allocator rules. If the maximum of the live-byte sums disagrees with
+the compiler, use the allocation offsets to identify which buffers the allocator separated or reused.
+Look for a reusable rule such as a barrier array's starting alignment. A byte delta from one configuration
+gives a regression case. Derive the change in the rule before applying it to neighbors.
+
+For an unfamiliar layout exchange, compare the source and destination layouts and their element widths.
+The allocator sizes one repetition of the chosen shared-memory layout per CTA. Some dimensions that are
+register-local on both sides can repeat through one allocation. The compiler groups the rest into a
+shared-memory tile to satisfy its vectorization and bank constraints. Derive the dimensions of that tile
+for the layouts this lowering produces. [Triton layout calculation](https://github.com/triton-lang/triton/blob/v3.9.0/lib/Tools/GenericSwizzling.cpp)
+
+For warp-specialized state, count the largest register tensor in each worker partition. For example, a
+grouped dgrad worker copying the activation has a pointer tensor for one reduction subtile, while the
+weight decode worker holds that subtile in BF16 or FP32. Triton estimates twice the register footprint
+of the largest tensor in each partition. It repeatedly halves a partition when that tensor fits in the
+new per-thread register budget and the partition still meets its instruction minimum. The allocator rounds
+the extra warps up to a multiple of four. Verify the partition sizes before modeling where their state
+bytes fit among the barriers. [Triton partition warp optimizer](https://github.com/triton-lang/triton/blob/v3.9.0/lib/Dialect/TritonGPU/Transforms/WarpSpecialization/OptimizePartitionWarps.cpp)
+
+Treat tensor-memory rows and columns as separate dimensions. Two live 64-row accumulators can share a
+column range by using different rows. A 64-by-512 layout can interleave its two 256-column blocks across
+the rows and occupy both halves. Count the rows used by a converted MMA operand too, including any
+instruction requirement that puts it on the same rows as its accumulator. Compare the resulting extent
+and the hardware allocation limit. [Triton tensor-memory allocator](https://github.com/triton-lang/triton/blob/v3.9.0/lib/Dialect/TritonNvidiaGPU/Transforms/TensorMemoryAllocation.cpp)
 
 ## Check the result
 

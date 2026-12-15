@@ -930,6 +930,14 @@ def shared_memory_end(size, buffers, *, alignment=16):
     return size
 
 
+def persistent_store_smem(loop_bytes, store_bytes, transfer_barriers):
+    """Shared bytes for a persistent warp-MMA epilogue with four worker warps."""
+    # Triton 3.9 keeps the descriptor queues' ready and empty barriers live at the store.
+    if is_triton_greater_or_equal("3.9"):
+        return shared_memory_end(max(loop_bytes, store_bytes), transfer_barriers) + 4
+    return max(shared_memory_end(loop_bytes, transfer_barriers), store_bytes) + 4
+
+
 def affine_scales_stream(scales, rows: int, k_bytes: int, warps: int) -> bool:
     """Whether a row-major (affine) scale tile of ``rows x k_bytes`` is pipelined with its operand: the loads are
     asynchronous copies only when the row stride is specialized divisible by 16 and each thread moves >= 4 bytes."""

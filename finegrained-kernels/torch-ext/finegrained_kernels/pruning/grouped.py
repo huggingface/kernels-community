@@ -44,6 +44,7 @@ from .shared import (
     FP4_STORAGE,
     k_bytes,
     mx_affine_smem,
+    persistent_store_smem,
     shared_memory_end,
     tcgen05_dot,
     tma_operands,
@@ -649,10 +650,7 @@ def full_precision_grouped_smem(c, args) -> int:
         pointer_a_sets = int(not swap) if stream_b else sets
         return max(pointer_a_sets * a_tile + b_tile, store)
 
-    # From 3.9 the ready and empty arrays still occupy space at the store exchange.
-    if is_triton_greater_or_equal("3.9"):
-        return shared_memory_end(max(rings, store), barriers) + 4
-    return max(shared_memory_end(rings, barriers), store) + 4
+    return persistent_store_smem(rings, store, barriers)
 
 
 # Widest N tile the raw-activation (per-expert calibrated) arm survives; see
@@ -1115,10 +1113,7 @@ def _mx_grouped_swizzled_smem(c, args, bm, rows, sb, values, tc):
 
     if not tc:
         size = (stages - 1) * values + stages * scales
-        ready = (8 * stages,) * 4
-        if is_triton_greater_or_equal("3.9"):
-            return shared_memory_end(max(size, pack_scratch), ready) + 4
-        return max(shared_memory_end(size, ready), pack_scratch) + 4
+        return persistent_store_smem(size, pack_scratch, (8 * stages,) * 4)
 
     size = stages * (values + scales)
     transfer = (8 * stages, 8 * stages)
