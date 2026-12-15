@@ -239,6 +239,30 @@ def tensor_batched_smem(c, args) -> int:
     return shared_memory_end(sum(tiles) + scratch, barriers)
 
 
+def full_precision_batched_smem(c, args):
+    """Value rings and the synchronous token conversion of a batched BF16/FP16 dot."""
+    k = c.kwargs
+    bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    warps = c.num_warps
+    a, b = args["A"], args["B"]
+    _, tma_b = tma_operands(c)
+    stream_a = a.data_ptr() % 16 == 0
+    stream_b = tma_b or b.data_ptr() % 16 == 0
+    a_tile = bm * bk * a.element_size()
+    a_sets = token_row_stages(a_tile, warps, c.num_stages) if stream_a else 0
+
+    # Triton 3.8+ exchanges a single swapped token across at most four warps.
+    exchanging_warps = min(warps, 4) if bm == 1 and is_triton_greater_or_equal("3.8") else warps
+    token_exchange = not k.get("SWAP_AB") or (stream_b and a_tile >= 2 * 32 * exchanging_warps)
+    a_bytes = a_tile * (a_sets or int(token_exchange))
+
+    # An unaligned weight load stages one synchronous MMA operand tile.
+    b_sets = c.num_stages - 1 if stream_b else 1
+    b_bytes = b_sets * weight_rows(args, bn) * bk * b.element_size()
+    ready = (8 * b_sets,) if tma_b else ()
+    return shared_memory_end(a_bytes + b_bytes, ready)
+
+
 def block_fp8_batched_smem(c, args):
     """Value rings and scale conversion in the static and dynamic block-FP8 loops."""
     k = c.kwargs

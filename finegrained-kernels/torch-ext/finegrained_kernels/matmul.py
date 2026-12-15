@@ -1533,7 +1533,7 @@ assert all(
             gate_stacked_tmem_trap_pruner(),
             warp_spec_compile_guard_pruner(),
             descriptor_support_pruner(),
-            smem_pruner("BLOCK_SIZE_K"),
+            smem_pruner(),
         )
     },
 )
@@ -1804,7 +1804,7 @@ def split_k_reduce(
             warp_spec_compile_guard_pruner(),
             int_2d_warp_spec_pruner(),
             descriptor_support_pruner(),
-            exact_memory_pruner(weight_only_2d_smem, weight_only_grouped_tmem, fallback=smem_pruner("BLOCK_SIZE_K")),
+            exact_memory_pruner(weight_only_2d_smem, weight_only_grouped_tmem, fallback=smem_pruner()),
         )
     },
 )

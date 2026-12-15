@@ -91,16 +91,11 @@ def compose_pruners(*pruners):
 
 
 def block_within_dim_pruner(dim_arg: str, block_key: str = "BLOCK_SIZE_K", when=None, masked_tail=None):
-    """``early_config_prune`` dropping configs whose ``block_key`` tile does not divide the
-    launch dim named by ``dim_arg``: the K-loops load unmasked and the batched/grouped
-    N-tiles store row-masked only, so a non-dividing tile's last trip reads or writes past
-    the row — silently wrong results the tuner would happily time and pick (a BN=256
-    winner at N=128 corrupted 40/64 rows before the N veto existed). A dim smaller than
-    every grid tile is a hard error. ``when`` gates the veto to a launch regime (e.g. the
-    grouped swizzled arm masks its N-tail — %-wrapped value load + ``N_COLS`` store mask — so
-    BN needn't divide N there). ``masked_tail`` names the configs whose tail is safe regardless (e.g. a
-    TMA-loaded weight tile zero-fills past N and the epilogue masks the column tail). Used standalone by the
-    tensor-dynamic kernels and as the first stages of ``mx_config_pruner``."""
+    """Require a dividing tile for a loop with unmasked tail reads or writes.
+
+    The launch and config predicates exempt masked tails. A batched BN=256
+    tile at N=128 corrupted 40/64 rows.
+    """
 
     def ok(c, args):
         block = c.kwargs.get(block_key, 0)
@@ -170,11 +165,7 @@ def int_scale_group_tile_pruner(divides_k: bool = True):
 
 
 def block_fits_dim_pruner(dim_arg: str, block_key: str = "BLOCK_SIZE_K"):
-    """``early_config_prune`` for a loop whose tail tile SLIDES back in bounds instead of
-    running past the row (the weight-only batched K-loop): the tile need not divide the dim,
-    it only has to fit inside it, since the clamp would otherwise walk backwards off the
-    buffer. Everywhere the tail is unmasked, use ``block_within_dim_pruner`` — this one keeps
-    non-dividing tiles, and on a maskless loop those read past the row."""
+    """Keep tiles no larger than the dimension for a loop that slides its tail tile."""
 
     def ok(c, args):
         block = c.kwargs.get(block_key, 0)
@@ -505,11 +496,6 @@ _WEIGHT_ONLY_POINTER_TRAPS = {
 }
 
 
-def _warp_spec_needs_descriptor_tile() -> bool:
-    """Triton >= 3.8, where a TMA-descriptor operand narrows WS to one tile (see the pruner)."""
-    return is_triton_greater_or_equal("3.8")
-
-
 def _ws_w8_prefill_tile(c, args) -> bool:
     """The weight-only ``dot`` prefill K loop at w8: 128x128 (BN x BK) host-descriptor tiles, stages 2/3, inline
     schedule, ungathered A; not the swapped down loop of MXFP8 (or of MXFP4 below Triton 3.9, GPT-OSS T=64 s2/s3)."""
@@ -582,62 +568,37 @@ def _ws_w8_fp8_tile(c, args) -> bool:
 
 
 def warp_spec_memory_mode_pruner(weight_only: bool = False, gather_only: bool = False):
-    """``early_config_prune`` dropping ``warp_specialize`` configs the WS passes cannot lower
-    (``TritonGPUOptimizePartitionWarps`` / ``RelayoutTritonGPU`` -> ``PassManager::run failed``).
+    """Filter warp-specialized memory modes that fail during lowering on sm_10x.
 
-    The rule is COMPILER-DEPENDENT, and the two versions are near mirror images. Charted
-    2026-09-17 on B200 by filtering each kernel's OWN tuner configs (never hand-built — that skips
-    the descriptor pre_hooks and fails every descriptor cell for the wrong reason), BN held at 128,
-    BM and ``num_warps`` both axes, gpt-oss 2048x2048, on three kernels across two families:
-    grouped MX weight-only, grouped MX dynamic, and block-dynamic FP8.
-
-        operands          triton 3.8.0              triton 3.7.1
-        pointer/pointer   every warp count and BM   mostly FAILS (see the table above)
-        desc/desc         ONLY w4 AND BM == 128     most cells lower; w2 never does
-        mixed             identical to desc/desc    identical to desc/desc
-
-    Cell for cell across all three kernels, 3.8 rescues NO descriptor cell that 3.7.1 lowered
-    (0 of 96) and 3.7.1 rescues NO pointer cell that 3.8 lowered (0 of 80): descriptor+WS
-    REGRESSED in 3.8 and pointer+WS was FIXED. So each version gets the rule its own sweep
-    measured, rather than an intersection that would fence off a whole memory mode on both.
-
-    Exceptions (each measured):
-
-    - ``gather_only``: the restriction applies only to a gathered descriptor A (the raw-activation grouped kernel
-      fails the TMA gather layout with BF16 and rescaled FP8 weights; non-gathered boxes compile at other warps).
-    - Triton >= 3.8: a descriptor BM=128 config also lowers at w8 for ``_ws_w8_prefill_tile`` and
-      ``_ws_w8_pipeline_tile`` (weight-only) and ``_ws_w8_fp8_tile`` (FP8 activations).
-    - ``weight_only``: ``BN == 32`` with WS is dropped (failed 9/9 cells), and below 3.8 its trapping pointer/pointer
-      warp counts.
-
-    NOT covered here, deliberately: ``mx_dynamic``'s ``dot`` arm dies with a descriptor operand on
-    BOTH versions, and it is not a WS failure at all — it raises ``descriptor gather of uint8 must
-    have at least 32 columns, but got 16`` with ``warp_specialize`` on AND off. That is a gather
-    width law and belongs wherever gather width is decided."""
+    B200 on Triton 3.8.0 recovered 80 pointer/pointer cases and regressed 96
+    descriptor or mixed cases compared with 3.7.1. BM=128 admits one warpgroup
+    with descriptors, plus the measured two-warpgroup exceptions.
+    """
 
     def ok(c, args):
-        if gather_only and (args.get("GatherIdx") is None or c.kwargs.get("A_MEMORY_MODE", "pointer") == "pointer"):
+        k = c.kwargs
+        if not k.get("WARP_SPEC"):
             return True
-        if not c.kwargs.get("WARP_SPEC"):
+        a, b = k.get("A_MEMORY_MODE"), k.get("B_MEMORY_MODE")
+        if gather_only and (args.get("GatherIdx") is None or k.get("A_MEMORY_MODE", "pointer") == "pointer"):
             return True
+        # On B200 all nine weight-only warp-specialized BN=32 cases failed to lower.
         if weight_only and config_dim(c, args, "BLOCK_SIZE_N") == 32:
             return False
-        a, b = c.kwargs.get("A_MEMORY_MODE"), c.kwargs.get("B_MEMORY_MODE")
+
         descriptor = a != "pointer" or b != "pointer"
-        if _warp_spec_needs_descriptor_tile():
-            w8_tile = (
-                weight_only
-                and (_ws_w8_prefill_tile(c, args) or _ws_w8_pipeline_tile(c, args))
-                or not weight_only
-                and _ws_w8_fp8_tile(c, args)
-            )
-            return not descriptor or (
-                config_dim(c, args, "BLOCK_SIZE_M") == 128 and (c.num_warps == 4 or (w8_tile and c.num_warps == 8))
-            )
-        if descriptor:
+        if not is_triton_greater_or_equal("3.8"):
+            traps = _WEIGHT_ONLY_POINTER_TRAPS.get((k.get("COMPUTE_MODE"), a), ()) if weight_only else ()
+            return descriptor or c.num_warps not in traps
+        if not descriptor:
             return True
-        traps = _WEIGHT_ONLY_POINTER_TRAPS if weight_only else {}
-        return c.num_warps not in traps.get((c.kwargs.get("COMPUTE_MODE"), a), set())
+        if config_dim(c, args, "BLOCK_SIZE_M") != 128 or c.num_warps not in (4, 8):
+            return False
+        if c.num_warps == 4:
+            return True
+        if weight_only:
+            return _ws_w8_prefill_tile(c, args) or _ws_w8_pipeline_tile(c, args)
+        return _ws_w8_fp8_tile(c, args)
 
     return config_filter(ok, when=lambda args: is_sm10x())
 

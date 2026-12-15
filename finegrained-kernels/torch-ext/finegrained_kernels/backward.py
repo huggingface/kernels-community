@@ -361,7 +361,7 @@ def _dgrad_2d_configs():
     finite_check_args=("C",),
     prune_configs_by={
         "early_config_prune": compose_pruners(
-            block_within_dim_pruner("N"),  # exact N-loop: no tail mask, constant-stride advance
+            block_within_dim_pruner("N", "BLOCK_SIZE_N"),  # the reduction loop reads its last tile unmasked
             config_filter(  # the scale row advances by BN // SCALE_ROW_DIV — must be whole
                 lambda c, a: c.kwargs["BLOCK_SIZE_N"] % max(a.get("SCALE_ROW_DIV", 1), 1) == 0
             ),
@@ -377,7 +377,7 @@ def _dgrad_2d_configs():
             warp_spec_small_act_box_pruner(),
             dgrad_subtile_pruner(),
             descriptor_support_pruner(),
-            smem_pruner("BLOCK_SIZE_K"),
+            smem_pruner(),
         )
     },
 )
@@ -642,7 +642,7 @@ def dgrad_matmul_2d(
     prune_configs_by={
         "early_config_prune": compose_pruners(
             dgrad_grouped_warps_pruner(),
-            block_within_dim_pruner("N"),  # exact N-loop: no tail mask, constant-stride advance
+            block_within_dim_pruner("N", "BLOCK_SIZE_N"),  # the reduction loop reads its last tile unmasked
             config_filter(  # the scale row advances by BN // SCALE_ROW_DIV — must be whole
                 lambda c, a: c.kwargs["BLOCK_SIZE_N"] % max(a.get("SCALE_ROW_DIV", 1), 1) == 0
             ),
@@ -653,7 +653,7 @@ def dgrad_matmul_2d(
             warp_spec_compile_guard_pruner(),
             dgrad_subtile_pruner(),
             descriptor_support_pruner(),
-            smem_pruner("BLOCK_SIZE_K"),
+            smem_pruner(),
         )
     },
 )
