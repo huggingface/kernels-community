@@ -375,9 +375,10 @@ def dgrad_mma_smem(c, args):
         tcgen = dgrad_tcgen05(c)
         if c.kwargs.get("WARP_SPEC"):
             descriptors = tma_operands(c)
-            activation_descriptor = descriptors[0] and not args["INT_BITS"] and b.data_ptr() % 16 == 0
+            aligned = a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
+            single_descriptor = aligned and (descriptors[1] or not args["INT_BITS"])
             if any(descriptors) and not (
-                tcgen and (all(descriptors) or activation_descriptor)
+                tcgen and (all(descriptors) or single_descriptor)
                 and c.kwargs.get("N_SUBTILES", 1) == 1 and a.dtype == torch.bfloat16
                 and all(args.get(name) is None for name in ("BsGlobal", "Bz", "Perm"))
             ):

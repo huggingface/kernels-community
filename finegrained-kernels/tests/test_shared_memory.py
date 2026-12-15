@@ -749,6 +749,13 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
             and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (64, 32, 64)
             and c.num_warps == 8 and c.num_stages == 2
         )
+    if grouped and weights == "mxfp8" and not swizzled:
+        # The FP32 store can outlive the activation-descriptor pipeline.
+        selected.extend(
+            c for c in modeled if c.kwargs["WARP_SPEC"] and shared.tma_operands(c) == (True, False)
+            and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (128, 32, 512)
+            and c.num_warps == 4 and c.num_stages == 2
+        )
     for config in selected:
         actual = allocate_config(kernel, config, launch)
         predicted = (dgrad.dgrad_mma_smem(config, launch), dgrad.dgrad_mma_tmem(config, launch))

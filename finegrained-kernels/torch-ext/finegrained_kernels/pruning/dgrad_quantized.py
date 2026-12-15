@@ -244,6 +244,35 @@ def quantized_dgrad_smem(c, args, tcgen):
             exchange = 2 * full_scale if (mx_exponents or integer == 8) and full_scale >= 32 * warps else 0
             tiles = stages * (a_tile + packed) + decoded + 4 * bm * gathered
             return shared_memory_end(tiles + max(captures, scale, decode, exchange), queues) + 4
+        if m.get("WARP_SPEC") and tma_b:
+            # A pointer activation worker and the weight descriptor's ready
+            # and empty arrays are live alongside the decoded operand.
+            queues = (8 * stages, 8 * stages, 16, 8, 8, 8, 8)
+            exchange = 0
+            if mx_exponents and full_scale >= 32 * warps:
+                exchange = min(2 * full_scale, 512 * warps)
+            elif e4m3_scales and full_scale >= 64 * warps:
+                exchange = full_scale
+            elif block_exponents or integer == 8 and full_scale >= 32 * warps:
+                exchange = scale if block_exponents else 2 * full_scale
+            activation_warps = min(warps, max(1, warps * bm * bn // 8192))
+            state = 4 if activation_warps <= 2 else activation_warps + 4
+            indices = 4 * bm if args.get("ScatterIdx") is not None else 0
+            scale_ring = scale if fp32_scales else 0
+            live = stages * (a_tile + packed) + decoded + indices
+            live += (exchange if integer == 8 else max(exchange, decode)) + scale_ring
+            width = 4 if split else args["C"].element_size()
+            store = width * bm * bk // 4
+            if newer:
+                if grouped and integer == 2 and store >= live:
+                    # The store can reuse the accumulator barrier's padding
+                    # or the warp-ID slot when the loop and store tie.
+                    if store > live:
+                        queues = (8 * stages, 8 * stages, 8, 8, 8, 8)
+                    else:
+                        state = 0
+                return warp_shared_memory_end(max(live, store), state, queues)
+            return max(warp_shared_memory_end(live, state, queues), store + state * grouped)
         transfer = (8 * sets,) if cast_a and (tma_a or tma_b) else (8 * stages * tma_a, 8 * sets * tma_b)
         buffers = tuple(sorted((16, *(size for size in transfer if size)), reverse=True))
         return shared_memory_end(activation + b_ring + decoded + scale + decode, buffers)
