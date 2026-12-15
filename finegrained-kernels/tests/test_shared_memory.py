@@ -983,6 +983,31 @@ def _assert_quantized_dgrad_shared(
 
 
 @requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (120, sm121))
+@pytest.mark.parametrize("weight,sliced", (("int4", False), ("int8", False), ("int8", True)))
+@pytest.mark.parametrize("offset", (False, True))
+@pytest.mark.parametrize("dtype", (torch.float16, torch.float32))
+def test_sm12x_dgrad_integer_decode_shared_matches_compiled_limit(cuda_arch, weight, sliced, offset, dtype):
+    n, k = 1024, 2048
+    w, scales, _ = WEIGHTS[weight]["make"](n, k, 1)
+    dy = torch.zeros((16, n), dtype=torch.float16)
+    if offset:
+        dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
+    backward = internals.backward
+    kernel = backward.dgrad_matmul_2d_kernel
+    launch = capture_launch(
+        kernel, backward.dgrad_matmul_2d, dy, w[0], scales[0], k // scales.shape[-1], 1,
+        int_bits=int(weight.removeprefix("int")), output_dtype=dtype,
+    )
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs.get("WARP_SPEC")
+        and (c.kwargs.get("K_SLICES", 1) > 1 if sliced else c.kwargs.get("SWAP_AB"))
+    ]
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.dgrad.dgrad_mma_smem, configs=configs)
+
+
+@requires_triton_38
 @pytest.mark.parametrize("bits", (2, 4))
 @pytest.mark.parametrize("grouped", (False, True))
 def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):

@@ -540,6 +540,10 @@ def dgrad_mma_smem(c, args):
             )
             if (exponent_fp8 or direct_int) and not meta.get("SWAP_AB") and meta.get("K_SLICES", 1) == 1:
                 return sm12_quantized_mma_smem(c, args)
+            # The symmetric decode needs only the weight and activation rings.
+            symmetric = zeros is None and args.get("Perm") is None and args.get("BsGlobal") is None
+            if symmetric and (integer == 8 or integer == 4 and meta.get("SWAP_AB")):
+                return quantized_dgrad_smem(c, args, False)
             if integer or args["Bs"].dtype != torch.float32 and args["WEIGHT_VALUES_PER_BYTE"] == 1:
                 return None
             return quantized_dgrad_smem(c, args, False)
