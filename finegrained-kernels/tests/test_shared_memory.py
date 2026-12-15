@@ -624,6 +624,45 @@ def test_full_precision_2d_shared_matches_compiled_limit(weights, dtype, m, gate
 
 @pytest.mark.skipif(
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="grouped full-precision allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize(
+    "weights, dtype, layout, gate, act_fn, output_dtype, save_pre_activation",
+    (
+        ("fp16", torch.float16, "offset_b", False, "silu", torch.float16, False),
+        ("bf16", torch.bfloat16, "gather", True, "silu", torch.float32, True),
+        ("bf16", torch.bfloat16, "scatter", True, None, torch.float32, False),
+        ("bf16", torch.bfloat16, "gather_scatter", False, "silu", torch.bfloat16, False),
+    ),
+)
+def test_full_precision_grouped_shared_matches_compiled_limit(
+    weights, dtype, layout, gate, act_fn, output_dtype, save_pre_activation
+):
+    problem = Problem(
+        weights=weights, dtype=dtype, S=256, E=4, N=1040 if layout in ("gather", "scatter") else 2048,
+        K=2048, gate=gate, act_fn=act_fn,
+    )
+    a, ids = _routed(problem)
+    b, _, _ = _make_weights(problem, WEIGHTS[weights], problem.E)
+    start, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+    if layout in ("offset_b", "scatter"):
+        a = a.index_select(0, gather.long())
+        gather = None
+    if layout in ("offset_b", "gather"):
+        scatter = None
+    if layout == "offset_b":
+        offset = b.new_empty(b.numel() + 1)[1:].view_as(b)
+        b = offset.copy_(b)
+    kernel = internals.grouped.full_precision_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, internals.grouped.full_precision_matmul_grouped, a, b, start, gate=gate, act_fn=act_fn,
+        gather_idx=gather, scatter_idx=scatter, output_dtype=output_dtype, save_pre_activation=save_pre_activation,
+    )
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.full_precision_grouped_smem)
+
+
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
     reason="batched block FP8 allocation model requires Triton 3.8+ on sm_10x",
 )
 @pytest.mark.parametrize("static", (False, True))

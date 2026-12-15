@@ -400,6 +400,89 @@ def full_precision_grouped_configs():
     return configs
 
 
+def full_precision_grouped_smem(c, args) -> int:
+    """Allocation of the grouped BF16/FP16 dot, including the persistent store."""
+    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+        raise UnsupportedSharedMemoryTarget
+
+    k = c.kwargs
+    bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    rows = weight_rows(args, bn)
+    stages, warps = c.num_stages, c.num_warps
+    swap, ws = k["SWAP_AB"], k["WARP_SPEC"]
+    tc = tcgen05_dot(rows if swap else bm, warps)
+    tma_a, tma_b = tma_operands(c)
+    a_tile, b_tile = bm * bk * args["A"].element_size(), rows * bk * args["B"].element_size()
+    stream_b = tma_b or args["B"].data_ptr() % 16 == 0
+    gathered = args["GatherIdx"] is not None
+
+    if k["PIPELINE"] != "k_loop":
+        rings = stages * (a_tile + b_tile)
+        # The ready arrays, completion pairs, and unpacked expert starts
+        # and ends stay live across output tiles.
+        packed = k["PACKED_SCHEDULE"]
+        schedule = () if packed else (4 * args["NUM_EXPERTS_POW2"],) * 2
+        barriers = (8 * stages, 8 * stages, 16, 16)
+        # Gathered indices exchange half a tile across partitions. With
+        # contiguous input, the output partition has its own 8-byte slot.
+        row_exchange = 2 * bm if gathered else 0
+        size = shared_memory_end(rings + epilogue_store_scratch(c, args) + row_exchange, barriers + schedule)
+        if gathered:
+            return size + 4
+        # The output partition's reduction scratch is aligned to 128 bytes.
+        # The four warp-state bytes occupy padding when it is available.
+        reduction = triton.cdiv(size, 128) * 128
+        return max(size + 4, reduction) + 8
+
+    sets = stages if tc else stages - 1
+    b_sets = sets if stream_b else 2 if tc else 1
+    rings = sets * a_tile + b_sets * b_tile
+    if not ws:
+        # Synchronous swapped MMAs schedule the TMA copies independently.
+        ready_arrays = tma_a + tma_b if swap and not tc else int(tma_a or tma_b)
+        return shared_memory_end(rings, (8 * sets,) * ready_arrays + ((16,) if tc else ()))
+
+    if tc:
+        ready_empty = (8 * stages,) * 2
+        indices = 4 * bm if gathered else 0
+        if tma_a and tma_b:
+            captures = 136 if gathered else 124
+            return shared_memory_end(rings + indices + captures, ready_empty + (8, 8)) + 4
+        if tma_a or tma_b:
+            # The asynchronously copied pointer operand determines the extra worker warps.
+            pointer_tile = b_tile if tma_a else a_tile
+            worker_warps = 8 if pointer_tile >= 16384 else 4
+            return shared_memory_end(rings + indices, ready_empty + (16, 8, 8)) + worker_warps
+        return rings + 16
+
+    width = args["C"].element_size()
+    gated = args["GATE"]
+    full_gate = gated and (args["ACT_FN"] is None or args["PreAct"] is not None)
+    if swap and warps == 16 and (gated or width == 4):
+        store = bm * min(rows, 256 if width == 4 else 128) * 4
+    elif swap:
+        store = min(bm, 64) * min(rows, 128) * (4 if gated and not full_gate else width)
+    else:
+        store = bm * min(rows, 128) * width if full_gate else 0
+
+    # Synchronous WS stages a descriptor one slot deeper. Pointer-only loops
+    # reuse the staging tile after converting the swapped activation to registers.
+    if tma_a and tma_b:
+        rings = stages * (a_tile + b_tile) + 132
+        barriers = (8 * stages,) * 4
+    elif tma_a or tma_b:
+        rings += a_tile * tma_a + b_tile * tma_b
+        barriers = (8 * stages,) * 2
+    else:
+        pointer_a_sets = int(not swap) if stream_b else sets
+        return max(pointer_a_sets * a_tile + b_tile, store)
+
+    # From 3.9 the ready and empty arrays still occupy space at the store exchange.
+    if is_triton_greater_or_equal("3.9"):
+        return shared_memory_end(max(rings, store), barriers) + 4
+    return max(shared_memory_end(rings, barriers), store) + 4
+
+
 # Widest N tile the raw-activation (per-expert calibrated) arm survives; see
 # raw_activation_pointer_pruner for the bisect.
 RAW_ACT_MAX_BN = 128
