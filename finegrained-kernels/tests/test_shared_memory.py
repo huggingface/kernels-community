@@ -778,19 +778,19 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
         "fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4",
     ))
     + tuple(
-        (arch, weights, offset)
-        for arch in (90, 120) for weights in ("fp8_tensor", "fp8_128x128") for offset in (False, True)
+        (90, weights, offset) for weights in ("fp8_tensor", "fp8_128x128") for offset in (False, True)
     )
     + tuple(
-        pytest.param(121, weights, offset, marks=requires_triton_39)
-        for weights in ("fp8_tensor", "fp8_128x128") for offset in (False, True)
+        pytest.param(arch, weights, offset, marks=requires_triton_39 if arch == 121 else ())
+        for arch in (120, 121) for weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4")
+        for offset in (False, True)
     ),
 )
 @pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
 def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(cuda_arch, weights, offset, layout):
     n, k = 1024, 2048
     experts = 1 if layout == "dense" else 4
-    weight, scales, _ = WEIGHTS[weights]["make"](n, k, experts)
+    weight, scales, global_scale = WEIGHTS[weights]["make"](n, k, experts)
     dy = torch.zeros((16 if layout == "dense" else 256, n), dtype=torch.float16)
     if offset:
         dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
@@ -803,7 +803,8 @@ def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(cuda_arch, w
     if layout == "dense":
         kernel = backward.dgrad_matmul_2d_kernel
         launch = capture_launch(
-            kernel, backward.dgrad_matmul_2d, dy, weight[0], scales[0], group_k, row_div, int_bits=bits,
+            kernel, backward.dgrad_matmul_2d, dy, weight[0], scales[0], group_k, row_div,
+            int_bits=bits, w_global_scale=global_scale,
         )
     else:
         order = torch.arange(dy.shape[0], dtype=torch.int32) if layout == "scattered" else None
@@ -811,7 +812,7 @@ def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(cuda_arch, w
         kernel = backward.dgrad_matmul_grouped_kernel
         launch = capture_launch(
             kernel, backward.dgrad_matmul_grouped, dy, weight, scales, starts, group_k, row_div,
-            int_bits=bits, gather_idx=order, scatter_idx=order,
+            int_bits=bits, gather_idx=order, scatter_idx=order, w_global_scale=global_scale,
         )
     dgrad = internals.pruning.dgrad
     configs = [

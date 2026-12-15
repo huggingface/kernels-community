@@ -416,12 +416,17 @@ def dgrad_mma_smem(c, args):
                 return None
             if any(meta.get(axis, 1) > 1 for axis in ("K_SLICES", "N_SUBTILES", "SPLIT_K")):
                 return None
-            if any(args.get(tensor) is not None for tensor in ("Bz", "Perm", "BsGlobal")):
+            if (
+                any(args.get(tensor) is not None for tensor in ("Bz", "Perm"))
+                or integer and args.get("BsGlobal") is not None
+            ):
                 return None
             return dgrad_mma_v2_quantized_smem(c, args)
         if major in (9, 12) and b.is_contiguous():
             meta = c.kwargs
-            if integer or args["Bs"].dtype != torch.float32 or meta.get("WARP_SPEC"):
+            if integer or meta.get("WARP_SPEC"):
+                return None
+            if args["Bs"].dtype != torch.float32 and not (major == 12 and args["WEIGHT_VALUES_PER_BYTE"] > 1):
                 return None
             if major == 9:
                 if meta.get("SWAP_AB") or meta.get("K_SLICES", 1) > 1:

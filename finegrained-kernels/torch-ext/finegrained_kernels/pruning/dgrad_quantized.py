@@ -213,7 +213,7 @@ def quantized_dgrad_smem(c, args, tcgen):
     full_scale = bn * local_groups
     scale_dtype = args["Bs"].dtype
     fp32_scales = not integer and scale_dtype == torch.float32
-    sm12x = fp32_scales and torch.cuda.get_device_capability()[0] == 12
+    sm12x = not tcgen and torch.cuda.get_device_capability()[0] == 12
     fp4 = not integer and args["WEIGHT_VALUES_PER_BYTE"] > 1
     e4m3_scales = fp4 and scale_dtype != torch.uint8
     exponent_scales = not integer and not fp4 and scale_dtype == torch.uint8
@@ -272,7 +272,7 @@ def quantized_dgrad_smem(c, args, tcgen):
             )
         activation = 0 if offset_a else sets * a_tile
         if sm12x and not tma_a and a_tile < 128 * warps:
-            activation = a_tile if tma_b and not offset_a else 0
+            activation = a_tile if fp32_scales and tma_b and not offset_a else 0
         exchange = (1024 if warps == 16 and bk == 64 else 512) * warps
         scratch = min(packed, exchange) if not (b_ring or decoded) else 0
         if integer in (2, 4) and not decoded:
@@ -298,9 +298,9 @@ def quantized_dgrad_smem(c, args, tcgen):
 
     activation_sets = (2 if tcgen else int(not sliced)) if offset_a else stages if tcgen and not cast_a else sets
     if sm12x and not (tma_a or offset_a) and a_tile < 128 * warps:
-        activation_sets = int(not sliced or tma_b or newer)
+        activation_sets = int(not sliced or newer or fp32_scales and tma_b)
     synchronous = offset_a or not tma_a and a_tile < 128 * warps
-    if sm12x and cast_a and synchronous and not tma_b:
+    if sm12x and cast_a and synchronous and (not tma_b or fp4):
         activation_sets = 0  # The synchronous FP16 cast reuses the weight exchange.
     activation = activation_sets * a_tile
     if offset_a and sliced and tma_b and not (fp4 or integer):
