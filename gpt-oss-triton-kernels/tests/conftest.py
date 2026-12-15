@@ -2,12 +2,12 @@ import pytest
 import triton
 
 def pytest_addoption(parser):
-    parser.addoption("--device", action="store", default="cuda")
+    parser.addoption("--device", action="store")
 
 
 @pytest.fixture
 def device(request):
-    return request.config.getoption("--device")
+    return request.config.getoption("--device") or triton.runtime.driver.active.get_active_torch_device().type
 
 
 @pytest.fixture

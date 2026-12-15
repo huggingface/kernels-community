@@ -44,10 +44,10 @@ def test_swiglu(limit, device):
 
 
 @pytest.mark.parametrize("dst_dtype", ["float16", "bfloat16"])
-def test_mxfp4_rounding_cases(dst_dtype):
-    _mxfp.test_mxfp4_rounding_cases(dst_dtype)
+def test_mxfp4_rounding_cases(dst_dtype, device):
+    _mxfp.test_mxfp4_rounding_cases(dst_dtype, device)
 
 
 @pytest.mark.parametrize("src_dtype", ["float4_e2m1", "float8_e5m2"])
-def test_mxfp_quant_dequant(src_dtype):
-    _mxfp.test_mxfp_quant_dequant(src_dtype, "bfloat16")
+def test_mxfp_quant_dequant(src_dtype, device):
+    _mxfp.test_mxfp_quant_dequant(src_dtype, "bfloat16", device)

@@ -61,6 +61,17 @@ def test_overall_prefers_failure_over_cancelled():
     assert emit_build_event.overall_result({"a": {"result": "skipped"}}) == "success"
 
 
+def test_linux_gpu_result_includes_xpu():
+    for gpu, xpu, expected in [
+        ("success", "failure", "failure"),
+        ("skipped", "success", "success"),
+        ("skipped", "skipped", "skipped"),
+    ]:
+        needs = {"test-kernel-gpu": {"result": gpu}, "test-kernel-xpu": {"result": xpu}}
+        event = emit_build_event.build_event("linux", _env(NEEDS_JSON=json.dumps(needs)), [], SOURCES, [])
+        assert event["result"]["gpu_tests"] == expected
+
+
 def test_build_event_drops_own_job_and_records_trigger():
     jobs = [_job("build-kernel (cuda, x86_64-linux, r, 2, 12)"), _job("emit-status-event")]
     event = emit_build_event.build_event(
