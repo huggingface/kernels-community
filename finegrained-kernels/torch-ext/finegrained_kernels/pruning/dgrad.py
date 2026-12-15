@@ -462,8 +462,6 @@ def dgrad_mma_smem(c, args):
                     return None
                 if integer and any(args.get(name) is not None for name in ("Bz", "Perm", "BsGlobal")):
                     return None
-                if not integer and args["WEIGHT_VALUES_PER_BYTE"] == 1 and args["Bs"].dtype != torch.float32:
-                    return None
                 return hopper_quantized_dgrad_smem(c, args, dgrad_wgmma(c))
             if integer or args["Bs"].dtype != torch.float32 and args["WEIGHT_VALUES_PER_BYTE"] == 1:
                 return None

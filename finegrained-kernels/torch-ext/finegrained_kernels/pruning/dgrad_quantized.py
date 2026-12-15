@@ -222,7 +222,9 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     offset = args["A"].data_ptr() % 16 != 0
     newer = is_triton_greater_or_equal("3.9")
     split = meta.get("SPLIT_K", 1) > 1
-    scale_tile = bn * max(1, bk // args["SCALE_GROUP_K"])
+    group = args["SCALE_GROUP_K"]
+    scale_cols = max(1, bk // group)
+    scale_tile = bn * scale_cols
     a_tile = 2 * bm * bn
     b_values = bn * bk
     b_tile = b_values * (integer or (4 if fp4 else 8)) // 8
@@ -240,6 +242,20 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
         if tma_b and not wgmma:
             decoded = 0
         scales = 4 * scale_tile * sets
+    elif not fp4 and not wgmma:
+        if tma_b:
+            decoded = 0
+            # The scale conversion can reuse the synchronous activation tile.
+            reuse = offset and (cast or newer)
+            block_panel = group > 32 and (warps == 16 and bk == 64 or split and bk == 8 * warps)
+            shuffle = group == 32 and bm == 16 and bn == 32 and bk == 512 and warps == 16 and not tma_a
+            if not (reuse or shuffle and (newer or cast)) and (scale_tile >= 32 * warps or block_panel):
+                # The two smaller warp groups exchange up to 128 scale values
+                # per warp, with a minimum 64-row panel.
+                panel_rows = max(64, 128 * group * warps // bk) if warps <= 4 else bn
+                scales = min(bn, panel_rows) * scale_cols
+        else:
+            decoded = min(b_values, 512 * warps)
     alias_activation = cast or newer and integer in (2, 4) and tma_b and not wgmma
     if synchronous and alias_activation:
         activation, decoded = max(activation, decoded), 0

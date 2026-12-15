@@ -808,7 +808,7 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled, use_
     + tuple(
         (90, weights, offset)
         for weights in (
-            "fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4", "int2", "int4", "int8",
+            "fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4", "mxfp8", "fp8_128x128_ue8m0", "int2", "int4", "int8",
         )
         for offset in (False, True)
     )
