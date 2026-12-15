@@ -608,6 +608,9 @@ def full_precision_2d_smem(c, args) -> int | None:
             return b_live + (sets if a_aligned else 1) * a_tile
         if a_aligned:
             return b_live + sets * a_tile
+        if major == 9:
+            # A synchronous activation in the swapped MMA v2 dot converts one warp-distributed panel.
+            return b_live + min(a_tile, max(512 * warps, 64 * bm))
         return None
 
     if tma:
