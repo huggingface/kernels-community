@@ -46,6 +46,7 @@ from .shared import (
     mx_affine_smem,
     shared_memory_end,
     SM10X_SCALED_MMA_MAX_N,
+    tcgen05_accumulator_columns,
     tcgen05_dot,
     tma_operands,
     UnsupportedSharedMemoryTarget,
@@ -1355,11 +1356,17 @@ def mx_weight_only_2d_smem(c, args):
     scale_cols = bk // args["SCALE_GROUP_K"]
     scale_tile = rows * scale_cols
     newer = is_triton_greater_or_equal("3.9")
-    if tcgen and newer and (tma_a or tma_b) and scale_cols == 2 and rows >= 512:
+    if tcgen and b.dtype in FP4_STORAGE and scales.dtype == torch.uint8 and scale_cols == 2:
+        # The narrow exponent tile stays in registers below 32 rows per warp.
+        # Triton 3.9 exchanges the decoded BF16 scales, while 3.8 exchanges their bytes.
+        scale_bytes = (2 if newer else 1) * scale_tile if scale_tile >= 64 * warps else 0
+    elif tcgen and newer and (tma_a or tma_b) and scale_cols == 2 and rows >= 512:
         # The narrow descriptor tile exchanges scales in two layout halves.
         scale_bytes = 2 * scale_tile
     elif affine_scales_stream(scales, rows, scale_cols, warps):
-        scale_bytes = sets * scale_tile
+        # A single refill can keep both halves of the narrow FP8 scale exchange live.
+        scale_sets = 2 if tcgen and b.dtype == torch.float8_e4m3fn and scale_cols == 2 and sets == 1 else sets
+        scale_bytes = scale_sets * scale_tile
     elif scale_tile < 32 * warps:
         scale_bytes = 0
     elif not tcgen:
@@ -1393,6 +1400,4 @@ def mx_weight_only_2d_tmem(c, args):
     if meta.get("SWAP_AB") or meta["COMPUTE_MODE"] != "dot" or not tcgen05_dot(bm, c.num_warps):
         return 0
     columns = weight_rows(args, meta["BLOCK_SIZE_N"])
-    if bm == 64 and columns > 256:
-        return columns // 2
-    return triton.cdiv(bm, 128) * columns
+    return tcgen05_accumulator_columns(bm, columns)

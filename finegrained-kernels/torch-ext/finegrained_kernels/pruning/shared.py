@@ -1008,6 +1008,14 @@ def mx_affine_smem(c, args, bm, rows, bk, sb, operands):
     return shared_memory_end(size + max(a_copy, b_copy), transfer)
 
 
+def tcgen05_accumulator_columns(rows: int, columns: int, buffers: int = 1) -> int:
+    """Tensor-memory columns for FP32 accumulators in 128-row blocks."""
+    if rows == 64 and columns > 256:
+        # The layout interleaves columns across both 64-row halves.
+        columns //= 2
+    return max(32, triton.cdiv(rows, 128) * columns * buffers)
+
+
 def accumulator_buffers(c) -> int:
     """Accumulator copies in tensor memory: the persistent output-tile pipelines double-buffer it."""
     return 1 if c.kwargs.get("PIPELINE", "k_loop") == "k_loop" else 2

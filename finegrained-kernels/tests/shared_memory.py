@@ -310,11 +310,18 @@ def allocate_config(kernel, config, launch, *, target=None):
 def assert_compiled_shared_limit(kernel, launch, model, *, configs=None, tensor_memory=None):
     limit = shared.sm_shared_memory_limit()
     if configs is None:
-        configs = configs_without_shared_memory_pruning(kernel, launch)
-    sampled = list(allocation_cases(configs, launch, model, limit))
+        if tensor_memory is None:
+            configs = configs_without_shared_memory_pruning(kernel, launch)
+        else:
+            with patch.object(shared, "TMEM_COLUMNS", float("inf")):
+                configs = configs_without_shared_memory_pruning(kernel, launch)
+    sampled = {repr(config): config for config in allocation_cases(configs, launch, model, limit)}
+    if tensor_memory is not None:
+        for config in allocation_cases(configs, launch, tensor_memory, shared.TMEM_COLUMNS):
+            sampled.setdefault(repr(config), config)
     kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
     assert sampled
-    for config in sampled:
+    for config in sampled.values():
         actual = allocate_config(kernel, config, launch)
         predicted = model(config, launch)
         assert predicted == actual.shared, (str(config), predicted, actual.shared)
