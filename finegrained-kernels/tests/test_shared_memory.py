@@ -566,7 +566,7 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
 
 
 @requires_triton_38
-@pytest.mark.parametrize("cuda_arch", (80, 89, 100))
+@pytest.mark.parametrize("cuda_arch", (80, 89, 100, 120, sm121))
 @pytest.mark.parametrize(
     "layout,offset,output_dtype",
     (

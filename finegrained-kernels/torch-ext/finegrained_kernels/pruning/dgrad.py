@@ -327,10 +327,12 @@ def dgrad_mma_smem(c, args):
         or b.dtype not in (torch.bfloat16, torch.float16) or not a.is_contiguous()
     ):
         raise UnsupportedSharedMemoryTarget
-    if is_nvidia() and torch.cuda.get_device_capability()[0] == 8:
+    major = torch.cuda.get_device_capability()[0] if is_nvidia() else 0
+    if major == 8:
         if b.is_contiguous() or b.stride(-2) == 1 and b.data_ptr() % 16 == 0 and "STORE" not in args:
             return _mma_sync_smem(c, args)
-    if not is_sm10x() or not b.is_contiguous():
+    sm12x = major == 12
+    if not (is_sm10x() or sm12x) or not b.is_contiguous():
         raise UnsupportedSharedMemoryTarget
 
     k = c.kwargs
@@ -392,6 +394,12 @@ def dgrad_mma_smem(c, args):
             a_copy = min(a, 512 * warps) if offset_a else a_ring or (0 if warps <= 2 and not split else a)
             return max(_aligned_buffers(sets * b + a_copy, ready, ready * tma_a), store)
         b_copy = min(b, 512 * warps)
+        if sm12x:
+            # The swapped MMA v2 exchange and the activation ring overlap in
+            # lifetime. Split-K stores repack up to 512 FP32 values per warp.
+            loop = _aligned_buffers(a_ring + b_copy, ready * tma_a)
+            output = width * min(bm * bk, 512 * warps) if split else store
+            return max(loop, output)
         loop = b_copy if a_ring < b_copy else _aligned_buffers(a_ring + b_copy, ready * tma_a)
         size = max(loop, store)
         return _aligned_buffers(size + a, ready) if not newer and tma_a and a < 128 * warps else size
@@ -407,6 +415,9 @@ def dgrad_mma_smem(c, args):
         width * bm * min(bk, 64 if tma_a != tma_b else 128)
         if warps == 16 else min(width * bm * bk, 256 * width * warps)
     )
+    fp32_store = sm12x and width == 4 and not grouped
+    if sm12x and (subtiles > 1 or fp32_store):
+        store = mma_v2_store_smem(bm, bk, bk, warps, width, chained=subtiles > 1)
     threshold = 128 * warps
     a_sync = offset_a or not tma_a and a < threshold
     if not ws or not (tma_a or tma_b):
@@ -417,13 +428,13 @@ def dgrad_mma_smem(c, args):
             a_live = 0
         loop = a_live + (sets if tma_b else 1) * b // subtiles
         live = _aligned_buffers(loop, *((ready,) * (tma_a + tma_b if cast_a else (tma_a or tma_b))))
-        return max(live, store) if subtiles > 1 or warps == 16 else live
+        return max(live, store) if subtiles > 1 or warps == 16 or fp32_store else live
     if tma_a and tma_b:
         captures = 132 + 104 * (subtiles - 1)
         return _aligned_buffers(stages * (a + b) + captures, *((8 * stages,) * (4 * subtiles))) + 4
     a_live = a // subtiles if offset_a or a // subtiles < threshold else sets * a
     loop = stages * a + b if tma_a else stages * b + a_live
     barriers = (8 * stages,) * (2 * subtiles if tma_b else 2)
-    if grouped:
+    if grouped or sm12x:
         return persistent_store_smem(loop, store, barriers)
     return max(_aligned_buffers(loop, *barriers), store) + 4
