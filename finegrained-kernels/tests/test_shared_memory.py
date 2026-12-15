@@ -903,6 +903,7 @@ def test_full_precision_batched_shared_matches_compiled_limit(weights, dtype, ga
 
 
 @requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (80, 89, 90, 100, 120, sm121))
 @pytest.mark.parametrize(
     "weights, dtype, m, gate, raw, layout",
     (
@@ -914,7 +915,7 @@ def test_full_precision_batched_shared_matches_compiled_limit(weights, dtype, ga
         ("bf16", torch.bfloat16, 128, True, True, "transposed_tail"),
     ),
 )
-def test_full_precision_2d_shared_matches_compiled_limit(weights, dtype, m, gate, raw, layout):
+def test_full_precision_2d_shared_matches_compiled_limit(weights, dtype, m, gate, raw, layout, cuda_arch):
     problem = Problem(
         weights=weights, dtype=dtype, gate=gate, bias=gate, S=m, E=1,
         N=1025 if layout in ("row_padding", "transposed_tail") else 1024,
@@ -936,7 +937,13 @@ def test_full_precision_2d_shared_matches_compiled_limit(weights, dtype, m, gate
             kernel, _op, problem, "matmul", a, ids, b, scales, global_scale,
             output_dtype=torch.float32 if raw else None,
         )
-    assert_compiled_shared_limit(kernel, launch, dense.full_precision_2d_smem)
+    configs = configs_without_shared_memory_pruning(kernel, launch)
+    if cuda_arch != 100:
+        configs = [
+            c for c in configs if not c.kwargs["WARP_SPEC"] and c.kwargs.get("K_SLICES", 1) == 1
+            and (cuda_arch == 90 or layout not in ("offset_a", "row_padding") or not c.kwargs["SWAP_AB"])
+        ]
+    assert_compiled_shared_limit(kernel, launch, dense.full_precision_2d_smem, configs=configs)
 
 
 @requires_triton_38

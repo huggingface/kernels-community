@@ -1037,6 +1037,21 @@ def weight_only_grouped_tmem(c, args) -> int:
     return accumulator_buffers(c) * rows
 
 
+def emulated_mma_v2_weight_smem(bm, rows, bk, warps, weight_bytes, *, ampere, contiguous_order):
+    """Shared layout exchange for an emulated BF16/FP16 weight descriptor."""
+    if warps == 2:
+        return 1024 if bm >= 2 * rows else 2048
+    if bk <= 16 * warps:
+        return min(weight_bytes, 2048 * warps**2)
+    limit = min(512 * warps**2, 64 * warps * rows)
+    if rows <= 8 * warps and bm * rows >= 256 * warps:
+        limit //= 2
+    narrow_ampere = ampere and warps == 4 and bm >= 64
+    if bm >= rows and (narrow_ampere and bk == 128 or contiguous_order and bm >= 128 and bk >= 32 * warps):
+        limit //= 2
+    return min(weight_bytes, limit)
+
+
 def mma_v2_store_smem(bm, mma_cols, store_cols, warps, width, *, chained=False):
     # Triton's MMA v2 warp layout balances 16x8 instruction tiles. For
     # chained dots, AccelerateMatmul puts the warps on the longer axis.

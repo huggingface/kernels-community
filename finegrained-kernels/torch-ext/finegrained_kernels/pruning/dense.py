@@ -37,6 +37,7 @@ from .shared import (
     affine_scales_stream,
     config_dim,
     config_filter,
+    emulated_mma_v2_weight_smem,
     epilogue_store_scratch,
     FP4_STORAGE,
     fp8_dot_smem,
@@ -567,9 +568,12 @@ def _tensor_2d_streams_activation(args):
     return args["A"].data_ptr() % 16 == 0 and args["stride_a_m"] % 16 == 0
 
 
-def full_precision_2d_smem(c, args) -> int:
+def full_precision_2d_smem(c, args) -> int | None:
     """Shared operand staging, MMA barriers, and layout exchanges of the plain dense dot."""
-    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+    if not (is_nvidia() and is_triton_greater_or_equal("3.8")):
+        raise UnsupportedSharedMemoryTarget
+    major, minor = torch.cuda.get_device_capability()
+    if major not in (8, 9, 10, 12):
         raise UnsupportedSharedMemoryTarget
 
     k = c.kwargs
@@ -582,6 +586,29 @@ def full_precision_2d_smem(c, args) -> int:
     a_tile, b_tile = bm * bk * args["A"].element_size(), rows * bk * args["B"].element_size()
     tc = slices == 1 and (not swap or bm >= 8) and tcgen05_dot(rows if swap else bm, warps)
     sets = stages if tc else stages - 1
+
+    if major != 10:
+        if ws or slices > 1:
+            return None
+        wgmma = major == 9 and (rows if swap else bm) >= 64 and warps >= 4 and (not swap or bm >= 8)
+        sets = stages if wgmma else stages - 1
+        if tma:
+            if major == 8:
+                if swap:
+                    return b_tile
+                return a_tile + emulated_mma_v2_weight_smem(
+                    bm, rows, bk, warps, b_tile, ampere=minor < 9,
+                    contiguous_order=not k.get("GROUP_SIZE_M"),
+                )
+            return shared_memory_end(sets * (a_tile + b_tile), (8 * sets,) * (2 if swap and not wgmma else 1))
+
+        a_aligned = _tensor_2d_streams_activation(args) or (args["M"] == 1 and args["A"].data_ptr() % 16 == 0)
+        b_live = (sets if _tensor_2d_streams_weight(args) else 1) * b_tile
+        if not swap or wgmma:
+            return b_live + (sets if a_aligned else 1) * a_tile
+        if a_aligned:
+            return b_live + sets * a_tile
+        return None
 
     if tma:
         if ws and (tc or swap or bm >= 16):
