@@ -797,8 +797,14 @@ def test_block_fp8_persistent_shared_matches_compiled_limit(epilogue):
 
 
 @pytest.mark.skipif(
-    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
-    reason="dense static block FP8 allocation model requires Triton 3.8+ on sm_10x",
+    not (
+        shared.is_nvidia() and shared.is_triton_greater_or_equal("3.8")
+        and (
+            shared.is_sm10x() or torch.cuda.get_device_capability() in ((9, 0), (12, 0))
+            or torch.cuda.get_device_capability() == (12, 1) and shared.is_triton_greater_or_equal("3.9")
+        )
+    ),
+    reason="requires a modeled CUDA lowering for dense static block FP8",
 )
 @pytest.mark.parametrize("path", ("inline_quant", "offline_quant"))
 @pytest.mark.parametrize("weights,gate", (("fp8_128x128", False), ("fp8_128x128_ue8m0", True)))
@@ -810,7 +816,7 @@ def test_block_fp8_static_2d_shared_matches_compiled_limit(path, weights, gate):
     with patch.object(internals.matmul.w8a8_block_static_fp8_matmul.paths, "forced", path):
         launch = capture_launch(kernel, _op, problem, "matmul", a, ids, b, scales, global_scale)
     assert_compiled_shared_limit(kernel, launch, dense.block_static_2d_smem)
-    if gate and path == "inline_quant":
+    if gate and path == "inline_quant" and shared.is_sm10x():
         with patch.object(shared, "TMEM_COLUMNS", float("inf")):
             configs = configs_without_shared_memory_pruning(kernel, launch)
         config = next(
@@ -822,6 +828,39 @@ def test_block_fp8_static_2d_shared_matches_compiled_limit(path, weights, gate):
         assert compiled.metadata.shared <= shared.sm_shared_memory_limit()
         assert dense.block_static_2d_tmem(config, launch) == compiled.metadata.tmem_size > shared.TMEM_COLUMNS
         assert repr(config) not in {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+
+
+@pytest.mark.skipif(
+    not (
+        shared.is_nvidia() and shared.is_triton_greater_or_equal("3.8")
+        and (
+            torch.cuda.get_device_capability() in ((9, 0), (12, 0))
+            or torch.cuda.get_device_capability() == (12, 1) and shared.is_triton_greater_or_equal("3.9")
+        )
+    ),
+    reason="requires Hopper or consumer Blackwell static FP8 lowering",
+)
+@pytest.mark.parametrize("path", ("inline_quant", "offline_quant"))
+def test_block_fp8_static_2d_narrow_activation_shared(path):
+    wrapper = internals.matmul.w8a8_block_static_fp8_matmul
+    kernel = internals.matmul.w8a8_block_static_fp8_matmul_kernel
+    a = torch.empty((129, 2048), device="cuda", dtype=torch.bfloat16)
+    b = torch.empty((4096, 2048), device=a.device, dtype=torch.float8_e4m3fn)
+    a_scale = torch.ones(1, device=a.device)
+    b_scale = torch.ones((32, 32), device=a.device)
+    with patch.object(wrapper.paths, "forced", path):
+        launch = capture_launch(kernel, wrapper, a, b, a_scale, b_scale, [128, 64], gate=True)
+    configs = configs_without_shared_memory_pruning(kernel, launch)
+    sample = [
+        c for c in configs if (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"]) == (16, 256)
+        and c.num_warps == 16 and not any(shared.tma_operands(c))
+    ]
+    assert sample
+    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    for c in sample:
+        actual = compile_config(kernel, c, launch).metadata.shared
+        assert actual == dense.block_static_2d_smem(c, launch), c
+        assert (repr(c) in kept) == (actual <= shared.sm_shared_memory_limit())
 
 
 @pytest.mark.skipif(

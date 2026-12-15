@@ -924,9 +924,60 @@ def tensor_2d_smem(c, args) -> int:
     return max(staged, store_scratch) + worker_bytes
 
 
+def _block_static_2d_mma_sync_smem(c, args, arch) -> int:
+    """Static block FP8 on the Hopper and consumer Blackwell warp MMA paths."""
+    meta = c.kwargs
+    bm, bn, bk = meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_N"], args["block_k"]
+    rows = weight_rows(args, bn)
+    a_tile, b_tile = bm * bk * args["A"].element_size(), rows * bk
+    raw = args["A"].element_size() > 1
+    ws = meta.get("WARP_SPEC")
+    tma_a, tma_b = tma_operands(c)
+    streams_a = tma_a or _tensor_2d_streams_activation(args)
+    streams_b = tma_b or _tensor_2d_streams_weight(args)
+    warps, stages = c.num_warps, c.num_stages
+    sets = stages - 1
+
+    if arch == 90 and ws and warps == 4 and not args.get("GATE"):
+        # This Hopper loop uses a single synchronous staging slot.
+        return max(a_tile, b_tile) + 8 * tma_a
+    if not (streams_a and streams_b):
+        if arch >= 120:
+            # SM12x keeps the staged operands live together. The inline cast
+            # uses one FP8 tile and reuses A's range when A cannot stream.
+            a_stage = a_tile // 2 if raw and not streams_a else a_tile
+            a_bytes = (sets if streams_a else 1) * a_stage
+            cast = a_tile // 2 if raw and streams_a else 0
+            return a_bytes + (sets if streams_b else 1) * b_tile + cast
+        if streams_a:
+            return sets * a_tile + (max(a_tile, b_tile) if raw else b_tile)
+        return a_tile + sets * b_tile if streams_b else max(a_tile, b_tile)
+
+    threads = 32 * warps
+    scale_scratch = 4 * min(rows, 128 * warps) if rows >= threads else 0
+    if raw:
+        # The Hopper warp MMA promotes the cast tile to 16 bits.
+        cast = a_tile // (2 if arch >= 120 else 1)
+        return sets * (a_tile + b_tile) + max(cast, scale_scratch)
+
+    if not (tma_a or tma_b) and a_tile < 4 * threads:
+        # A single activation tile shares its slot with the scale conversion.
+        return sets * b_tile + max(a_tile, scale_scratch)
+    if arch >= 120 and ws and tma_a and tma_b:
+        return shared_memory_end(stages * (a_tile + b_tile) + max(132, scale_scratch), (8 * stages,) * 4) + 4
+
+    ready = (8 * sets,) * (int(tma_a or tma_b) if arch >= 120 else tma_a + tma_b)
+    return shared_memory_end(sets * (a_tile + b_tile) + scale_scratch, ready)
+
+
 def block_static_2d_smem(c, args) -> int:
     """Operand rings, column-scale exchange, and pipeline barriers for the static FP8 dot."""
-    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+    if not is_triton_greater_or_equal("3.8"):
+        raise UnsupportedSharedMemoryTarget
+    if not is_sm10x():
+        arch = _tensor_2d_cuda_arch()
+        if arch in (90, 120) or arch == 121 and is_triton_greater_or_equal("3.9"):
+            return _block_static_2d_mma_sync_smem(c, args, arch)
         raise UnsupportedSharedMemoryTarget
 
     meta = c.kwargs
