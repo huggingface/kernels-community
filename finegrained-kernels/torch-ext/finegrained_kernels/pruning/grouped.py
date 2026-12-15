@@ -671,7 +671,7 @@ def full_precision_grouped_smem(c, args) -> int | None:
     rows = weight_rows(args, bn)
     stages, warps = c.num_stages, c.num_warps
     swap, ws = k["SWAP_AB"], k["WARP_SPEC"]
-    if major != 10 and (ws or k["PIPELINE"] != "k_loop"):
+    if major != 10 and k["PIPELINE"] != "k_loop":
         return None
     tc = tcgen05_dot(rows if swap else bm, warps)
     tma_a, tma_b = tma_operands(c)
@@ -681,6 +681,18 @@ def full_precision_grouped_smem(c, args) -> int | None:
     gathered = args["GatherIdx"] is not None
 
     if major != 10:
+        if major == 12 and ws:
+            # SM12x keeps one extra stage for each specialized descriptor copy.
+            if tma_a or tma_b:
+                a_sets = stages if tma_a else stages - 1 if stream_a else 1
+                b_sets = stages if tma_b else stages - 1 if stream_b else 1
+                captures = 144 if tma_a and tma_b else 0
+                queues = (8 * stages,) * (2 * (tma_a + tma_b))
+                return shared_memory_end(a_sets * a_tile + b_sets * b_tile + captures, queues) + 4
+            if stream_a and stream_b:
+                # Both pointer tiles are transferred synchronously in the active partition.
+                return a_tile + b_tile
+        # Hopper lowers this schedule to ordinary pipelining even with warp_specialize.
         wgmma = major == 9 and (rows if swap else bm) >= 64 and warps >= 4
         sets = stages if wgmma else stages - 1
         emulated = major == 8

@@ -980,7 +980,7 @@ def test_full_precision_grouped_shared_matches_compiled_limit(
 @pytest.mark.parametrize("cuda_arch", (80, 89, 90, 120, sm121))
 @pytest.mark.parametrize("layout", ("sorted", "gather", "offset_a", "offset_b"))
 @pytest.mark.parametrize("gate", (False, True))
-def test_full_precision_grouped_ordinary_pipeline_memory(cuda_arch, layout, gate):
+def test_full_precision_grouped_pipeline_memory(cuda_arch, layout, gate):
     problem = Problem(weights="bf16", S=256, E=4, N=2048, K=2048, gate=gate)
     a, ids = _routed(problem)
     b, _, _ = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
@@ -999,7 +999,7 @@ def test_full_precision_grouped_ordinary_pipeline_memory(cuda_arch, layout, gate
     )
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)
-        if not c.kwargs["WARP_SPEC"] and c.kwargs["PIPELINE"] == "k_loop"
+        if c.kwargs["PIPELINE"] == "k_loop"
     ]
     assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.full_precision_grouped_smem, configs=configs)
 
