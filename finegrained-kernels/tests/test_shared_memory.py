@@ -957,8 +957,17 @@ def test_sm8x_dgrad_integer_qparams_shared_matches_compiled_limit(cuda_arch, wei
     )
 
 
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (120, sm121))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+@pytest.mark.parametrize("offset", (False, True))
+def test_sm12x_dgrad_integer_warp_specialized_shared_matches_compiled_limit(cuda_arch, layout, offset):
+    _assert_quantized_dgrad_shared(cuda_arch, "int8", offset, layout, warp_specialized=True)
+
+
 def _assert_quantized_dgrad_shared(
-    cuda_arch, weights, offset, layout, *, zero_group=None, zero_dtype=torch.int32, act_order=False, round_to_fp8=False,
+    cuda_arch, weights, offset, layout, *,
+    zero_group=None, zero_dtype=torch.int32, act_order=False, round_to_fp8=False, warp_specialized=False,
 ):
     n, k = 1024, 2048
     experts = 1 if layout == "dense" else 4
@@ -995,7 +1004,7 @@ def _assert_quantized_dgrad_shared(
     dgrad = internals.pruning.dgrad
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)
-        if not c.kwargs.get("WARP_SPEC")
+        if bool(c.kwargs.get("WARP_SPEC")) == warp_specialized and c.kwargs.get("N_SUBTILES", 1) == 1
         and (cuda_arch >= 90 or bits or c.kwargs.get("SPLIT_K", 1) == 1)
         and (
             cuda_arch >= 120 and weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4")

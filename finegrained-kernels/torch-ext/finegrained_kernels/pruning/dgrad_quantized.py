@@ -7,6 +7,7 @@ from ..compat import is_triton_greater_or_equal
 from .layout import mma_v2_output_scratch, wgmma_output_scratch
 from .shared import (
     mma_v2_store_smem,
+    persistent_store_smem,
     shared_memory_end,
     tma_operands,
     warp_partition_state,
@@ -467,21 +468,25 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
 def sm12_quantized_mma_smem(c, args):
     """Operand rings and weight conversion of an ordinary SM12x warp-MMA loop."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
-    sets, warps = c.num_stages - 1, c.num_warps
+    stages, warps = c.num_stages, c.num_warps
+    sets = stages - 1
     tma_a, tma_b = tma_operands(c)
+    specialized = c.kwargs.get("WARP_SPEC") and (tma_a or tma_b)
     offset = args["A"].data_ptr() % 16 != 0
     integer = args["INT_BITS"]
     cast = not integer and args["A"].dtype == torch.float16
     newer = is_triton_greater_or_equal("3.9")
     a_tile = 2 * bm * bn
     synchronous = offset or not tma_a and a_tile < 128 * warps
-    activation = a_tile if synchronous else sets * a_tile
+    a_sets = stages if specialized and tma_a else 1 if synchronous else sets
+    activation = a_sets * a_tile
     values = bn * bk
     group = args["SCALE_GROUP_K"]
     groups = max(1, bk // group)
     split = c.kwargs.get("SPLIT_K", 1) > 1
     rounded = integer == 4 and args.get("BsGlobal") is not None
-    weights = sets * values * (integer or 8) // 8 if integer or tma_b else 0
+    b_sets = stages if specialized and tma_b else sets
+    weights = b_sets * values * (integer or 8) // 8 if integer or tma_b else 0
     if integer:
         zeros = args.get("Bz")
         if zeros is not None and zeros.element_size() == 4:
@@ -520,12 +525,17 @@ def sm12_quantized_mma_smem(c, args):
 
     if not integer and synchronous and (cast or tma_b and newer):
         activation, exchange = max(activation, exchange), 0
-    queues = (8 * sets,) * (tma_a + tma_b if cast else int(tma_a or tma_b))
-    loop = shared_memory_end(activation + weights + exchange, queues)
-    if integer and (rounded or args.get("Perm") is not None):
-        return max(loop, _integer_output_smem(bm, bk, warps, args, split=split))
+    loop = activation + weights + exchange
     width = 4 if "STORE" in args or split else args["C"].element_size()
-    return max(loop, mma_v2_store_smem(bm, bk, bk, warps, width))
+    if integer and (rounded or args.get("Perm") is not None):
+        store = _integer_output_smem(bm, bk, warps, args, split=split)
+    else:
+        store = mma_v2_store_smem(bm, bk, bk, warps, width)
+    if specialized:
+        # Each specialized descriptor producer has independent ready and empty arrays.
+        return persistent_store_smem(loop, store, (8 * stages,) * (2 * (tma_a + tma_b)))
+    queues = (8 * sets,) * (tma_a + tma_b if cast else int(tma_a or tma_b))
+    return max(shared_memory_end(loop, queues), store)
 
 
 def quantized_dgrad_smem(c, args, tcgen):

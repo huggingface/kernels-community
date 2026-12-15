@@ -521,9 +521,12 @@ def dgrad_mma_smem(c, args):
             return dgrad_mma_v2_quantized_smem(c, args)
         if major in (9, 12) and b.is_contiguous():
             meta = c.kwargs
-            if meta.get("WARP_SPEC"):
-                return None
             zeros = args.get("Bz")
+            symmetric = zeros is None and args.get("Perm") is None and args.get("BsGlobal") is None
+            if meta.get("WARP_SPEC"):
+                if major == 12 and integer == 8 and symmetric and meta.get("N_SUBTILES", 1) == 1:
+                    return sm12_quantized_mma_smem(c, args)
+                return None
             rounded_int = integer == 4 and zeros is None and args.get("Perm") is None
             direct_int = integer and (args.get("BsGlobal") is None or rounded_int) and (
                 zeros is None or zeros.dtype in (torch.uint8, torch.int32) and zeros.is_contiguous()
@@ -541,7 +544,6 @@ def dgrad_mma_smem(c, args):
             if (exponent_fp8 or direct_int) and not meta.get("SWAP_AB") and meta.get("K_SLICES", 1) == 1:
                 return sm12_quantized_mma_smem(c, args)
             # The symmetric decode needs only the weight and activation rings.
-            symmetric = zeros is None and args.get("Perm") is None and args.get("BsGlobal") is None
             if symmetric and (integer == 8 or integer == 4 and meta.get("SWAP_AB")):
                 return quantized_dgrad_smem(c, args, False)
             if integer or args["Bs"].dtype != torch.float32 and args["WEIGHT_VALUES_PER_BYTE"] == 1:
