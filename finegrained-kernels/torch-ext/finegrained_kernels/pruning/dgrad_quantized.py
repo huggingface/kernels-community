@@ -314,6 +314,58 @@ def _mxfp8_descriptor_subtile_smem(c, args, rings, scale_tile):
     return warp_shared_memory_end(rings + exchange, state, queues)
 
 
+def _block_fp8_descriptor_subtile_smem(c, args, rings, scale_tile):
+    """Block exponent broadcast feeding the two descriptor decode workers."""
+    bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    stages, warps = c.num_stages, c.num_warps
+    grouped = "STORE" in args
+    scattered = args.get("ScatterIdx") is not None
+    rings += 4 * bm * scattered
+    newer = is_triton_greater_or_equal("3.9")
+    queues = _descriptor_subtile_queues(stages, newer)
+    group = args["SCALE_GROUP_K"]
+    cross_group = bk > group
+    column_panel = bn > args["SCALE_ROW_DIV"]
+    values = bn * bk
+
+    if scale_tile > 256:
+        # Both scale panels are resident beside the value rings and captures.
+        state = 8 if newer else 12
+        if warps == 8:
+            state += 8 * (not newer and stages % 2 == 0 or newer and scale_tile > 512)
+            state += 4 * (newer and scale_tile <= 512)
+        return warp_shared_memory_end(rings + 2 * scale_tile, state, queues)
+
+    if newer:
+        captures = _descriptor_subtile_captures(args, newer) - 12 + 8 * (not cross_group) + 4 * column_panel
+        if warps == 4 and values >= 32768:
+            # The worker IDs reuse ready-array padding after the scale exchanges.
+            slots = triton.cdiv(stages, 2) - 1
+            if cross_group and not scattered:
+                slots = max(0, slots - 1)
+            elif not cross_group and scattered:
+                slots = 0
+            return shared_memory_end(rings + 2 * scale_tile, queues) + 16 * slots
+        state = 4 if warps == 4 or values <= 8192 else 8
+        return warp_shared_memory_end(rings + captures, state, queues)
+
+    if warps == 4 and scale_tile >= 256:
+        # The grouped output's captures reach into the column-panel exchange.
+        if column_panel and grouped:
+            padding = 16 if 2 < stages <= 4 else 0
+        else:
+            padding = 32 if stages > 4 else 0
+        return warp_shared_memory_end(rings + 2 * scale_tile, 12, queues) + padding
+
+    captures = 448 + (8 if scattered else 16 * (grouped and column_panel))
+    state = 8 if values <= 8192 and (warps == 4 or bm * bk < 8192) else 12
+    size = warp_shared_memory_end(rings + captures, state, queues)
+    wide_decode = warps == 8 and values >= 32768
+    if wide_decode and stages % 2 == 0 and (stages > 2 or column_panel and not grouped):
+        size += 16
+    return size
+
+
 def _warp_mma_scale_panel(rows, bk, group, warps):
     """Bytes exchanged after removing register repetitions common to both layouts."""
     panel_rows = max(64, 128 * group * warps // bk) if warps <= 4 else rows
@@ -514,6 +566,9 @@ def quantized_dgrad_smem(c, args, tcgen):
         if mx_exponents and not args["SWIZZLED_SCALES"] and tma_a and tma_b:
             rings = stages * (a_tile + packed) + decoded
             return _mxfp8_descriptor_subtile_smem(c, args, rings, full_scale)
+        if block_exponents and group == args["SCALE_ROW_DIV"] == 128 and tma_a and tma_b:
+            rings = stages * (a_tile + packed) + decoded
+            return _block_fp8_descriptor_subtile_smem(c, args, rings, full_scale)
         if fp4 and not args["SWIZZLED_SCALES"] and tma_a and tma_b:
             rings = stages * (a_tile + packed) + decoded
             return _fp4_descriptor_subtile_smem(c, args, rings, full_scale, e4m3_scales)

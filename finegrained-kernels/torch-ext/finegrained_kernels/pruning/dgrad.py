@@ -551,7 +551,9 @@ def dgrad_mma_smem(c, args):
         descriptors = tma_operands(c)
         affine_subtiles = subtiles > 1 and all(descriptors) and not integer and not args["SWIZZLED_SCALES"]
         fp4_subtiles = affine_subtiles and args["WEIGHT_VALUES_PER_BYTE"] > 1
-        mxfp8_subtiles = affine_subtiles and args["Bs"].dtype == torch.uint8 and args["SCALE_GROUP_K"] == 32
+        exponent_subtiles = affine_subtiles and args["Bs"].dtype == torch.uint8 and (
+            args["SCALE_GROUP_K"] == 32 or args["SCALE_GROUP_K"] == args["SCALE_ROW_DIV"] == 128
+        )
         integer_subtiles = subtiles > 1 and all(descriptors) and integer in (2, 4)
         if subtiles > 1 or meta.get("WARP_SPEC") and any(descriptors):
             if not tcgen or a.dtype != torch.bfloat16:
@@ -564,7 +566,7 @@ def dgrad_mma_smem(c, args):
                 return None
             if any(descriptors):
                 separate_queues = (
-                    fp4_subtiles or mxfp8_subtiles or integer_subtiles
+                    fp4_subtiles or exponent_subtiles or integer_subtiles
                     or descriptors[1] and args["Bs"].dtype == torch.float32 and not integer
                 )
                 supported_workers = all(descriptors) or aligned and (descriptors[1] or not integer)
