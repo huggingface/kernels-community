@@ -35,12 +35,13 @@ from ..compat import (
     pipeline_autotuning_configs,
 )
 from ..descriptors import rebind_grouped_descriptors, rebind_grouped_mx_descriptors
-from ..scheduling import fill_packed_schedule
+from ..scheduling import fill_packed_schedule, single_buffered_acc
 from .dgrad import dgrad_descriptor_workers, dgrad_tcgen05, dgrad_wgmma
 from .dgrad_quantized import fp8_weight_descriptor_worker_warps
 from .shared import (
     accumulator_buffers,
     affine_scales_stream,
+    allocated_tmem_columns,
     config_dim,
     config_filter,
     emulated_mma_v2_weight_smem,
@@ -1221,14 +1222,7 @@ def block_dynamic_grouped_matmul_pruner():
 
 
 def mx_grouped_smem(c, args) -> int:
-    """``mx_dynamic_matmul_grouped_kernel``'s ``dot_scaled`` K loop. One buffered set is the A and weight tiles (FP4
-    packed, but byte-padded for a mixed FP8 x FP4 tcgen05 MMA) plus the scale tiles that stream with them:
-    TMA-loaded (``SWIZZLED_SCALES``) ones always, row-major ones under ``affine_scales_stream``. The native scaled
-    MMA (unswapped, BM >= 128, tcgen05) with TMA scales keeps ``num_stages`` sets, everything else
-    ``num_stages - 1``. At BM=64 Triton upcasts to a plain bf16 tcgen05 dot and
-    adds the decoded weight tile. Unmodeled: the ``mma.sync`` upcast tiles of a 16-warp loop, which reuse the
-    pipeline buffers and only show (<= 64 KB) when those are smaller. Measured fit verdicts: 31912 compiled configs
-    over 14 launches (MXFP8/MXFP4/NVFP4/W4A8, swizzled and affine scales), none mispredicted."""
+    """Operand and scale rings, compiler conversions, and barriers for grouped MX."""
     if not is_sm10x():
         raise UnsupportedSharedMemoryTarget
 
@@ -1250,7 +1244,7 @@ def mx_grouped_smem(c, args) -> int:
         # a mixed FP8 x FP4 tcgen05 MMA (kind::f8f6f4) reads FP4 padded to a byte per value
         per_set += rows * bk // 2
 
-    if (tc and not swap and not swizzled and not k.get("WARP_SPEC") and group == 32
+    if (not swap and not swizzled and not k.get("WARP_SPEC")
             and args["A"].dtype == args["B"].dtype and 16 <= bm <= 128):
         return mx_affine_smem(c, args, bm, rows, bk, sb, per_set)
 
@@ -1309,12 +1303,13 @@ def _mx_grouped_swizzled_smem(c, args, bm, rows, sb, values, tc):
 
     size = stages * (values + scales)
     transfer = (8 * stages, 8 * stages)
-    if k.get("PIPELINE", "k_loop") != "k_loop":
+    pipeline = k.get("PIPELINE", "k_loop")
+    if pipeline != "k_loop":
         # The output layouts overlap the scale rings. Gather exchanges half the i32 row indices.
         size += epilogue_store_scratch(c, args) + 2 * bm
         schedule = () if k.get("PACKED_SCHEDULE") else (4 * args["NUM_EXPERTS_POW2"],) * 2
-        # The ungated accumulator is double-buffered across output tiles.
-        mma_barrier = 8 if args.get("GATE") else 16
+        # Each live accumulator has one completion-barrier slot.
+        mma_barrier = 8 if single_buffered_acc(pipeline, rows) else 16
         return shared_memory_end(size, transfer + schedule + (mma_barrier,) * 2) + 4
 
     size += 4 * bm
@@ -1327,6 +1322,35 @@ def _mx_grouped_swizzled_smem(c, args, bm, rows, sb, values, tc):
     if not tma_b:
         size += 4 * rows
     return shared_memory_end(size, transfer + (16, 8, 8)) + 2 * c.num_warps
+
+
+def mx_grouped_tmem(c, args):
+    """Tensor-memory allocation of the scaled MMA and its decode operands."""
+    meta = c.kwargs
+    bm, bk = meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_K"]
+    rows = weight_rows(args, meta["BLOCK_SIZE_N"])
+    mma_m, mma_n = (rows, bm) if meta.get("SWAP_AB") else (bm, rows)
+    if not tcgen05_dot(mma_m, c.num_warps):
+        return 0
+    pipeline = meta.get("PIPELINE", "k_loop")
+    buffers = 1 if pipeline == "k_loop" or single_buffered_acc(pipeline, rows) else 2
+    # Compute the occupied columns before rounding. In particular, scales
+    # start immediately after a 16-column swapped accumulator.
+    row_blocks = triton.cdiv(mma_m, 128)
+    interleaved = mma_m == 64 and mma_n > 256
+    columns = row_blocks * buffers * (mma_n // 2 if interleaved else mma_n)
+    group = args["SCALE_GROUP_K"]
+    if meta["COMPUTE_MODE"] == "dot_scaled":
+        if mma_m >= 128:
+            # Scale tiles have a column for each group per 128 operand rows.
+            columns += (row_blocks + triton.cdiv(mma_n, 128)) * (bk // group)
+        else:
+            columns += bk // 2  # The scaled-dot fallback stages its decoded BF16 LHS.
+    elif bk > group:
+        columns += row_blocks * bk // 2
+    elif args["A"].dtype in FP4_STORAGE:
+        columns += row_blocks * bk // 4
+    return allocated_tmem_columns(columns)
 
 
 def mx_weight_only_grouped_smem(c, args) -> int:

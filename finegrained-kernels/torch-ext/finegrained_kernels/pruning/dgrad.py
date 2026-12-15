@@ -28,6 +28,7 @@ from .dgrad_quantized import (
     sm12_quantized_mma_smem,
 )
 from .shared import (
+    allocated_tmem_columns,
     UnsupportedSharedMemoryTarget,
     mma_v2_store_smem,
     persistent_store_smem,
@@ -82,7 +83,7 @@ def dgrad_mma_tmem(c, args):
         # Both descriptors keep two converted activations live. A pointer feed can reuse the slot.
         copies = subtiles if all(tma_operands(c)) else 1
         columns += row_tiles * copies * bn // (2 * subtiles)
-    return next((size for size in (32, 64, 128, 256, 512, 576) if columns <= size), columns)
+    return allocated_tmem_columns(columns)
 
 
 def dgrad_descriptor_workers(c, cast_a, cast_b, newer):

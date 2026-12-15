@@ -170,6 +170,7 @@ from .pruning.grouped import (
     int_grouped_configs,
     mx_grouped_configs,
     mx_grouped_smem,
+    mx_grouped_tmem,
     mx_weight_only_grouped_configs,
     mx_weight_only_grouped_smem,
     mx_weight_only_grouped_tmem,
@@ -943,12 +944,12 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
             swizzled_scales_bm_pruner(),
             swizzled_scale_config_pruner(),
             descriptor_support_pruner(),
-            exact_memory_pruner(mx_grouped_smem, fallback=smem_pruner()),
             warp_spec_compile_guard_pruner(),
             warp_spec_scatter_epilogue_pruner(),
             affine_scale_warp_spec_pruner(),
             warp_spec_memory_mode_pruner(),
             grouped_mx_swap_scope_pruner(),
+            exact_memory_pruner(mx_grouped_smem, mx_grouped_tmem, fallback=smem_pruner()),
         )
     },
 )

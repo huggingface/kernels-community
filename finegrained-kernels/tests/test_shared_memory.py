@@ -387,7 +387,7 @@ def test_mx_batched_scalar_shared_matches_compiled_limit(weights, swizzled, gate
 
 @pytest.mark.slow
 @requires_triton_38
-@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))
+@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))
 def test_mx_grouped_affine_shared_matches_compiled_kernel(weights):
     problem = Problem(weights=weights, S=128, E=4, N=1024, K=2048)
     a, ids = _routed(problem)
@@ -399,14 +399,15 @@ def test_mx_grouped_affine_shared_matches_compiled_kernel(weights):
         if c.kwargs["COMPUTE_MODE"] == "dot_scaled" and not c.kwargs["SWAP_AB"]
         and not c.kwargs["WARP_SPEC"] and not c.kwargs["PACKED_SCHEDULE"]
         and c.kwargs["BLOCK_SIZE_M"] in (16, 64, 128)
-        and c.kwargs["BLOCK_SIZE_N"] in (32, 64) and c.kwargs["BLOCK_SIZE_K"] in (128, 512)
-        and c.num_warps in (4, 8) and c.num_stages == 3
+        and c.kwargs["BLOCK_SIZE_N"] in (32, 64, 128) and c.kwargs["BLOCK_SIZE_K"] in (128, 512)
+        and c.num_warps in (2, 4, 8, 16) and c.num_stages == 3
     ]
     assert configs
     for config in configs:
         compiled = allocate_config(kernel, config, launch)
         predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
         assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+        assert internals.pruning.grouped.mx_grouped_tmem(config, launch) == compiled.tmem, str(config)
 
 
 @pytest.mark.slow
@@ -430,6 +431,7 @@ def test_mx_grouped_swapped_shared_matches_compiled_kernel(weights, swizzled):
         compiled = allocate_config(kernel, config, launch)
         predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
         assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+        assert internals.pruning.grouped.mx_grouped_tmem(config, launch) == compiled.tmem, str(config)
 
 
 @pytest.mark.slow
@@ -458,7 +460,8 @@ def test_mx_grouped_swizzled_shared_matches_compiled_kernel(weights, gate, quant
     configs = [
         config for config in configs_without_shared_memory_pruning(kernel, launch)
         if not config.kwargs["SWAP_AB"] and config.kwargs["BLOCK_SIZE_M"] == 128
-        and config.kwargs["BLOCK_SIZE_N"] == config.kwargs["BLOCK_SIZE_K"] == 128
+        and config.kwargs["BLOCK_SIZE_N"] in ((128,) if gate else (128, 256))
+        and config.kwargs["BLOCK_SIZE_K"] == 128
         and (config.num_warps, config.num_stages) in ((2, 2), (4, 4 if raw_gate else 5), (16, 2))
     ]
     assert {config.kwargs["PIPELINE"] for config in configs} == {"k_loop", "tile_loop", "flattened"}
@@ -470,6 +473,7 @@ def test_mx_grouped_swizzled_shared_matches_compiled_kernel(weights, gate, quant
             rows = shared.weight_rows(launch, bn)
             stages = config.num_stages
             scale_cols = bk // launch["SCALE_GROUP_K"]
+            completion = 8 if internals.scheduling.single_buffered_acc(meta["PIPELINE"], rows) else 16
             assert_shared_allocations(
                 compiled, config,
                 (
@@ -478,10 +482,36 @@ def test_mx_grouped_swizzled_shared_matches_compiled_kernel(weights, gate, quant
                     stages * bm * scale_cols,
                     stages * rows * scale_cols,
                 ),
-                (8 * stages, 8 * stages, 8 if gate else 16, 8 if gate else 16),
+                (8 * stages, 8 * stages, completion, completion),
             )
         predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
         assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+        assert internals.pruning.grouped.mx_grouped_tmem(config, launch) == compiled.tmem, str(config)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("weights,k", (("mxfp4", 64), ("mxfp8", 96), ("nvfp4", 96)))
+def test_mx_grouped_software_dot_tensor_memory(weights, k):
+    problem = Problem(weights=weights, activation_format=weights, gate=True, S=128, E=4, N=1024, K=k)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    with patch.object(shared, "TMEM_COLUMNS", float("inf")):
+        candidates = configs_without_shared_memory_pruning(kernel, launch)
+    configs = [
+        c for c in candidates if c.kwargs["COMPUTE_MODE"] == "dot"
+        and c.kwargs.get("GROUP_SIZE_M") in (None, 1) and c.num_stages == 2
+        and c.kwargs["BLOCK_SIZE_M"] in (64, 128) and c.kwargs["BLOCK_SIZE_N"] in (32, 256)
+        and c.num_warps in (2, 4, 8)
+    ]
+    assert configs
+    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    for c in configs:
+        actual = allocate_config(kernel, c, launch)
+        predicted = internals.pruning.grouped.mx_grouped_tmem(c, launch)
+        assert predicted == actual.tmem, (str(c), predicted, actual.tmem)
+        assert (repr(c) in kept) == (actual.tmem <= shared.TMEM_COLUMNS), str(c)
 
 
 @pytest.mark.slow

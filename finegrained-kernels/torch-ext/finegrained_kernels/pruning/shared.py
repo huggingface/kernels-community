@@ -719,8 +719,13 @@ def descriptor_support_pruner():
             # skew; tma gather4 (gathered rows, 1-row box, sm_100 only) is MONOTONIC in
             # tokens/expert — 2x loss at 32/expert, parity at 1024, -5.3/-4.7% at 4096
             # (32k tokens, 2026-07-16). Only the arch is fenced.
-            if args.get("GatherIdx") is not None and not is_sm10x():
-                return False
+            if args.get("GatherIdx") is not None:
+                if not is_sm10x():
+                    return False
+                a = args["A"]
+                # B200, Triton 3.8/3.9: descriptor_gather rejects rows below 32 physical bytes.
+                cols = config_dim(c, args, "BLOCK_SIZE_K") // (2 if a.dtype == torch.uint8 else 1)
+                return cols * a.element_size() >= 32
         return True
 
     return config_filter(ok)
@@ -1013,24 +1018,34 @@ def mx_affine_smem(c, args, bm, rows, bk, sb, operands):
     fp4 = args["B"].dtype in FP4_STORAGE
     older_lowering = not is_triton_greater_or_equal("3.9")
     narrow_scales = rows == 32 and bk == 128 and sb == 4 and warps == 8
+    warp_mma = warps not in (4, 8)
+    short_b_scales = (
+        warps == 16 and args["Bs"].dtype == torch.uint8 and sb <= 8 and b_scale <= 256
+        and (fp4 or not older_lowering)
+    )
     a_ring = affine_scales_stream(args.get("As"), bm, sb, warps)
     b_ring = affine_scales_stream(args["Bs"], rows, sb, warps) or (
-        narrow_scales and (fp4 or not older_lowering or bm >= 128) and args["Bs"].stride(-2) % 16 == 0
-    )
-    size = sets * (operands + a_ring * a_scale + b_ring * b_scale)
-    a_copy = a_scale if not a_ring and a_scale >= 32 * warps else 0
-    b_copy = b_scale if not b_ring and b_scale >= 128 else 0
+        narrow_scales and (fp4 or not older_lowering or bm >= 128) or short_b_scales
+    ) and args["Bs"].stride(-2) % 16 == 0
     tma_a, tma_b = tma_operands(c)
+    size = sets * (operands + a_ring * a_scale + b_ring * b_scale)
+    a_tile = bm * k_bytes(args["A"], bk)
+    synchronous_a = warp_mma and not tma_a and a_tile < 128 * warps
+    if synchronous_a:
+        # A sub-warp-vector operand is copied synchronously.
+        size -= (sets - 1) * a_tile
+    a_copy = a_scale if not a_ring and a_scale >= 32 * warps else 0
+    b_copy = b_scale if not b_ring and b_scale >= (32 * warps if warp_mma else 128) else 0
     transfer = (8 * sets,) if tma_a or tma_b else ()
 
-    if bm >= 128:
+    if bm >= 128 and not warp_mma:
         scratch = max(a_copy, b_copy)
         # The native MMA completion barrier shares the scale conversion slot.
         if scratch:
             return shared_memory_end(size + scratch, transfer)
         return shared_memory_end(size, transfer + (8,))
 
-    if bm == 64:
+    if bm == 64 and not warp_mma:
         if older_lowering:
             a_copy = a_copy * (2 if a_scale <= 256 else 1) if warps == 8 else 0
             scratch = max(a_copy, 2 * b_copy)
@@ -1045,6 +1060,9 @@ def mx_affine_smem(c, args, bm, rows, bk, sb, operands):
         b_copy = 0  # the warp MMA can shuffle the four scales directly
     if fp4 or older_lowering:
         transfer = (8 * sets,) * (tma_a + tma_b)
+    if fp4 and synchronous_a:
+        # The scale exchange can reuse the synchronous FP4 activation tile.
+        b_copy = max(0, b_copy - a_tile)
     return shared_memory_end(size + max(a_copy, b_copy), transfer)
 
 
@@ -1054,6 +1072,11 @@ def tcgen05_accumulator_columns(rows: int, columns: int, buffers: int = 1) -> in
         # The layout interleaves columns across both 64-row halves.
         columns //= 2
     return max(32, triton.cdiv(rows, 128) * columns * buffers)
+
+
+def allocated_tmem_columns(columns: int) -> int:
+    """Round up to the CUDA allocator's supported tensor-memory allocation sizes."""
+    return next((size for size in (0, 32, 64, 128, 256, 512, 576) if columns <= size), columns)
 
 
 def accumulator_buffers(c) -> int:
