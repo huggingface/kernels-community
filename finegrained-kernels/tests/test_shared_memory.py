@@ -394,15 +394,26 @@ def test_mx_batched_scalar_shared_matches_compiled_limit(weights, swizzled, gate
 
 @pytest.mark.slow
 @requires_triton_38
-@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))
-def test_mx_grouped_affine_shared_matches_compiled_kernel(weights):
-    problem = Problem(weights=weights, S=128, E=4, N=1024, K=2048)
+@pytest.mark.parametrize(
+    ("weights", "activation_format"),
+    (("mxfp4", "mxfp4"), ("mxfp8", "mxfp8"), ("nvfp4", "nvfp4"), ("mxfp4", "mxfp8"), ("mxfp8", "mxfp4")),
+)
+def test_mx_grouped_affine_shared_matches_compiled_kernel(weights, activation_format):
+    problem = Problem(weights=weights, activation_format=activation_format, S=128, E=4, N=1024, K=2048)
     a, ids = _routed(problem)
     b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
     kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
     launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    candidates = configs_without_shared_memory_pruning(kernel, launch)
+    if weights == "mxfp8" and activation_format == "mxfp4":
+        assert launch["GatherIdx"] is not None
+        assert all(
+            not (c.kwargs["COMPUTE_MODE"] == "dot_scaled" and c.kwargs["A_MEMORY_MODE"] == "host_descriptor"
+                 and c.kwargs["BLOCK_SIZE_M"] >= 128 and c.num_warps in (4, 8))
+            for c in candidates if not c.kwargs["SWAP_AB"]
+        )
     configs = [
-        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        c for c in candidates
         if c.kwargs["COMPUTE_MODE"] == "dot_scaled" and not c.kwargs["SWAP_AB"]
         and not c.kwargs["WARP_SPEC"] and not c.kwargs["PACKED_SCHEDULE"]
         and c.kwargs["BLOCK_SIZE_M"] in (16, 64, 128)

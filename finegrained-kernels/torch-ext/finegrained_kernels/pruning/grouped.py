@@ -1240,12 +1240,13 @@ def mx_grouped_smem(c, args) -> int:
     tc = tcgen05_dot(64, warps)
     native = tc and not swap and bm >= 128
 
-    if (native or (tc and swap)) and args["B"].dtype in FP4_STORAGE and args["A"].dtype not in FP4_STORAGE:
-        # a mixed FP8 x FP4 tcgen05 MMA (kind::f8f6f4) reads FP4 padded to a byte per value
-        per_set += rows * bk // 2
+    fp4_a, fp4_b = (args[operand].dtype in FP4_STORAGE for operand in ("A", "B"))
+    if (native or tc and swap) and fp4_a != fp4_b:
+        # The mixed scaled MMA reads its packed operand padded to one byte per value.
+        per_set += (bm if fp4_a else rows) * bk // 2
 
-    if (not swap and not swizzled and not k.get("WARP_SPEC")
-            and args["A"].dtype == args["B"].dtype and 16 <= bm <= 128):
+    quantized_a = fp4_a or args["A"].dtype == FP8_DTYPE
+    if not swap and not swizzled and not k.get("WARP_SPEC") and quantized_a and 16 <= bm <= 128:
         return mx_affine_smem(c, args, bm, rows, bk, sb, per_set)
 
     if swap and tcgen05_dot(rows, warps) and not k.get("WARP_SPEC"):

@@ -725,10 +725,24 @@ def descriptor_support_pruner():
                 a = args["A"]
                 # B200, Triton 3.8/3.9: descriptor_gather rejects rows below 32 physical bytes.
                 cols = config_dim(c, args, "BLOCK_SIZE_K") // (2 if a.dtype == torch.uint8 else 1)
-                return cols * a.element_size() >= 32
+                if cols * a.element_size() < 32:
+                    return False
+                if (
+                    a.dtype == torch.uint8 and args["B"].dtype == FP8_DTYPE
+                    and c.kwargs.get("COMPUTE_MODE") == "dot_scaled"
+                ):
+                    mma_rows = (
+                        weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N")) if c.kwargs.get("SWAP_AB")
+                        else config_dim(c, args, "BLOCK_SIZE_M")
+                    )
+                    # B200, Triton 3.8/3.9: async_tma_gather rejects the native mixed MMA's FP4-padded tile.
+                    return mma_rows < 128 or not tcgen05_dot(mma_rows, c.num_warps)
         return True
 
-    return config_filter(ok)
+    def no_compatible_descriptor(configs, args):
+        raise ValueError("no GEMM config supports the operand descriptor strides and gather layout")
+
+    return config_filter(ok, on_empty=no_compatible_descriptor)
 
 
 def gate_stacked_tmem_trap_pruner():
@@ -1016,6 +1030,7 @@ def mx_affine_smem(c, args, bm, rows, bk, sb, operands):
     sets, warps = c.num_stages - 1, c.num_warps
     a_scale, b_scale = bm * sb, rows * sb
     fp4 = args["B"].dtype in FP4_STORAGE
+    packed_a = args["A"].dtype in FP4_STORAGE
     older_lowering = not is_triton_greater_or_equal("3.9")
     narrow_scales = rows == 32 and bk == 128 and sb == 4 and warps == 8
     warp_mma = warps not in (4, 8)
@@ -1050,17 +1065,17 @@ def mx_affine_smem(c, args, bm, rows, bk, sb, operands):
             a_copy = a_copy * (2 if a_scale <= 256 else 1) if warps == 8 else 0
             scratch = max(a_copy, 2 * b_copy)
         else:
-            a_copy = 4 * bk if fp4 else min(4 * bk, 256 * warps)
+            a_copy = 4 * bk if packed_a else min(4 * bk, 256 * warps)
             scratch = max(a_copy, 2 * b_copy)
-        if fp4:
+        if packed_a:
             transfer = (8 * sets,) * (tma_a + tma_b)
         return shared_memory_end(size + 2 * rows * bk + scratch, sorted((16, *transfer), reverse=True))
 
     if older_lowering and not fp4 and narrow_scales:
         b_copy = 0  # the warp MMA can shuffle the four scales directly
-    if fp4 or older_lowering:
+    if packed_a or older_lowering:
         transfer = (8 * sets,) * (tma_a + tma_b)
-    if fp4 and synchronous_a:
+    if packed_a and synchronous_a:
         # The scale exchange can reuse the synchronous FP4 activation tile.
         b_copy = max(0, b_copy - a_tile)
     return shared_memory_end(size + max(a_copy, b_copy), transfer)
