@@ -852,32 +852,40 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled, use_
 
 @requires_triton_38
 @pytest.mark.parametrize(
-    "cuda_arch,weights,offset",
-    tuple((arch, weights, False) for arch in (80, 89) for weights in ("int2", "int4", "int8"))
-    + tuple((89, weights, False) for weights in (
+    "cuda_arch,weights,offset,zero_group",
+    tuple((arch, weights, False, None) for arch in (80, 89) for weights in ("int2", "int4", "int8"))
+    + tuple((89, weights, False, None) for weights in (
         "fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4",
     ))
     + tuple(
-        (90, weights, offset)
+        (90, weights, offset, None)
         for weights in (
             "fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4", "mxfp8", "fp8_128x128_ue8m0", "int2", "int4", "int8",
         )
         for offset in (False, True)
     )
     + tuple(
-        pytest.param(arch, weights, offset, marks=requires_triton_39 if arch == 121 else ())
+        pytest.param(arch, weights, offset, None, marks=requires_triton_39 if arch == 121 else ())
         for arch in (120, 121)
         for weights in (
             "fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4", "mxfp8", "fp8_128x128_ue8m0", "int2", "int4", "int8",
         )
         for offset in (False, True)
+    )
+    + tuple(
+        pytest.param(arch, weights, offset, group, marks=requires_triton_39 if arch == 121 else ())
+        for arch in (120, 121)
+        for weights in ("int2", "int4", "int8")
+        for offset, group in ((False, 32), (True, 128))
     ),
 )
 @pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
-def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(cuda_arch, weights, offset, layout):
+def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(cuda_arch, weights, offset, zero_group, layout):
     n, k = 1024, 2048
     experts = 1 if layout == "dense" else 4
-    weight, scales, global_scale = WEIGHTS[weights]["make"](n, k, experts)
+    scale_args = {} if zero_group is None else {"group": zero_group}
+    weight, scales, global_scale = WEIGHTS[weights]["make"](n, k, experts, **scale_args)
+    zeros = torch.zeros_like(scales, dtype=torch.int32) if zero_group is not None else None
     dy = torch.zeros((16 if layout == "dense" else 256, n), dtype=torch.float16)
     if offset:
         dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
@@ -891,7 +899,7 @@ def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(cuda_arch, w
         kernel = backward.dgrad_matmul_2d_kernel
         launch = capture_launch(
             kernel, backward.dgrad_matmul_2d, dy, weight[0], scales[0], group_k, row_div,
-            int_bits=bits, w_global_scale=global_scale,
+            int_bits=bits, w_global_scale=global_scale, w_zero=None if zeros is None else zeros[0],
         )
     else:
         order = torch.arange(dy.shape[0], dtype=torch.int32) if layout == "scattered" else None
@@ -899,7 +907,7 @@ def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(cuda_arch, w
         kernel = backward.dgrad_matmul_grouped_kernel
         launch = capture_launch(
             kernel, backward.dgrad_matmul_grouped, dy, weight, scales, starts, group_k, row_div,
-            int_bits=bits, gather_idx=order, scatter_idx=order, w_global_scale=global_scale,
+            int_bits=bits, gather_idx=order, scatter_idx=order, w_global_scale=global_scale, w_zero=zeros,
         )
     dgrad = internals.pruning.dgrad
     configs = [

@@ -323,11 +323,17 @@ def sm12_quantized_mma_smem(c, args):
     split = c.kwargs.get("SPLIT_K", 1) > 1
     weights = sets * values * (integer or 8) // 8 if integer or tma_b else 0
     if integer:
+        if args.get("Bz") is not None:
+            # One asynchronous i32 zero point for each group in each buffered weight row.
+            weights += 4 * sets * bn * groups
         exchange = 2 * values
         if integer < 8:
             # With a single scale group, a warp that retains one decoded
             # register repetition exchanges a half panel.
             half_panel = bk <= group and (warps == 16 or bk == 8 * warps or warps == 2 and bk == 64 and bm >= 128)
+            if integer == 4 and args.get("Bz") is not None and warps == 16 and bk <= 8 * warps:
+                # The packed zero-point decode retains half the K panel across its layout conversion.
+                half_panel = True
             exchange = min(exchange, (512 if half_panel else 1024) * warps)
             if newer and tma_b and not tma_a:
                 if offset:

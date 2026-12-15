@@ -530,8 +530,11 @@ def dgrad_mma_smem(c, args):
                 not integer and args["WEIGHT_VALUES_PER_BYTE"] == 1
                 and args["Bs"].dtype == torch.uint8 and not args["SWIZZLED_SCALES"]
             )
-            symmetric_int = integer and all(args.get(name) is None for name in ("Bz", "Perm", "BsGlobal"))
-            if (exponent_fp8 or symmetric_int) and not meta.get("SWAP_AB") and meta.get("K_SLICES", 1) == 1:
+            zeros = args.get("Bz")
+            direct_int = integer and args.get("BsGlobal") is None and args.get("Perm") is None and (
+                zeros is None or zeros.dtype == torch.int32 and zeros.is_contiguous()
+            )
+            if (exponent_fp8 or direct_int) and not meta.get("SWAP_AB") and meta.get("K_SLICES", 1) == 1:
                 return sm12_quantized_mma_smem(c, args)
             if integer or args["Bs"].dtype != torch.float32 and args["WEIGHT_VALUES_PER_BYTE"] == 1:
                 return None
