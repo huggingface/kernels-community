@@ -324,6 +324,101 @@ def full_precision_batched_smem(c, args) -> int:
     return shared_memory_end(a_bytes + b_bytes, ready)
 
 
+def block_fp8_weight_only_batched_smem(c, args) -> int:
+    """Shared staging of the batched FP8 weight-only dot and its block scales."""
+    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+        raise UnsupportedSharedMemoryTarget
+
+    meta = c.kwargs
+    bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    rows = weight_rows(args, bn)
+    warps, sets = c.num_warps, c.num_stages - 1
+    threads = 32 * warps
+    gate, swap = args["GATE"], meta["SWAP_AB"]
+    _, tma_b = tma_operands(c)
+    mode = "post" if args["SCALE_POST"] else meta["SCALE_MODE"]
+    block_k = args["BLOCK_K"]
+    groups = max(1, bk // block_k)
+    fp32_scale = args["Bs"].dtype == torch.float32
+    newer = is_triton_greater_or_equal("3.9")
+
+    a_tile = bm * bk * args["A"].element_size()
+    a_aligned = args["A"].data_ptr() % 16 == 0
+    scales = args["Bs"]
+    packed_act_scale = (
+        groups >= 4 and block_k >= threads and not a_aligned
+        and scales.stride(-2) % 16 == 0 and scales.data_ptr() % 16 == 0
+    )
+    stream_a = a_aligned and a_tile >= 4 * threads
+    stream_b = tma_b or args["B"].data_ptr() % 16 == 0
+    b_tile = rows * bk
+    # A synchronous load stages decoded weights for tile scaling and one
+    # raw weight tile for the other placements.
+    b_bytes = (sets if stream_b else 2 if mode == "tile" else 1) * b_tile
+    exchange_threads = 32 * min(warps, 4) if bm == 1 else threads
+    token_exchange = stream_b and a_tile >= 2 * exchange_threads
+    a_bytes = sets * a_tile if stream_a else a_tile * int(token_exchange or not swap and mode != "act")
+    if not a_aligned and stream_b and (swap or mode == "act"):
+        exchange = 4 * threads * bm if swap or bm <= 2 else 16 * threads
+        a_bytes = min(a_bytes, exchange)
+        if mode == "act":
+            wide_exchange = not swap and bm >= 16 and (
+                block_k <= 128 and warps >= block_k // 16 or groups >= 2 and warps >= 16
+            )
+            if not newer and (fp32_scale or packed_act_scale):
+                a_bytes = a_tile if a_bytes else 0
+            elif newer and not gate and fp32_scale and (groups >= 8 and warps >= 4 or wide_exchange):
+                a_bytes = a_tile
+
+    scale_ring = 0
+    if fp32_scale and mode in ("tile", "act"):
+        scale_ring = 4 * groups * sets * (rows if mode == "tile" else 1)
+    elif mode == "act" and packed_act_scale:
+        scale_ring = groups * sets
+
+    scale_scratch = 0
+    if mode == "acc" and stream_b:
+        scale_threads = threads // 2 if gate and not fp32_scale and bm == 1 and not swap else threads
+        if rows >= scale_threads:
+            wide_exchange = not gate or args["BLOCK_N"] == bk == block_k == 128
+            scale_scratch = 4 * (rows if swap and wide_exchange else min(rows, 4 * threads))
+            # Triton 3.8 can exchange the packed exponent before converting it to FP32.
+            packed = not fp32_scale and not newer and gate and wide_exchange and rows >= 128 and (
+                (swap and warps <= (8 if bm == 1 else 4)) or (not swap and (warps == 2 or bm == 1 and warps <= 8))
+            )
+            scale_scratch = rows if packed else scale_scratch
+            if not stream_a:
+                a_bytes = a_bytes + scale_scratch if packed and not swap else max(a_bytes, scale_scratch)
+                scale_scratch = 0
+    if mode == "tile" and not fp32_scale:
+        scale_tile = groups * rows
+        if groups >= 4 and scales.data_ptr() % 16 == 0 and affine_scales_stream(scales, rows, groups, warps):
+            scale_ring = sets * scale_tile
+        elif scale_tile >= threads:
+            # Swapping the operands materializes the full exponent layout.
+            # Without the swap, the exchange moves four bytes per lane.
+            vector_exchange = groups >= 4 and not swap
+            scale_scratch = min(scale_tile, 4 * threads) if vector_exchange else scale_tile
+        if not stream_b and not scale_ring:
+            # The FP8 layout conversion reuses its scale scratch.
+            b_bytes = min(b_tile, threads * min(threads, max(128, bk)))
+            scale_scratch = 0
+        elif not stream_a and (swap or tma_b and newer):
+            a_bytes = max(a_bytes, scale_scratch)
+            scale_scratch = 0
+
+    ready = 8 * sets if tma_b else 0
+    buffers = sorted((size for size in (ready, scale_ring) if size), reverse=True)
+    mainloop = shared_memory_end(a_bytes + b_bytes + scale_scratch, buffers)
+    raw_gate = args.get("PreAct")
+    if raw_gate is None and gate and args.get("ACT_FN") is None:
+        raw_gate = args["C"]
+    if not stream_b and not swap and not fp32_scale and raw_gate is not None:
+        store_scratch = bm * min(rows, 4 * threads) * raw_gate.element_size()
+        return max(mainloop, store_scratch)
+    return mainloop
+
+
 def block_fp8_batched_smem(c, args) -> int:
     """Value rings and scale conversion in the static and dynamic block-FP8 loops."""
     if not is_sm10x():

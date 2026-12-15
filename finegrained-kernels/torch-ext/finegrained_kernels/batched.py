@@ -129,6 +129,7 @@ from .pruning.shared import (
 )
 from .pruning.batched import (
     block_fp8_batched_smem,
+    block_fp8_weight_only_batched_smem,
     dot_scaled_staging_pruner,
     full_precision_batched_smem,
     gate_tile_cap_pruner,
@@ -1757,8 +1758,8 @@ def full_precision_matmul_batched_kernel(
             block_within_dim_pruner("K"),
             block_within_dim_pruner("N", "BLOCK_SIZE_N"),
             descriptor_support_pruner(),
-            smem_pruner(),
             block_fp8_scale_mode_pruner(),
+            exact_memory_pruner(block_fp8_weight_only_batched_smem, fallback=smem_pruner()),
         )
     },
 )

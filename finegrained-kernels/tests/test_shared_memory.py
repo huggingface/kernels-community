@@ -907,6 +907,28 @@ def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, 
 
 @pytest.mark.skipif(
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="batched FP8 weight-only allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
+@pytest.mark.parametrize(
+    "gate,offset,k",
+    ((False, "", 2048), (True, "B", 2048), (False, "A", 2048), (False, "", 1024), (False, "A", 1024), (True, "", 128)),
+)
+def test_block_fp8_weight_only_batched_shared_matches_compiled_limit(weights, gate, offset, k):
+    problem = Problem(weights=weights, activation_format="bf16", gate=gate, S=256, N=2048, K=k)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    if offset == "A":
+        a = torch.empty(a.numel() + 1, dtype=a.dtype, device=a.device)[1:].view_as(a).copy_(a)
+    if offset == "B":
+        b = torch.empty(b.numel() + 1, dtype=b.dtype, device=b.device)[1:].view_as(b).copy_(b)
+    kernel = internals.batched.block_fp8_weight_only_matmul_batched_kernel
+    launch = capture_launch(kernel, _op, problem, "batched", a, ids, b, scales, global_scale)
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.batched.block_fp8_weight_only_batched_smem)
+
+
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
     reason="FP8 weight-only allocation model requires Triton 3.8+ on sm_10x",
 )
 @pytest.mark.parametrize("weights", ("fp8_tensor", "fp8_128x128"))
