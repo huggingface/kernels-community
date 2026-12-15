@@ -704,11 +704,12 @@ def dgrad_grouped_warps_pruner():
     }
 
     def ok(c, args):
-        # B200, Triton 3.8 and 3.9: the partition relayout failed every specialized descriptor gather of dY.
+        # B200, Triton 3.8 and 3.9: descriptor gathers failed relayout outside 128-row, four-warp tiles.
         if (
             args.get("ScatterIdx") is not None and c.kwargs.get("WARP_SPEC")
             and c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
             and is_sm10x() and is_triton_greater_or_equal("3.8")
+            and (c.kwargs["BLOCK_SIZE_M"] != 128 or c.num_warps != 4)
         ):
             return False
         # B200, Triton 3.6: the two-warp MXFP8 top-k config had 1.39 relative error in all three runs.

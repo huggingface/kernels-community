@@ -203,6 +203,7 @@ def test_dgrad_grouped_routed():
         launch = capture_launch(kernel, dgrad_matmul_grouped, *operands, **options)
         assert all(
             not c.kwargs.get("WARP_SPEC") or c.kwargs["A_MEMORY_MODE"] == "pointer"
+            or (c.kwargs["BLOCK_SIZE_M"], c.num_warps) == (128, 4)
             for c in kernel.early_config_prune(kernel.configs, launch)
         )
     dX = dgrad_matmul_grouped(*operands, **options)
