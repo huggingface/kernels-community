@@ -915,14 +915,18 @@ def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, 
 @pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
 @pytest.mark.parametrize(
     "gate,offset,k",
-    ((False, "", 2048), (True, "B", 2048), (False, "A", 2048), (False, "", 1024), (False, "A", 1024), (True, "", 128)),
+    (
+        (False, "", 2048), (True, "B", 2048), (False, "A", 2048),
+        (False, "", 1024), (False, "A", 1024), (True, "A4", 1024), (True, "", 128),
+    ),
 )
 def test_block_fp8_weight_only_batched_shared_matches_compiled_limit(weights, gate, offset, k):
     problem = Problem(weights=weights, activation_format="bf16", gate=gate, S=256, N=2048, K=k)
     a, ids = _routed(problem)
     b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
-    if offset == "A":
-        a = torch.empty(a.numel() + 1, dtype=a.dtype, device=a.device)[1:].view_as(a).copy_(a)
+    if offset.startswith("A"):
+        elements = 4 // a.element_size() if offset == "A4" else 1
+        a = torch.empty(a.numel() + elements, dtype=a.dtype, device=a.device)[elements:].view_as(a).copy_(a)
     if offset == "B":
         b = torch.empty(b.numel() + 1, dtype=b.dtype, device=b.device)[1:].view_as(b).copy_(b)
     kernel = internals.batched.block_fp8_weight_only_matmul_batched_kernel

@@ -404,12 +404,13 @@ def block_fp8_weight_only_batched_smem(c, args) -> int:
     if mode == "acc" and stream_b:
         scale_threads = threads // 2 if gate and not fp32_scale and bm == 1 and not swap else threads
         if rows >= scale_threads:
-            wide_exchange = not gate or args["BLOCK_N"] == bk == block_k == 128
+            biased_gate_block = gate and args["BLOCK_N"] == bk == block_k == 128 and args.get("Bias") is not None
+            wide_exchange = not gate or biased_gate_block
             scale_scratch = 4 * (rows if swap and wide_exchange else min(rows, 4 * threads))
-            # Triton 3.8 can exchange the packed exponent before converting it to FP32.
-            packed = not fp32_scale and not newer and gate and wide_exchange and rows >= 128 and (
-                (swap and warps <= (8 if bm == 1 else 4)) or (not swap and (warps == 2 or bm == 1 and warps <= 8))
-            )
+            # With a gated bias, the older compiler can keep the exponents
+            # packed when the scale row does not fit the destination lanes.
+            scale_lanes = bm * threads if swap else (1 if bm == 1 else 4) * threads
+            packed = not fp32_scale and not newer and biased_gate_block and rows > scale_lanes
             scale_scratch = rows if packed else scale_scratch
             if not stream_a:
                 a_bytes = a_bytes + scale_scratch if packed and not swap else max(a_bytes, scale_scratch)
