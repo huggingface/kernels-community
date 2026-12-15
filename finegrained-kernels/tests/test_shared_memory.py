@@ -810,6 +810,24 @@ def test_block_fp8_static_grouped_shared_matches_compiled_limit(per_expert_scale
 
 @pytest.mark.skipif(
     not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
+    reason="grouped dynamic block FP8 allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
+@pytest.mark.parametrize("gate,offset", ((False, False), (True, False), (False, True), (True, True)))
+def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, offset):
+    problem = Problem(weights=weights, gate=gate, S=256, N=2048, K=2048)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    if offset:
+        view = torch.empty(b.numel() + 1, dtype=b.dtype, device=b.device)[1:].view_as(b)
+        b = view.copy_(b)
+    kernel = internals.grouped.w8a8_block_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.block_dynamic_grouped_smem)
+
+
+@pytest.mark.skipif(
+    not (shared.is_sm10x() and shared.is_triton_greater_or_equal("3.8")),
     reason="FP8 weight-only allocation model requires Triton 3.8+ on sm_10x",
 )
 @pytest.mark.parametrize("weights", ("fp8_tensor", "fp8_128x128"))

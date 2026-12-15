@@ -155,6 +155,7 @@ from .pruning.grouped import (
     affine_scale_warp_spec_pruner,
     block_dynamic_fp8_grouped_configs,
     block_dynamic_grouped_matmul_pruner,
+    block_dynamic_grouped_smem,
     block_fp8_grouped_configs,
     block_fp8_weight_only_grouped_configs,
     block_static_grouped_matmul_pruner,
@@ -206,7 +207,10 @@ from .pruning.grouped import (
             warp_spec_scatter_epilogue_pruner(),
             warp_spec_memory_mode_pruner(),
             descriptor_support_pruner(),
-            smem_pruner(full_stages=True, pointer_ws_extra_stage=True),
+            exact_memory_pruner(
+                block_dynamic_grouped_smem,
+                fallback=smem_pruner(full_stages=True, pointer_ws_extra_stage=True),
+            ),
         )
     },
 )

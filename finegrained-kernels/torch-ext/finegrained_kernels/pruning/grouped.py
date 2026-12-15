@@ -408,6 +408,16 @@ def _block_fp8_grouped_store_smem(c, args, bm, rows, rings, scale_scratch=0):
     buffers = sorted((ready, ready, mma, mma) + schedule, reverse=True)
     gathered = args["GatherIdx"] is not None
     combined = rings + epilogue_store_scratch(c, args) + (2 * bm if gathered else 0) + scale_scratch
+    if scale_scratch and schedule and schedule[0] < 8:
+        # The worker state precedes the one-element schedule buffers. The
+        # ungathered exit reduction shares their alignment budget.
+        size = shared_memory_end(combined, sorted((ready, ready, mma, mma), reverse=True)) + 8
+        if gathered:
+            return shared_memory_end(size, schedule)
+        if rows <= 128:
+            size = shared_memory_end(size, schedule[:1])
+            schedule = schedule[1:]
+        return shared_memory_end(triton.cdiv(size, 128) * 128 + 8, schedule)
     size = shared_memory_end(combined, buffers)
     if gathered:
         return size + (8 if scale_scratch else 4)
@@ -475,6 +485,83 @@ def block_static_grouped_smem(c, args) -> int:
     ready = (8 * sets,) * (tma_a + tma_b)
     converted = a_tile if raw else 0
     return shared_memory_end(sets * (a_tile + b_tile) + converted, ready)
+
+
+def block_dynamic_grouped_smem(c, args) -> int:
+    """Shared rings and software scale exchanges of the grouped dynamic FP8 dot."""
+    if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
+        raise UnsupportedSharedMemoryTarget
+
+    meta = c.kwargs
+    bm, bn, bk = (config_dim(c, args, f"BLOCK_SIZE_{axis}") for axis in "MNK")
+    rows = weight_rows(args, bn)
+    stages, warps = c.num_stages, c.num_warps
+    ws, swap = meta.get("WARP_SPEC"), meta.get("SWAP_AB")
+    tma_a, tma_b = tma_operands(c)
+    a_tile, b_tile = bm * bk, rows * bk
+    gathered = args["GatherIdx"] is not None
+    native = bm >= 128 and not swap and args["As"].dtype == torch.uint8
+    tcgen = tcgen05_dot(rows if swap else bm, warps)
+    gate = args.get("GATE")
+    packed = meta.get("PACKED_SCHEDULE")
+
+    if meta.get("PIPELINE", "k_loop") != "k_loop":
+        # The persistent native dot retains an extra activation-scale exchange.
+        return _block_fp8_grouped_store_smem(c, args, bm, rows, stages * (a_tile + b_tile), bm if native else 0)
+
+    sets = stages - 1
+    indices = 4 * bm if gathered else 0
+    b_streams = tma_b or args["B"].data_ptr() % 16 == 0
+    if native:
+        rings = (sets + tma_a) * a_tile + ((sets + tma_b) if b_streams else 1) * b_tile
+        # The scales and completion slot reuse the partition captures.
+        # The mixed loop can also reuse its pointer operand ring for those captures.
+        captures = bm
+        if tma_a and tma_b:
+            captures = 148 + 16 * gate + 16 * (gathered and packed and not gate)
+        return shared_memory_end(rings + indices + captures, (8 * stages, 8 * stages, 8, 8)) + 8
+
+    # Ungated software rescaling reduces the broadcast weight-scale vector to a scalar.
+    reduction = 0 if gate else 4 * min(warps, triton.cdiv(rows, 32))
+    if not b_streams:
+        a_ring = sets * a_tile
+        if ws and tma_a:
+            size = shared_memory_end(a_ring + a_tile + b_tile + indices, (8 * stages, 8 * stages, 16, 16))
+            if reduction:
+                reduce_start = triton.cdiv(size, 128) * 128
+                return reduce_start + reduction + (8 if reduce_start == size else 0)
+            return size + 8
+        if tma_a and swap and tcgen:
+            # With a synchronous B, the MMA's done slot follows B. If B is
+            # larger than the A ring, the swizzle aligns the A ring after it.
+            if b_tile > a_ring:
+                alignment = min(1024, 8 * bk)
+                size = shared_memory_end(b_tile + 8, (a_ring,), alignment=alignment)
+                return shared_memory_end(size, (8 * sets,))
+            return shared_memory_end(a_ring + b_tile, (8, 8 * sets))
+        return a_ring + b_tile + (8 * sets if tma_a else 8 if tcgen else 0)
+    # The swapped gated FP32 path stages the token's scale in the accumulator layout on 3.8.
+    exchange_scale = gate and swap and args["As"].dtype == torch.float32 and not is_triton_greater_or_equal("3.9")
+    scale = 4 * bm if exchange_scale else 0
+    if tcgen:
+        ready_empty = (8 * stages, 8 * stages, 16, 16)
+        if ws and tma_a and tma_b:
+            size = stages * (a_tile + b_tile) + indices + 144 + 16 * gathered
+            return shared_memory_end(size, ready_empty) + 4
+        if ws and (tma_a or tma_b):
+            size = shared_memory_end(stages * (a_tile + b_tile) + indices, ready_empty) + 24
+        elif ws:
+            size = (stages + 1) * (a_tile + b_tile) + 24
+        else:
+            ready = (8 * stages,) if tma_a or tma_b else ()
+            size = shared_memory_end(stages * (a_tile + b_tile), ready + (16,))
+        return triton.cdiv(size, 128) * 128 + reduction if reduction else size + scale
+
+    ready = (8 * sets,) * (tma_a + tma_b)
+    size = sets * (a_tile + b_tile)
+    if reduction and ready and reduction <= ready[0]:
+        return triton.cdiv(shared_memory_end(size, ready), 128) * 128 + reduction
+    return shared_memory_end(size + reduction, ready)
 
 
 def full_precision_grouped_smem(c, args) -> int:
