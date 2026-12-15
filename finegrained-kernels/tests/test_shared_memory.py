@@ -685,6 +685,13 @@ def test_quantized_dgrad_matches_compiled_memory(grouped, weights, swizzled):
             and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (16, 64, 64)
             and c.num_warps == 4 and c.num_stages == 2
         )
+    if weights in ("mxfp4", "nvfp4") and not grouped:
+        # Eight warps exchange a full narrow decoded subtile.
+        selected.extend(
+            c for c in modeled if c.kwargs.get("N_SUBTILES", 1) == 2
+            and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (64, 32, 64)
+            and c.num_warps == 8 and c.num_stages == 2
+        )
     for config in selected:
         actual = allocate_config(kernel, config, launch)
         predicted = (dgrad.dgrad_mma_smem(config, launch), dgrad.dgrad_mma_tmem(config, launch))

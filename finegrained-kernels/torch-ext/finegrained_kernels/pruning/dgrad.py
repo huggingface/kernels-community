@@ -362,9 +362,14 @@ def dgrad_mma_smem(c, args):
     if args["Bs"] is not None:
         if not (is_sm10x() and b.is_contiguous()):
             raise UnsupportedSharedMemoryTarget
-        if c.kwargs.get("WARP_SPEC") and (c.kwargs.get("N_SUBTILES", 1) > 1 or any(tma_operands(c))):
+        tcgen = dgrad_tcgen05(c)
+        if c.kwargs.get("WARP_SPEC") and any(tma_operands(c)):
             return None
-        return quantized_dgrad_smem(c, args, dgrad_tcgen05(c))
+        if c.kwargs.get("N_SUBTILES", 1) > 1:
+            aligned = a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
+            if not (tcgen and aligned and a.dtype == torch.bfloat16 and args.get("BsGlobal") is None):
+                return None
+        return quantized_dgrad_smem(c, args, tcgen)
     if b.dtype not in (torch.bfloat16, torch.float16):
         raise UnsupportedSharedMemoryTarget
     major = torch.cuda.get_device_capability()[0] if is_nvidia() else 0

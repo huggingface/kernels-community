@@ -37,7 +37,7 @@ def _swapped_tcgen_smem(c, packed, decoded, a_tile, b_ring, scale, *, cast_a, of
 
 
 def quantized_dgrad_smem(c, args, tcgen):
-    """Physical value rings, scale exchanges, and decode tiles for a one-subtile loop."""
+    """Physical value rings, scale exchanges, and decode tiles in the dgrad loop."""
     m = c.kwargs
     bm, bn, bk = (m[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     tma_a, tma_b = tma_operands(c)
@@ -67,6 +67,37 @@ def quantized_dgrad_smem(c, args, tcgen):
     b_ring = sets * packed if integer or fp4 or tma_b else 0
     decoded = 2 * b_values if tcgen or fp4 or integer == 8 or rounded or fp32_scales and not tma_b else 0
     scale = 4 * full_scale * sets if fp32_scales else 0
+    subtiles = m.get("N_SUBTILES", 1)
+    if subtiles > 1:
+        # The MMA keeps a decoded tile and uses independent accumulator slots for the subtiles.
+        exchange = 0
+        if fp32_scales and bk >= group and bn <= args["SCALE_ROW_DIV"] and sets > 1:
+            # The two subtiles read the same block-scale rows.
+            scale //= subtiles
+        if integer in (2, 4) and newer:
+            exchange = min(1024 * warps, decoded // subtiles)
+        if newer and block_exponents and full_scale >= 32 * warps * subtiles:
+            exchange = full_scale
+        if mx_exponents and (bk >= 256 or newer and full_scale >= 32 * warps * subtiles):
+            exchange = full_scale if newer and warps >= 8 else full_scale // 2
+        if fp4 and (bk >= 512 or newer and full_scale >= 32 * warps * subtiles):
+            exchange = min(full_scale, 512 * warps if newer else 8 * bn)
+        if newer and fp4 and decoded // subtiles <= 256 * warps:
+            # A narrow FP4 tile exchanges one complete decoded subtile.
+            exchange = decoded // subtiles
+        if integer == 8 and bk >= 512:
+            exchange = full_scale if newer and warps == 4 else 0 if newer else 2 * full_scale
+        if newer:
+            return stages * a_tile + b_ring + decoded + scale + exchange + 16 * subtiles
+
+        # Before 3.9 the alternating subtiles share the last activation slot.
+        activation = stages * a_tile - a_tile // subtiles
+        if fp32_scales and args["SCALE_ROW_DIV"] > 1 and stages == 2 and full_scale >= 512:
+            exchange = max(exchange, min(1024, 16 * bn // subtiles))
+        if bk >= 512 and stages * a_tile < decoded and (integer in (2, 4) or fp32_scales):
+            exchange = max(exchange, 8 * bn)
+        return shared_memory_end(activation + b_ring + decoded + max(exchange, 16), (scale, 16))
+
     if m.get("SWAP_AB"):
         if tcgen:
             return _swapped_tcgen_smem(
