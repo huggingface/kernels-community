@@ -394,6 +394,10 @@ def dgrad_mma_smem(c, args):
             if any(args.get(tensor) is not None for tensor in ("Bz", "Perm", "BsGlobal")):
                 return None
             return dgrad_mma_v2_quantized_smem(c, args)
+        if major == 12 and b.is_contiguous():
+            if integer or args["Bs"].dtype != torch.float32 or c.kwargs.get("WARP_SPEC"):
+                return None
+            return quantized_dgrad_smem(c, args, False)
         if not (is_sm10x() and b.is_contiguous()):
             raise UnsupportedSharedMemoryTarget
         tcgen = dgrad_tcgen05(c)

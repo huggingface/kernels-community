@@ -177,6 +177,7 @@ def quantized_dgrad_smem(c, args, tcgen):
     full_scale = bn * local_groups
     scale_dtype = args["Bs"].dtype
     fp32_scales = not integer and scale_dtype == torch.float32
+    sm12x = fp32_scales and torch.cuda.get_device_capability()[0] == 12
     fp4 = not integer and args["WEIGHT_VALUES_PER_BYTE"] > 1
     e4m3_scales = fp4 and scale_dtype != torch.uint8
     exponent_scales = not integer and not fp4 and scale_dtype == torch.uint8
@@ -234,6 +235,8 @@ def quantized_dgrad_smem(c, args, tcgen):
                 cast_a=cast_a, offset_a=offset_a, integer=0 if rounded else integer,
             )
         activation = 0 if offset_a else sets * a_tile
+        if sm12x and not tma_a and a_tile < 128 * warps:
+            activation = a_tile if tma_b and not offset_a else 0
         exchange = (1024 if warps == 16 and bk == 64 else 512) * warps
         scratch = min(packed, exchange) if not (b_ring or decoded) else 0
         if integer in (2, 4) and not decoded:
@@ -258,9 +261,16 @@ def quantized_dgrad_smem(c, args, tcgen):
         return max(shared_memory_end(activation + b_ring + decoded + scale + scratch, ready), store)
 
     activation_sets = (2 if tcgen else int(not sliced)) if offset_a else stages if tcgen and not cast_a else sets
+    if sm12x and not (tma_a or offset_a) and a_tile < 128 * warps:
+        activation_sets = int(not sliced or tma_b or newer)
+    synchronous = offset_a or not tma_a and a_tile < 128 * warps
+    if sm12x and cast_a and synchronous and not tma_b:
+        activation_sets = 0  # The synchronous FP16 cast reuses the weight exchange.
     activation = activation_sets * a_tile
     if offset_a and sliced and tma_b and not (fp4 or integer):
-        activation = min(max(1024, a_tile // m["K_SLICES"]), 1024 * warps)
+        # The synchronous activation on SM12x crosses through one warp panel.
+        exchange_rows = min(bn, max(64, 16 * warps)) if sm12x else bn // m["K_SLICES"]
+        activation = min(max(1024, 2 * bm * exchange_rows), 1024 * warps)
 
     # Affine exponent loads exchange one scale tile unless their source
     # layout packs two decoded scale slices for the tcgen operand.
@@ -383,6 +393,11 @@ def quantized_dgrad_smem(c, args, tcgen):
     store = width * (bm if warps == 16 else min(bm, 16)) * min(bk, 64) if warps == 16 or split or mx_exponents else 0
     if grouped:
         store = mma_v2_store_smem(bm, bk, bk, warps, width)
+    elif sm12x:
+        store = max(store, mma_v2_store_smem(bm, bk, bk, warps, width))
+        if sliced and newer and args["SCALE_ROW_DIV"] == 1 and warps >= 8:
+            # The sliced dot exchanges FP32 partials across the reduction warps.
+            store = max(store, min(4 * bm * bk * m["K_SLICES"], 512 * warps))
     elif offset_a and split and exponent_scales and not tma_b:
         store = min(4 * bm * bk, 8192 * warps)
     count = tma_a + tma_b if sliced or cast_a else int(tma_a or tma_b)

@@ -765,16 +765,25 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled):
 
 @requires_triton_38
 @pytest.mark.parametrize(
-    "cuda_arch,weights",
-    tuple((arch, weights) for arch in (80, 89) for weights in ("int2", "int4", "int8"))
-    + tuple((89, weights) for weights in ("fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4")),
+    "cuda_arch,weights,offset",
+    tuple((arch, weights, False) for arch in (80, 89) for weights in ("int2", "int4", "int8"))
+    + tuple((89, weights, False) for weights in (
+        "fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4",
+    ))
+    + tuple((120, weights, offset) for weights in ("fp8_tensor", "fp8_128x128") for offset in (False, True))
+    + tuple(
+        pytest.param(121, weights, offset, marks=requires_triton_39)
+        for weights in ("fp8_tensor", "fp8_128x128") for offset in (False, True)
+    ),
 )
 @pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
-def test_dgrad_mma_v2_shared_matches_compiled_limit(weights, layout):
+def test_dgrad_mma_v2_shared_matches_compiled_limit(cuda_arch, weights, offset, layout):
     n, k = 1024, 2048
     experts = 1 if layout == "dense" else 4
     weight, scales, _ = WEIGHTS[weights]["make"](n, k, experts)
     dy = torch.zeros((16 if layout == "dense" else 256, n), dtype=torch.float16)
+    if offset:
+        dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
     backward = internals.backward
     bits = int(weights.removeprefix("int")) if weights.startswith("int") else 0
     if bits:
@@ -797,8 +806,9 @@ def test_dgrad_mma_v2_shared_matches_compiled_limit(weights, layout):
     dgrad = internals.pruning.dgrad
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)
-        if not c.kwargs.get("WARP_SPEC") and not c.kwargs.get("SWAP_AB")
-        and all(c.kwargs.get(axis, 1) == 1 for axis in ("K_SLICES", "SPLIT_K", "N_SUBTILES"))
+        if not c.kwargs.get("WARP_SPEC") and (cuda_arch >= 120 or (
+            not c.kwargs.get("SWAP_AB") and all(c.kwargs.get(axis, 1) == 1 for axis in ("K_SLICES", "SPLIT_K"))
+        ))
     ]
     assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs)
 
