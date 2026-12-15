@@ -98,6 +98,19 @@ def compile_config(kernel, config, launch):
     return kernel.fn.run(**full, grid=(1,), warmup=True)
 
 
+def assert_compiled_shared_limit(kernel, launch, model):
+    limit = shared.sm_shared_memory_limit()
+    configs = configs_without_shared_memory_pruning(kernel, launch)
+    sampled = list(allocation_cases(configs, launch, model, limit))
+    kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
+    assert sampled
+    for config in sampled:
+        actual = compile_config(kernel, config, launch).metadata.shared
+        predicted = model(config, launch)
+        assert predicted == actual, (str(config), predicted, actual)
+        assert (repr(config) in kept) == (actual <= limit), str(config)
+
+
 def measure_tensor_shared(config, launch):
     compiled = compile_config(tensor_kernel, config, launch)
     rings, barriers = dense.tensor_2d_buffers(config, launch)

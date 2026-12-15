@@ -564,6 +564,101 @@ def _tensor_2d_streams_activation(args):
     return args["A"].data_ptr() % 16 == 0 and args["stride_a_m"] % 16 == 0
 
 
+def full_precision_2d_smem_supported():
+    return is_sm10x() and is_triton_greater_or_equal("3.8")
+
+
+def full_precision_2d_smem(c, args):
+    """Shared operand staging, MMA barriers, and layout exchanges of the plain dense dot."""
+    k = c.kwargs
+    bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    rows = weight_rows(args, bn)
+    swap, ws = k["SWAP_AB"], k["WARP_SPEC"]
+    stages, warps = c.num_stages, c.num_warps
+    slices = k.get("K_SLICES", 1)
+    tma, _ = tma_operands(c)
+    a_tile, b_tile = bm * bk * args["A"].element_size(), rows * bk * args["B"].element_size()
+    tc = slices == 1 and (not swap or bm >= 8) and tcgen05_dot(rows if swap else bm, warps)
+    sets = stages if tc else stages - 1
+
+    if tma:
+        if ws and (tc or swap or bm >= 16):
+            # The specialized loop captures both rings and their descriptors.
+            captures = (140 if swap else 124) if tc else 132
+            barriers = (8 * stages,) * 2 + (8, 8) if tc else (8 * stages,) * 4
+            return shared_memory_end(stages * (a_tile + b_tile) + captures, barriers) + 4
+        # Synchronous MMAs can share readiness unless the operand layout or loop
+        # partition schedules the transfers independently.
+        ready = (8 * sets,) * (2 if not tc and (swap or slices > 1 or ws) else 1)
+        return shared_memory_end(sets * (a_tile + b_tile), ready + ((16,) if tc else ()))
+
+    a_aligned = _tensor_2d_streams_activation(args) or (args["M"] == 1 and args["A"].data_ptr() % 16 == 0)
+    stream_a = a_aligned and (bm >= 16 or token_row_stages(a_tile, warps, stages) > 0)
+    stream_b = _tensor_2d_streams_weight(args)
+    transposed = args["B"].stride(-1) != 1
+    sets = stages - 1
+    gated = args.get("GATE")
+    if slices > 1:
+        # A transposed weight can stream one tile that contains both K slices.
+        # The narrower slice layout can reuse half of that staging area.
+        if transposed and stream_b:
+            b_ring = b_tile * (min(2, slices) if bk // slices >= 128 else slices) // slices
+        else:
+            b_ring = sets * b_tile if stream_b else 0
+        a_ring = sets * a_tile if stream_a else 0
+        exchange = 16 * min(bk, 128)
+        raw_store = 4 * bm * rows if gated and args.get("ACT_FN") is None else 0
+        return max(
+            a_ring + b_ring,
+            a_ring + exchange if not stream_b else 0,
+            b_ring + exchange if not stream_a and not transposed else 0,
+            exchange if not stream_a else 0,
+            raw_store,
+        )
+
+    if tc:
+        if not swap:
+            return a_tile * (stages if stream_a else 2) + b_tile * (stages if stream_b else 2) + 16
+        both_live = stream_a and stream_b and not ws
+        depth = stages if both_live else sets
+        # The transposed gate load matches the tensor-memory layout when each
+        # warp holds 32 weight rows. PromoteLHSToTMem removes its shared tile.
+        promote_weight = gated and transposed and rows == 32 * warps
+        weight_sets = depth if stream_b else int(not promote_weight)
+        return a_tile * (depth if stream_a else 1) + b_tile * weight_sets + (16 if both_live else 8)
+    if not swap:
+        if ws and stream_a and stream_b and bm >= 16 and warps >= 4:
+            return a_tile + b_tile
+        return a_tile * (sets if stream_a else 1) + b_tile * (sets if stream_b else 1)
+
+    # The swapped warp MMA can reuse the operand stage in its output exchange.
+    store_cols = 32 if warps < 16 else 128 if gated else 64
+    scratch = (4 if gated else args["C"].element_size()) * min(bm, 64) * min(rows, store_cols)
+    if warps == 16 and gated and args.get("ACT_FN") is None and args["stride_c_m"] % 16:
+        scratch = bm * min(rows, store_cols) * args["C"].element_size()
+    if ws and stream_a and stream_b:
+        return max(b_tile, scratch)
+    exchange_warps = min(warps, 4) if bm == 1 else warps
+    a_bytes = 0
+    if stream_a:
+        a_bytes = sets * a_tile
+    elif ws and not stream_b:
+        return max(a_tile, b_tile, scratch)
+    elif stream_b and a_tile >= 2 * 32 * exchange_warps:
+        if a_aligned:
+            a_bytes = a_tile
+        elif ws and warps == 16:
+            # B200 uses the same 128-by-256 exchange for the wider K tile.
+            a_bytes = min(a_tile, 128 * 256 * args["A"].element_size())
+        elif ws:
+            full_exchange = bm >= 128 and (bk == 64 or not is_triton_greater_or_equal("3.9"))
+            a_bytes = a_tile if full_exchange else min(a_tile, 2048 * warps)
+        else:
+            exchange_rows = 16 if rows <= 64 or bm >= 128 else 8
+            a_bytes = 2 * min(bm, exchange_rows) * min(bk, 64)
+    return max(a_bytes + b_tile * (sets if stream_b else 1), scratch)
+
+
 def tensor_2d_warp_spec_pruner():
     """Triton 3.7.1 rejects pointer WS with an aligned swapped or unaligned unswapped weight load."""
 

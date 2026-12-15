@@ -10,6 +10,7 @@ import torch
 from shared_memory import (
     EPILOGUES,
     allocation_cases,
+    assert_compiled_shared_limit,
     assert_shared_allocations,
     capture_launch,
     compile_config,
@@ -111,15 +112,7 @@ def test_tensor_2d_warp_mma_shared_matches_compiled_limit(m, gate, bias, layout,
     launch = tensor_launch(
         gate, bias, torch.float32 if bias else torch.bfloat16, m=m, weight_layout=layout, row_padding=padding
     )
-    limit = shared.sm_shared_memory_limit()
-    configs = configs_without_shared_memory_pruning(tensor_kernel, launch)
-    sampled = list(allocation_cases(configs, launch, dense.tensor_2d_smem, limit))
-    kept = {repr(config) for config in tensor_kernel.early_config_prune(tensor_kernel.configs, launch)}
-    assert sampled
-    for config in sampled:
-        actual = compile_config(tensor_kernel, config, launch).metadata.shared
-        assert dense.tensor_2d_smem(config, launch) == actual, (str(config), actual)
-        assert (repr(config) in kept) == (actual <= limit), str(config)
+    assert_compiled_shared_limit(tensor_kernel, launch, dense.tensor_2d_smem)
 
 
 @pytest.mark.slow
@@ -556,6 +549,46 @@ def test_full_precision_batched_shared_matches_compiled_limit(weights, dtype, ga
     assert True in fit
     if offset != "weight":
         assert False in fit
+
+
+@pytest.mark.skipif(
+    not dense.full_precision_2d_smem_supported(),
+    reason="dense full-precision allocation model requires Triton 3.8+ on sm_10x",
+)
+@pytest.mark.parametrize(
+    "weights, dtype, m, gate, raw, layout",
+    (
+        ("bf16", torch.bfloat16, 1, False, False, "aligned"),
+        ("fp16", torch.float16, 97, False, False, "offset_a"),
+        ("bf16", torch.bfloat16, 8, True, True, "offset_b"),
+        ("fp16", torch.float16, 64, True, False, "transposed"),
+        ("bf16", torch.bfloat16, 128, True, True, "row_padding"),
+        ("bf16", torch.bfloat16, 128, True, True, "transposed_tail"),
+    ),
+)
+def test_full_precision_2d_shared_matches_compiled_limit(weights, dtype, m, gate, raw, layout):
+    problem = Problem(
+        weights=weights, dtype=dtype, gate=gate, bias=gate, S=m, E=1,
+        N=1025 if layout in ("row_padding", "transposed_tail") else 1024,
+        K=1024, act_fn=None if raw else "silu",
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    if layout == "offset_a":
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a)
+    elif layout == "offset_b":
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b)
+    elif layout in ("transposed", "transposed_tail"):
+        b = b.transpose(-1, -2).contiguous().transpose(-1, -2)
+    elif layout == "row_padding":
+        a = a.new_empty((m, problem.K + 1))[:, :-1]
+    kernel = internals.matmul.full_precision_matmul_2d_kernel
+    with patch.object(internals.matmul.full_precision_matmul_2d.paths, "forced", "triton"):
+        launch = capture_launch(
+            kernel, _op, problem, "matmul", a, ids, b, scales, global_scale,
+            output_dtype=torch.float32 if raw else None,
+        )
+    assert_compiled_shared_limit(kernel, launch, dense.full_precision_2d_smem)
 
 
 @pytest.mark.skipif(

@@ -181,6 +181,8 @@ from .pruning.dense import (
     fp4_act_gate_warp_spec_pruner,
     fp4_activation_unpack_pruner,
     fp8_dot_tmem,
+    full_precision_2d_smem as _full_precision_2d_smem,
+    full_precision_2d_smem_supported as _full_precision_2d_smem_supported,
     int_2d_warp_spec_pruner,
     matched_memory_modes_pruner,
     mx_2d_dot_scope_pruner,
@@ -2280,9 +2282,11 @@ def block_fp8_weight_only_matmul_2d_kernel(
             matched_memory_modes_pruner(),
             descriptor_support_pruner(),
             gate_stacked_tmem_trap_pruner(),
-            smem_pruner(),
             warp_spec_compile_guard_pruner(),
             k_slices_pruner(),
+            exact_memory_pruner(
+                _full_precision_2d_smem, fallback=smem_pruner(), supported=_full_precision_2d_smem_supported
+            ),
         )
     },
 )
