@@ -1040,7 +1040,7 @@ def test_sm12x_dgrad_integer_decode_shared_matches_compiled_limit(cuda_arch, wei
     ]
     assert_compiled_shared_limit(
         kernel, launch, internals.pruning.dgrad.dgrad_mma_smem, configs=configs,
-        mma_path=lambda c: c.kwargs.get("K_SLICES", 1),
+        mma_path=lambda c: (c.kwargs.get("K_SLICES", 1), sliced and c.num_warps == 4),
     )
 
 

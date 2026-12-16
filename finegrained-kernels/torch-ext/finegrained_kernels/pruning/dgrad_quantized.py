@@ -721,8 +721,9 @@ def quantized_dgrad_smem(c, args, tcgen):
                 repeats = 2 if bn >= 16 * warps and (warps == 4 and slices == 2 or warps >= 8 and slices == 4) else 1
                 panel = 1024 * warps * repeats
             else:
-                extra_slice = offset_a and bn >= (128 if warps == 8 else 256)
-                panel = max(2048, 128 * warps * max(slices, 4 if extra_slice else 2))
+                extra_panel = offset_a and bn >= (128 if warps == 8 else 256)
+                repetitions = max(slices // 2, 2 if extra_panel else 1)
+                panel = min(1024 * warps, max(2048, 256 * warps) * repetitions)
             decode = min(2 * b_values, panel)
         elif not tcgen and bk <= group:
             if not newer and sliced:
