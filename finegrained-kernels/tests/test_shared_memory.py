@@ -535,10 +535,14 @@ def test_mx_grouped_software_dot_tensor_memory(weights, k):
 @pytest.mark.slow
 @requires_triton_38
 @pytest.mark.parametrize("gate", (False, True))
-@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32, torch.float8_e4m3fn))
-def test_mx_grouped_fp8_software_dot_shared_matches_compiled_limit(gate, dtype):
+@pytest.mark.parametrize("weights,dtype", (
+    ("mxfp8", torch.bfloat16), ("mxfp8", torch.float32), ("mxfp8", torch.float8_e4m3fn),
+    ("mxfp4", torch.bfloat16), ("mxfp4", torch.float32), ("nvfp4", torch.bfloat16), ("nvfp4", torch.float32),
+))
+def test_mx_grouped_software_dot_shared_matches_compiled_limit(gate, weights, dtype):
     problem = Problem(
-        weights="mxfp8", activation_format="mxfp8", gate=gate, bias=gate, S=128, E=4, N=1024, K=96,
+        weights=weights, activation_format=weights, gate=gate, bias=gate, S=128, E=4, N=1024,
+        K=64 if weights == "mxfp4" else 96,
         quantize_output=dtype == torch.float8_e4m3fn,
     )
     a, ids = _routed(problem)
