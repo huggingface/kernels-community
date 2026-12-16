@@ -1380,7 +1380,8 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
     hopper_int4 = (
         wgmma and b.dtype == torch.uint32 and args.get("INT_BITS") == 4 and args.get("SCALE_GROUP_K") == 128
         and args["Bs"].dtype == torch.bfloat16 and bk <= 256
-        and all(args.get(name) is None for name in ("Bz", "Perm", "BsGlobal", "AsGlobal", "ACT_QUANT"))
+        and all(args.get(name) is None for name in ("Perm", "BsGlobal", "AsGlobal", "ACT_QUANT"))
+        and (args.get("Bz") is None or args["Bz"].dtype == torch.uint8)
     )
     if hopper and not (
         a.dtype == args["C"].dtype == torch.bfloat16
@@ -1443,7 +1444,7 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
             if args.get("INT_BITS") == 8
             else ((k.get("K_SLICES") or 1) > 1 and rows >= 32 * warps)
         )
-    elif not tc and int_words and k.get("SCALE_MODE", "tile") == "tile":
+    elif not (tc or wgmma) and int_words and k.get("SCALE_MODE", "tile") == "tile":
         if args.get("Bz") is None:
             staged = bm >= 64 or rows * bk <= 64 * 32 * warps
         else:
@@ -1476,7 +1477,7 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
     if hopper_int4 and two_d and bk == 2 * args["SCALE_GROUP_K"] and rows != 16 * warps:
         # When both BF16 group scales are register-contiguous, the dense loop
         # copies the four bytes as one vector. At 16 rows per warp each lane
-        # holds only one scale. The grouped loop loads these scales in registers.
+        # holds only one scale. Byte zero points and the grouped scales stay in registers.
         scales = 2 * rows * args["Bs"].element_size()
 
     buffers = a_sets * bm * bk * a.element_size() + weight_tiles + (stages - 1) * scales + decoded

@@ -2013,8 +2013,12 @@ def test_block_fp8_weight_only_batched_shared_matches_compiled_limit(weights, ga
 @pytest.mark.parametrize("cuda_arch", (90,))
 @pytest.mark.parametrize("op", ("matmul", "grouped"))
 @pytest.mark.parametrize("gate", (False, True))
-def test_hopper_int4_weight_only_wgmma_shared_matches_compiled_limit(cuda_arch, op, gate):
-    problem = Problem(weights="int4", activation_format="bf16", gate=gate, bias=gate, S=128, N=1024, K=2048)
+@pytest.mark.parametrize("zero_points", (False, True))
+def test_hopper_int4_weight_only_wgmma_shared_matches_compiled_limit(cuda_arch, op, gate, zero_points):
+    problem = Problem(
+        weights="int4", activation_format="bf16", gate=gate, bias=gate, zero_points=zero_points,
+        S=128, N=1024, K=2048,
+    )
     a, ids = _routed(problem)
     b, scales, global_scale = _make_weights(problem, WEIGHTS["int4"], problem.E)
     if op == "matmul":
