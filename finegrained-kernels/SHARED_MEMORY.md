@@ -56,7 +56,9 @@ alongside the byte check. [Allocation tests](tests/test_shared_memory.py)
 - **Operand and scale rings.** Count the slots Triton allocated. A consumer can keep a tile live across an async
   MMA, and some pipelines lower with fewer slots than the requested stage count. Packed FP4 occupies one byte
   per two values before decoding. Count the physical scale tile after broadcast or packing where it is staged.
-  On B200, offsetting a batched BF16/FP16 weight pointer can replace its staged ring with one synchronous tile.
+  Check alignment at the copy instruction's minimum width. A batched block-FP8 kernel can still pipeline an
+  offset FP32 token one element at a time. A one-byte offset can make the FP8 token load synchronous.
+  A synchronous weight tile can share its slot with a later conversion.
 - **Barriers and warp-specialized state.** Identify the ready and completion arrays separately. Check which are
   shared between transfers and which are separately aligned. A 64-bit barrier contributes eight bytes before
   padding. Use `shared_memory_end` for buffers that the allocator places consecutively with that helper's

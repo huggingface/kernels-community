@@ -29,6 +29,7 @@ from .shared import (
     swizzled_scale_tma,
     tcgen05_dot,
     tma_operands,
+    vectorizable_rows,
     UnsupportedSharedMemoryTarget,
     token_row_stages,
     weight_rows,
@@ -518,7 +519,13 @@ def block_fp8_weight_only_batched_smem(c, args) -> int:
 
 def block_fp8_batched_smem(c, args) -> int:
     """Value rings and scale conversion in the static and dynamic block-FP8 loops."""
-    if not is_sm10x():
+    if not is_nvidia():
+        raise UnsupportedSharedMemoryTarget
+    major, minor = torch.cuda.get_device_capability()
+    emulated = (major, minor) == (8, 9)
+    if not (major == 10 or is_triton_greater_or_equal("3.8") and (emulated or major in (9, 12))):
+        raise UnsupportedSharedMemoryTarget
+    if any(args[name].stride(-1) != 1 for name in ("A", "B")):
         raise UnsupportedSharedMemoryTarget
 
     k = c.kwargs
@@ -529,25 +536,46 @@ def block_fp8_batched_smem(c, args) -> int:
     _, tma_b = tma_operands(c)
     a_width = args["A"].element_size()
     row_bytes = bk * a_width
-    a_sets = sets if bm > 1 else token_row_stages(row_bytes, warps, stages)
-    size = sets * rows * bk + a_sets * bm * row_bytes
-    ready = (8 * sets,) if tma_b else ()
+    synchronous_a = a_width < 4 and not vectorizable_rows(args["A"])
+    synchronous_b = not (tma_b or vectorizable_rows(args["B"]))
+    a_tile = bm * row_bytes
+    a_sets = sets if a_width == 4 else token_row_stages(a_tile, warps, stages)
+    if synchronous_a:
+        a_sets = 0
+    swap = k.get("SWAP_AB")
+    tcgen = swap and tcgen05_dot(rows, warps)
+    weight_tile = rows * bk
+    emulated_b = emulated and tma_b
+    if emulated_b and not swap:
+        # The emulated descriptor stages one panel in the warp MMA layout.
+        weight_tile = min(weight_tile, 8192 * max(warps, 2))
+    size = (1 if emulated_b or synchronous_b else sets) * weight_tile + a_sets * a_tile
+    ready = (8 * sets,) if tma_b and not emulated_b else ()
 
-    if k.get("SWAP_AB"):
+    reuse_weight_tile = major in (9, 10) and synchronous_b and not tcgen
+    if swap:
         # Each scaled partial finishes before the next dot. A single padded token
         # and completion slot cover the MMA, including the descriptor pipeline.
-        done = (8,) if tcgen05_dot(rows, warps) else ()
-        return shared_memory_end(size + bk * MMA_N_ATOM_WIDTH, ready + done)
+        done = (8,) if tcgen else ()
+        padded_token = 0 if reuse_weight_tile else bk * MMA_N_ATOM_WIDTH
+        # The completion slot precedes the descriptor queue.
+        return shared_memory_end(size + padded_token, done + ready)
 
     converted = 0
     if a_width > 1 or not a_sets:
-        width = a_width if bm > 1 or bk >= 32 * warps else 1
+        fp16_tile = major in (9, 10) and (bm > 1 or bk >= 32 * warps)
+        width = min(a_width, 2) if fp16_tile else 1
         converted = bm * bk * width
+    if reuse_weight_tile:
+        # A synchronous weight leaves a slot for the activation conversion.
+        # A pipelined FP32 token can leave its narrow FP8 conversion live.
+        token_exchange = not a_sets or a_width == 4
+        converted = bk if bm == 1 and token_exchange and bk < 32 * warps else 0
     # FP32 scales cross warps at one word per lane. The single-row UE8M0
     # gate/up conversion crosses at half that tile width.
     interleaved = bm == 1 and args.get("GATE") and args["Bs"].dtype == torch.uint8
     columns_per_warp = 16 if interleaved else 32
-    scales = 4 * rows if rows >= columns_per_warp * warps else 0
+    scales = 4 * rows if not (emulated_b or synchronous_b) and rows >= columns_per_warp * warps else 0
     return shared_memory_end(size + max(converted, scales), ready)
 
 

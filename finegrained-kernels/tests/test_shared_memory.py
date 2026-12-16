@@ -1422,18 +1422,36 @@ def test_full_precision_grouped_pipeline_memory(cuda_arch, layout, gate):
 @pytest.mark.parametrize("static", (False, True))
 @pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
 @pytest.mark.parametrize("gate", (False, True))
-def test_block_fp8_batched_shared_matches_compiled_kernel(static, weights, gate):
-    problem = Problem(weights=weights, static=static, gate=gate, S=64, N=384, K=1024)
+@pytest.mark.parametrize(
+    "cuda_arch,offset,block_k",
+    [(arch, "", 128) for arch in (89, 90, 100, 120)] + [pytest.param(121, "", 128, marks=requires_triton_39)]
+    + [(arch, offset, 128) for arch in (89, 90, 100, 120) for offset in ("A", "B", "AB")]
+    + [(100, "", 64), (100, "", 256)],
+)
+def test_block_fp8_batched_shared_matches_compiled_kernel(static, weights, gate, cuda_arch, offset, block_k):
+    dtype = torch.float32 if static and gate else torch.bfloat16
+    problem = Problem(weights=weights, static=static, gate=gate, S=64, N=384, K=1024, dtype=dtype)
     a, ids = _routed(problem)
     b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    if block_k != 128:
+        scales = scales.new_empty((*scales.shape[:-1], problem.K // block_k))
+    if "B" in offset:
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b)
+    a_scale = None
+    if "A" in offset:
+        if not static:
+            a = a.to(torch.float8_e4m3fn)
+            scale_dtype = torch.uint8 if weights.endswith("ue8m0") else torch.float32
+            a_scale = torch.empty((a.shape[0], problem.K // block_k), dtype=scale_dtype, device=a.device)
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a)
     kernels = internals.batched
     kernel = (kernels.w8a8_block_static_fp8_matmul_batched_kernel if static
               else kernels.w8a8_block_dynamic_fp8_matmul_batched_kernel)
-    launch = capture_launch(kernel, _op, problem, "batched", a, ids, b, scales, global_scale)
+    launch = capture_launch(kernel, _op, problem, "batched", a, ids, b, scales, global_scale, As=a_scale)
     model = internals.pruning.batched.block_fp8_batched_smem
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)
-        if (c.num_stages, c.num_warps) in ((2, 2), (6, 16))
+        if (c.num_stages, c.num_warps) in ((2, 2), (5, 4), (6, 16))
     ]
     assert {bool(c.kwargs.get("SWAP_AB")) for c in configs} == {False, True}
     limit = shared.sm_shared_memory_limit()
