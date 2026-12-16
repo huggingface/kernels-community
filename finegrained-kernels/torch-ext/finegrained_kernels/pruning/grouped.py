@@ -527,9 +527,7 @@ def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
     a_sets = int(not cast) if offset_a else sets
     b_sets = 1 if offset_b else sets
     ws = c.kwargs.get("WARP_SPEC")
-    if ws and not emulated:
-        if major != 12:
-            return None
+    if ws and major == 12:
         warps = c.num_warps
         if dynamic and args["As"].dtype == torch.uint8 and bm >= 128 and not c.kwargs.get("SWAP_AB"):
             # The scaled MMA carries an FP32 accumulator through shared.
@@ -573,7 +571,8 @@ def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
         reduction = 0 if synchronous or tma_a or tma_b or offset_a or offset_b else scale_reduction
         return a_live + b_live + cast + reduction
 
-    # Hopper's inline cast exchanges one FP16 tile and can reuse a synchronous weight tile.
+    # The grouped legality pruners leave ordinary warp MMA on Hopper.
+    # Its inline cast exchanges one FP16 tile and can reuse a synchronous weight tile.
     converted = (0 if offset_b else 2 * cast) if major == 9 else cast
     loop = a_sets * a + b_sets * b + converted
     queues = tma_a + tma_b if major == 9 else int(tma_a or tma_b)
@@ -583,7 +582,7 @@ def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
     return size
 
 
-def block_static_grouped_smem(c, args) -> int | None:
+def block_static_grouped_smem(c, args) -> int:
     """Operand and epilogue staging for the grouped static FP8 dot."""
     meta = c.kwargs
     bm, bn, bk = (config_dim(c, args, f"BLOCK_SIZE_{axis}") for axis in "MNK")
@@ -640,7 +639,7 @@ def block_static_grouped_smem(c, args) -> int | None:
     return shared_memory_end(sets * (a_tile + b_tile) + converted, ready)
 
 
-def block_dynamic_grouped_smem(c, args) -> int | None:
+def block_dynamic_grouped_smem(c, args) -> int:
     """Shared rings and software scale exchanges of the grouped dynamic FP8 dot."""
     meta = c.kwargs
     bm, bn, bk = (config_dim(c, args, f"BLOCK_SIZE_{axis}") for axis in "MNK")
