@@ -115,6 +115,14 @@ def dgrad_subtile_pruner(min_rows: int = 16):
                 # H100, Triton 3.8/3.9: 184 scale tiles above 64 values failed the WGMMA producer commit.
                 if bn <= 64 and bk <= 128 and bn * max(1, bk // args["SCALE_GROUP_K"]) > 64:
                     return False
+        if (
+            meta.get("WARP_SPEC") and c.num_warps == 16 and sub == 1 and "STORE" not in args
+            and tma_b and is_sm90() and is_triton_greater_or_equal("3.8")
+            and getattr(args.get("Bs"), "dtype", None) == torch.uint8 and args.get("SCALE_GROUP_K") == 32
+            and (meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_N"], meta["BLOCK_SIZE_K"]) == (128, 64, 512)
+        ):
+            # H100, Triton 3.8/3.9: this MXFP4/MXFP8 tile exceeded PTXAS's 128-register budget.
+            return False
         if sub == 1:
             return True
         bn = config_dim(c, args, "BLOCK_SIZE_N")

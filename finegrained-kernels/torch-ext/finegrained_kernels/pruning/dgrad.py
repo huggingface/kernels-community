@@ -559,8 +559,8 @@ def dgrad_mma_smem(c, args):
                     scales = bn * max(1, bk // args["SCALE_GROUP_K"])
                     if integer and bk <= 128 and scales <= 64 or fp8 and (bn, bk) == (32, 64):
                         return _hopper_specialized_wgmma_smem(c, args)
-                # Hopper's eight- and sixteen-warp MMA v2 loops have no warp partitions in Triton 3.9 TTGIR.
-                if not (major == 9 and c.num_warps >= 8 and one_tile and not dgrad_wgmma(c)):
+                # Hopper's eight- and sixteen-warp single-tile loops have no warp partitions in Triton 3.8/3.9 TTGIR.
+                if not (major == 9 and c.num_warps >= 8 and one_tile):
                     return None
             rounded_int = integer == 4 and zeros is None and args.get("Perm") is None
             direct_int = integer and (args.get("BsGlobal") is None or rounded_int) and (
