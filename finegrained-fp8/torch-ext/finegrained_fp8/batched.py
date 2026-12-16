@@ -176,7 +176,7 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
     B,  # (num_experts, N, K) FP8 weight matrices
     C,  # (S, N) output
     As,  # (S,) per-token activation scales
-    Bs,  # (num_experts, 1, 1) per-tensor weight scales
+    Bs,  # (num_experts, 1, 1) per-tensor weight scales (fp32 or uint8/UE8M0)
     ExpertIds,  # (S,) — which expert each batch element routes to
     # Shape
     S,
@@ -216,7 +216,7 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
     a_ptrs = A + tl.arange(0, BLOCK_SIZE_M)[:, None] * 0 + offs_k[None, :] * stride_ak
     b_ptrs = B + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
-    b_s = tl.load(Bs)
+    b_s = decode_ue8m0_scale(tl.load(Bs))
     a_s = tl.load(As + batch_id * stride_as_m)
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
