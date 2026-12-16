@@ -1017,13 +1017,14 @@ def _assert_quantized_dgrad_shared(
 
 @requires_triton_38
 @pytest.mark.parametrize("cuda_arch", (120, sm121))
-@pytest.mark.parametrize("weight,sliced", (("int4", False), ("int8", False), ("int8", True)))
+@pytest.mark.parametrize("weight", ("int2", "int4", "int8"))
+@pytest.mark.parametrize("sliced", (False, True))
 @pytest.mark.parametrize("offset", (False, True))
-@pytest.mark.parametrize("dtype", (torch.float16, torch.float32))
-def test_sm12x_dgrad_integer_decode_shared_matches_compiled_limit(cuda_arch, weight, sliced, offset, dtype):
+@pytest.mark.parametrize("group,dtype", ((32, torch.float16), (128, torch.float32)))
+def test_sm12x_dgrad_integer_decode_shared_matches_compiled_limit(cuda_arch, weight, sliced, offset, group, dtype):
     n, k = 1024, 2048
-    w, scales, _ = WEIGHTS[weight]["make"](n, k, 1)
-    dy = torch.zeros((16, n), dtype=torch.float16)
+    w, scales, _ = WEIGHTS[weight]["make"](n, k, 1, group=group)
+    dy = torch.zeros((16, n), dtype=torch.bfloat16 if group == 32 else torch.float16)
     if offset:
         dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
     backward = internals.backward
@@ -1037,7 +1038,31 @@ def test_sm12x_dgrad_integer_decode_shared_matches_compiled_limit(cuda_arch, wei
         if not c.kwargs.get("WARP_SPEC")
         and (c.kwargs.get("K_SLICES", 1) > 1 if sliced else c.kwargs.get("SWAP_AB"))
     ]
-    assert_compiled_shared_limit(kernel, launch, internals.pruning.dgrad.dgrad_mma_smem, configs=configs)
+    assert_compiled_shared_limit(
+        kernel, launch, internals.pruning.dgrad.dgrad_mma_smem, configs=configs,
+        mma_path=lambda c: c.kwargs.get("K_SLICES", 1),
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("offset", (False, True))
+@pytest.mark.parametrize("rows", (8, 16))
+def test_hopper_swapped_int8_dgrad_shared_matches_compiled_limit(cuda_arch, offset, rows):
+    n, k = 1024, 2048
+    w, scales, _ = WEIGHTS["int8"]["make"](n, k, 1)
+    dy = torch.zeros((rows, n), dtype=torch.bfloat16)
+    if offset:
+        dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
+    backward = internals.backward
+    kernel = backward.dgrad_matmul_2d_kernel
+    launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, w[0], scales[0], k // scales.shape[-1], 1, int_bits=8)
+    dgrad = internals.pruning.dgrad
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs.get("WARP_SPEC") and c.kwargs.get("SWAP_AB") and dgrad.dgrad_wgmma(c)
+    ]
+    assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs, mma_path=dgrad.dgrad_wgmma)
 
 
 @requires_triton_38

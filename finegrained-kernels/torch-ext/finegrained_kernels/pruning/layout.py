@@ -165,11 +165,16 @@ def _accumulator_layout(shape, warp_shape, instr_cols, warp_order):
 
 
 @lru_cache(maxsize=2048)
-def mma_v2_output_scratch(rows, cols, warps, width, *, vector, matrix_store=True, split_gate=False):
+def mma_v2_output_scratch(
+    rows, cols, warps, width, *, vector, matrix_store=True, split_gate=False, transpose=False
+):
     """Bytes of one MMA v2 to blocked output exchange for a rank-two store."""
-    mma_cols = cols * (2 if split_gate else 1)
-    warp_shape = _mma_v2_warps(rows, mma_cols, warps)
-    source = _accumulator_layout((rows, mma_cols), warp_shape, 8, (1, 0))
+    mma_shape = (cols, rows) if transpose else (rows, cols * (2 if split_gate else 1))
+    warp_shape = _mma_v2_warps(*mma_shape, warps)
+    source = _accumulator_layout(mma_shape, warp_shape, 8, (1, 0))
+    if transpose:
+        # Move the accumulator's row bits into the store's column axis.
+        source = tuple(tuple(bit % rows * cols + bit // rows for bit in level) for level in source)
     if split_gate:
         # The fused gate selects one value from each adjacent accumulator pair.
         source = tuple(tuple(bit >> 1 for bit in level) for level in source)

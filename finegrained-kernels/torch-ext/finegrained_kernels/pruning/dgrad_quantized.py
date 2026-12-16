@@ -375,16 +375,16 @@ def _warp_mma_scale_panel(rows, bk, group, warps):
     return min(rows, panel_rows) * max(1, bk // group)
 
 
-def _integer_output_smem(bm, bk, warps, args, *, split, wgmma=False, matrix_store=True):
+def _integer_output_smem(bm, bk, warps, args, *, split, wgmma=False, matrix_store=True, transpose=False):
     permuted = args.get("Perm") is not None
     width = args["C"].element_size()
-    vector = 1 if permuted else min(16 // width, bm * bk // (32 * warps))
+    vector = 1 if permuted else max(1, min(16 // width, bm * bk // (32 * warps)))
     exchange = wgmma_output_scratch if wgmma else mma_v2_output_scratch
-    options = {} if wgmma else {"matrix_store": matrix_store}
+    options = {} if wgmma else {"matrix_store": matrix_store, "transpose": transpose}
     store = exchange(bm, bk, warps, width, vector=vector, **options)
     if split:
         # Split-K writes an independently vectorized FP32 tile before the output.
-        partial_vector = min(4, bm * bk // (32 * warps))
+        partial_vector = max(1, min(4, bm * bk // (32 * warps)))
         store = max(store, exchange(bm, bk, warps, 4, vector=partial_vector, **options))
     # The column-index exchange and the accumulator exchange have disjoint lifetimes.
     return max(store, 4 * bk) if permuted else store
@@ -417,6 +417,17 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     scales = 0
     rounded = integer == 4 and args.get("BsGlobal") is not None
     if integer:
+        if integer == 8 and wgmma and meta.get("SWAP_AB") and not synchronous:
+            # The transposed weight exchanges a register panel before WGMMA.
+            if tma_b:
+                half_panel = bk == 256 and warps == 4 or bk == 128 and bn <= 4 * warps
+                panel_rows = 128 if bk == 64 and warps == 4 and bn >= 16 * warps else min(bk, 128)
+                panel = (4 if half_panel else 8) * panel_rows * warps
+            else:
+                repetitions = 2 if bk == 32 * warps or warps == 4 and bk < 128 else 1
+                panel = 2048 * warps * repetitions
+            # Triton 3.8 also stages the BF16 tile consumed by WGMMA.
+            decoded = (0 if newer else decoded) + min(decoded, panel)
         zeros = args.get("Bz")
         if zeros is not None and zeros.element_size() == 4:
             scales = 4 * scale_tile * sets
@@ -643,7 +654,10 @@ def quantized_dgrad_smem(c, args, tcgen):
                 activation = min(a_tile, 512 * warps)
         elif offset_a and tma_b and fp32_scales:
             activation = min(a_tile, 512 * warps)
-        store = 4 * min(bm * bk, 512 * warps) if split else 2 * bm * min(bk, 256 if warps == 2 else bk)
+        if sm12x and integer:
+            store = _integer_output_smem(bm, bk, warps, args, split=split, transpose=True)
+        else:
+            store = 4 * min(bm * bk, 512 * warps) if split else 2 * bm * min(bk, 256 if warps == 2 else bk)
         if offset_a and exponent_scales and not (tma_b or split):
             store //= 2
         return max(shared_memory_end(activation + b_ring + decoded + scale + scratch, ready), store)
@@ -700,7 +714,17 @@ def quantized_dgrad_smem(c, args, tcgen):
     decode = 0
     if integer in (2, 4) and not rounded:
         decode = min(1024 * warps, 2 * b_values)
-        if not tcgen and bk <= group:
+        if sm12x and sliced and bk == 64:
+            slices = m["K_SLICES"]
+            if newer:
+                # The operand layout retains a second register repetition when the tile spans both panels.
+                repeats = 2 if bn >= 16 * warps and (warps == 4 and slices == 2 or warps >= 8 and slices == 4) else 1
+                panel = 1024 * warps * repeats
+            else:
+                extra_slice = offset_a and bn >= (128 if warps == 8 else 256)
+                panel = max(2048, 128 * warps * max(slices, 4 if extra_slice else 2))
+            decode = min(2 * b_values, panel)
+        elif not tcgen and bk <= group:
             if not newer and sliced:
                 decode = min(decode, max(2048, 256 * warps))
             elif not sliced and warps == 16:
@@ -777,7 +801,7 @@ def quantized_dgrad_smem(c, args, tcgen):
         buffers = tuple(sorted((16, *(size for size in transfer if size)), reverse=True))
         return shared_memory_end(activation + b_ring + decoded + scale + decode, buffers)
 
-    width = 4 if grouped or split else 2
+    width = 4 if grouped or split else args["C"].element_size() if sm12x and integer else 2
     store = width * (bm if warps == 16 else min(bm, 16)) * min(bk, 64) if warps == 16 or split or mx_exponents else 0
     if grouped:
         store = mma_v2_store_smem(bm, bk, bk, warps, width)

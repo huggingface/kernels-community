@@ -532,11 +532,12 @@ def dgrad_mma_smem(c, args):
                 zeros is None or zeros.dtype in (torch.uint8, torch.int32) and zeros.is_contiguous()
             )
             if major == 9:
-                if meta.get("SWAP_AB") or meta.get("K_SLICES", 1) > 1 or args["SWIZZLED_SCALES"]:
+                wgmma = dgrad_wgmma(c)
+                if meta.get("SWAP_AB") and not (integer == 8 and symmetric and wgmma):
                     return None
-                if integer and not direct_int:
+                if meta.get("K_SLICES", 1) > 1 or args["SWIZZLED_SCALES"] or integer and not direct_int:
                     return None
-                return hopper_quantized_dgrad_smem(c, args, dgrad_wgmma(c))
+                return hopper_quantized_dgrad_smem(c, args, wgmma)
             exponent_fp8 = (
                 not integer and args["WEIGHT_VALUES_PER_BYTE"] == 1
                 and args["Bs"].dtype == torch.uint8 and not args["SWIZZLED_SCALES"]
@@ -544,7 +545,7 @@ def dgrad_mma_smem(c, args):
             if (exponent_fp8 or direct_int) and not meta.get("SWAP_AB") and meta.get("K_SLICES", 1) == 1:
                 return sm12_quantized_mma_smem(c, args)
             # The symmetric decode needs only the weight and activation rings.
-            if symmetric and (integer == 8 or integer == 4 and meta.get("SWAP_AB")):
+            if integer and symmetric:
                 return quantized_dgrad_smem(c, args, False)
             if integer or args["Bs"].dtype != torch.float32 and args["WEIGHT_VALUES_PER_BYTE"] == 1:
                 return None
