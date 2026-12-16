@@ -515,6 +515,7 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     scales = 0
     rounded = integer == 4 and args.get("BsGlobal") is not None
     swapped_wgmma = wgmma and meta.get("SWAP_AB")
+    cast_swapped_fp8 = fp32_scales and cast and swapped_wgmma
     if integer:
         if integer < 8 and swapped_wgmma:
             # The packed weight converts one register panel, or two at the
@@ -550,7 +551,9 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
                 per_warp //= 2
             decoded = min(decoded, per_warp * warps)
     elif fp32_scales:
-        if tma_b and not wgmma:
+        # With swapped operands WGMMA accepts the descriptor-fed decoded
+        # weight from registers. The pointer path still stages it.
+        if tma_b and (not wgmma or swapped_wgmma):
             decoded = 0
         scales = 4 * scale_tile * sets
     elif not fp4 and not wgmma:
@@ -568,11 +571,18 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
             # At sixteen warps a specialized 64-column tile exchanges both encoded panels.
             panel = 1024 if meta.get("WARP_SPEC") and warps == 16 and bk == 64 else 512
             decoded = min(b_values, panel * warps)
-    alias_activation = cast or newer and integer in (2, 4) and tma_b and not rounded and (not wgmma or swapped_wgmma)
+    alias_activation = cast and not cast_swapped_fp8 or (
+        newer and integer in (2, 4) and tma_b and not rounded and (not wgmma or swapped_wgmma)
+    )
     if synchronous and alias_activation:
         activation, decoded = max(activation, decoded), 0
 
-    if wgmma or cast:
+    if cast_swapped_fp8:
+        # The FP16 ring and BF16 operand coexist, with one readiness barrier
+        # per pipelined step even when both raw operands arrive by TMA.
+        activation += a_tile * (not synchronous)
+        ready = (8 * sets * (tma_a or tma_b),)
+    elif wgmma or cast:
         ready = (8 * a_sets * tma_a, 8 * sets * tma_b)
     else:
         ready = (8 * sets * (tma_a or tma_b),)
@@ -747,7 +757,10 @@ def quantized_dgrad_smem(c, args, tcgen):
                 cast_a=cast_a, offset_a=offset_a, integer=0 if rounded else integer,
             )
         activation = 0 if offset_a else sets * a_tile
-        if sm12x and not tma_a and a_tile < 128 * warps:
+        hopper_fp32_scales = fp32_scales and torch.cuda.get_device_capability()[0] == 9
+        if (sm12x or hopper_fp32_scales) and not tma_a and a_tile < 128 * warps:
+            # Pointer loads below one async-copy quantum use registers, with a
+            # single activation exchange when paired with a weight descriptor.
             activation = a_tile if fp32_scales and tma_b and not offset_a else 0
         exchange = (1024 if warps == 16 and bk == 64 else 512) * warps
         scratch = min(packed, exchange) if not (b_ring or decoded) else 0
@@ -767,6 +780,9 @@ def quantized_dgrad_smem(c, args, tcgen):
                 activation = min(a_tile, 512 * warps)
         elif offset_a and tma_b and fp32_scales:
             activation = min(a_tile, 512 * warps)
+            if hopper_fp32_scales:
+                # In the scalar source layout the exchange repeats after two K values per lane.
+                activation = min(activation, 2 * bm * (64 * warps))
         if integer and (sm12x or torch.cuda.get_device_capability()[0] == 9):
             store = _dgrad_output_smem(bm, bk, warps, args, split=split, transpose=True)
         else:

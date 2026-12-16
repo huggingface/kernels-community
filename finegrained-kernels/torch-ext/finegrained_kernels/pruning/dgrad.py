@@ -362,9 +362,18 @@ def _hopper_specialized_wgmma_smem(c, args):
     # for a 16-bit output. Its store can reuse
     # the scratch left by the two consumers' FP16 weight conversions.
     store_cols = bk if width == 4 else min(64, bk)
-    scratch = max(width * bm * store_cols, b_tile // subtiles * cast_b)
+    scratch = width * bm * store_cols
+    if args["Bs"] is not None:
+        # The producer stages encoded weights. Each consumer decodes a BF16
+        # tile into the same slot it later uses for the epilogue exchange.
+        b_tile = bn * bk * (args["INT_BITS"] or 8) // 8
+        scratch = max(scratch, 2 * bn * bk)
+        queue_count = 10
+    else:
+        scratch = max(scratch, b_tile // subtiles * cast_b)
+        queue_count = 5 * subtiles * (1 + (cast_a or cast_b))
     rings = _hopper_warpgroup_ring_end(stages * a_tile // subtiles, stages * b_tile // subtiles, scratch, subtiles)
-    queues = (8 * stages,) * (5 * subtiles * (1 + (cast_a or cast_b)))
+    queues = (8 * stages,) * queue_count
     # The byte IDs for two worker warpgroups follow the last queue.
     return shared_memory_end(rings, queues) + 8
 
@@ -538,6 +547,18 @@ def dgrad_mma_smem(c, args):
                 one_tile = meta.get("N_SUBTILES", 1) == 1
                 if major == 12 and integer == 8 and symmetric and one_tile:
                     return sm12_quantized_mma_smem(c, args)
+                if (
+                    major == 9 and c.num_warps == 4 and one_tile and symmetric and "STORE" not in args
+                    and meta["BLOCK_SIZE_M"] == 64 and all(tma_operands(c)) and not args["SWIZZLED_SCALES"]
+                ):
+                    bn, bk = meta["BLOCK_SIZE_N"], meta["BLOCK_SIZE_K"]
+                    fp8 = (
+                        not integer and args["WEIGHT_VALUES_PER_BYTE"] == 1
+                        and args["SCALE_GROUP_K"] == 32 and args["Bs"].dtype in (torch.float32, torch.uint8)
+                    )
+                    scales = bn * max(1, bk // args["SCALE_GROUP_K"])
+                    if integer and bk <= 128 and scales <= 64 or fp8 and (bn, bk) == (32, 64):
+                        return _hopper_specialized_wgmma_smem(c, args)
                 # Hopper's eight- and sixteen-warp MMA v2 loops have no warp partitions in Triton 3.9 TTGIR.
                 if not (major == 9 and c.num_warps >= 8 and one_tile and not dgrad_wgmma(c)):
                     return None
@@ -550,7 +571,10 @@ def dgrad_mma_smem(c, args):
                 if meta.get("K_SLICES", 1) > 1 or args["SWIZZLED_SCALES"] or integer and not direct_int:
                     return None
                 if meta.get("SWAP_AB"):
-                    if not (integer and symmetric):
+                    fp8_affine = (
+                        not integer and args["WEIGHT_VALUES_PER_BYTE"] == 1 and args["Bs"].dtype == torch.float32
+                    )
+                    if not (integer and symmetric or fp8_affine):
                         return None
                     if not wgmma:
                         return quantized_dgrad_smem(c, args, False)

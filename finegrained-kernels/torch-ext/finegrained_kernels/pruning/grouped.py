@@ -96,16 +96,25 @@ def dgrad_subtile_pruner(min_rows: int = 16):
         sub = meta.get("N_SUBTILES", 1)
         tma_a, tma_b = tma_operands(c)
         if (
-            meta.get("WARP_SPEC") and c.num_warps == 4 and "STORE" not in args and args.get("Bs") is None
+            meta.get("WARP_SPEC") and c.num_warps == 4 and "STORE" not in args
             and dgrad_wgmma(c) and is_sm90() and is_triton_greater_or_equal("3.8")
             and all(t.is_contiguous() or vectorizable_rows(t, alignment=32) for t in (args["A"], args["B"]))
         ):
-            # H100, Triton 3.8/3.9: 3,500+ measured partition or descriptor failures outside this WGMMA geometry.
-            if not (tma_a and meta["BLOCK_SIZE_M"] == 64 and meta["BLOCK_SIZE_K"] <= 128):
-                return False
-            # H100, Triton 3.8/3.9: pointer-weight cubin probes lowered illegal 2-byte cp.async copies.
-            if not tma_b:
-                return False
+            if args.get("Bs") is None:
+                # H100, Triton 3.8/3.9: 3,500+ partition or descriptor failures outside this WGMMA geometry.
+                if not (tma_a and meta["BLOCK_SIZE_M"] == 64 and meta["BLOCK_SIZE_K"] <= 128):
+                    return False
+                # H100, Triton 3.8/3.9: pointer-weight cubin probes lowered illegal 2-byte cp.async copies.
+                if not tma_b:
+                    return False
+            elif (
+                sub == 1 and meta["BLOCK_SIZE_M"] == 64 and tma_a and tma_b and args.get("INT_BITS")
+                and all(args.get(name) is None for name in ("Bz", "Perm", "BsGlobal"))
+            ):
+                bn, bk = meta["BLOCK_SIZE_N"], meta["BLOCK_SIZE_K"]
+                # H100, Triton 3.8/3.9: 184 scale tiles above 64 values failed the WGMMA producer commit.
+                if bn <= 64 and bk <= 128 and bn * max(1, bk // args["SCALE_GROUP_K"]) > 64:
+                    return False
         if sub == 1:
             return True
         bn = config_dim(c, args, "BLOCK_SIZE_N")
