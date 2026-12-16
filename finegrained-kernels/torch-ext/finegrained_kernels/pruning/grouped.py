@@ -527,9 +527,8 @@ def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
     a_sets = int(not cast) if offset_a else sets
     b_sets = 1 if offset_b else sets
     ws = c.kwargs.get("WARP_SPEC")
-    if ws and emulated and (dynamic or c.num_warps == 4 or offset_b):
+    if ws and emulated and (offset_b or offset_a and (dynamic or c.num_warps == 4)):
         return None
-    # On Ada, the eight- and sixteen-warp static schedule uses ordinary pipelining.
     if ws and not emulated:
         if major != 12:
             return None
@@ -555,10 +554,23 @@ def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
         return loop + max(scale_copy, scale_reduction)
 
     if emulated:
-        a_live = a if tma_a else a_sets * a
-        b_live = min(b, 8192 * c.num_warps) if tma_b else b_sets * b
+        # Four-warp specialization lowers the loop to synchronous FP8 tiles on Ada.
+        synchronous = ws and c.num_warps == 4
+        if synchronous:
+            a_live = bm * bk
+            b_live = b
+            cast = 0
+        else:
+            a_live = a if tma_a else a_sets * a
+            b_live = min(b, 8192 * c.num_warps) if tma_b else b_sets * b
+        scaled = ws and dynamic and bm >= 128 and tma_a and args["As"].dtype == torch.uint8
+        if scaled:
+            # The exponent-scaled dot can reuse the activation slot for its decoded BF16 weight.
+            decoded = 2 * b
+            return max(a_live + b_live, decoded) if synchronous or tma_b else b_live + max(a_live, decoded)
         # The per-block reduction can reuse a synchronous operand exchange.
-        return a_live + b_live + cast + (0 if tma_a or tma_b or offset_a or offset_b else scale_reduction)
+        reduction = 0 if synchronous or tma_a or tma_b or offset_a or offset_b else scale_reduction
+        return a_live + b_live + cast + reduction
 
     # Hopper's inline cast exchanges one FP16 tile and can reuse a synchronous weight tile.
     converted = (0 if offset_b else 2 * cast) if major == 9 else cast
@@ -1217,6 +1229,12 @@ def block_dynamic_grouped_matmul_pruner():
     before trusting the static attachment."""
 
     def ok(c, args):
+        # On RTX 4090, NVGPUWarpSpecialization failed for 60 four-warp ordered configs on Triton 3.8 and 188 on 3.9.
+        if (
+            c.kwargs.get("WARP_SPEC") and c.num_warps == 4 and not c.kwargs.get("PACKED_SCHEDULE")
+            and torch.cuda.get_device_capability() == (8, 9)
+        ):
+            return False
         bm = config_dim(c, args, "BLOCK_SIZE_M")
         if bm < 64:
             return not c.kwargs.get("WARP_SPEC")
