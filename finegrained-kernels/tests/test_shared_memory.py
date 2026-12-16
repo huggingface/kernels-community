@@ -753,6 +753,24 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
 )
 @pytest.mark.parametrize("cast", ("none", "activation", "weight", "both"))
 def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dtype, cast, cuda_arch):
+    _assert_full_precision_dgrad_shared(layout, offset, output_dtype, cast, cuda_arch)
+
+
+def _pad_operand_rows(tensor, padding_bytes):
+    cols = tensor.shape[-1]
+    padded_cols = cols + padding_bytes // tensor.element_size()
+    return tensor.new_empty((*tensor.shape[:-1], padded_cols))[..., :cols]
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("layout", ("dense", "scattered"))
+@pytest.mark.parametrize("pad_operands", ("A", "B", "AB"))
+def test_hopper_full_precision_dgrad_row_padding(layout, pad_operands, cuda_arch):
+    _assert_full_precision_dgrad_shared(layout, "", None, "both", cuda_arch, pad_operands=pad_operands)
+
+
+def _assert_full_precision_dgrad_shared(layout, offset, output_dtype, cast, cuda_arch, *, pad_operands=""):
     n = k = 1024
     grouped = layout != "dense"
     backward = internals.backward
@@ -767,6 +785,10 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
         dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
     if offset == "B":
         weight = weight.new_empty(weight.numel() + 1)[1:].view_as(weight)
+    if "A" in pad_operands:
+        dy = _pad_operand_rows(dy, 32)
+    if "B" in pad_operands:
+        weight = _pad_operand_rows(weight, 32)
     if grouped:
         expert_start = torch.arange(5, dtype=torch.int32) * 64
         order = torch.arange(dy.shape[0], dtype=torch.int32)
@@ -785,6 +807,8 @@ def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dty
         configs = configs_without_shared_memory_pruning(kernel, launch)
     kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
     if cuda_arch == 90:
+        if pad_operands:
+            configs = [c for c in configs if not c.kwargs.get("WARP_SPEC")]
         narrow_subtiles = [
             c for c in configs if c.kwargs.get("N_SUBTILES", 1) > 1
             and c.kwargs["BLOCK_SIZE_M"] < 64 and c.kwargs.get("WARP_SPEC") and not c.kwargs.get("SWAP_AB")
@@ -1003,6 +1027,14 @@ def test_sm12x_dgrad_integer_warp_specialized_shared_matches_compiled_limit(cuda
     _assert_quantized_dgrad_shared(cuda_arch, "int8", offset, layout, warp_specialized=True)
 
 
+@requires_triton_39
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("weights", ("int4", "mxfp4", "nvfp4", "mxfp8", "fp8_128x128", "fp8_128x128_ue8m0"))
+@pytest.mark.parametrize("layout", ("dense", "scattered"))
+def test_hopper_quantized_warp_specialized_shared_matches_compiled_limit(cuda_arch, weights, layout):
+    _assert_quantized_dgrad_shared(cuda_arch, weights, False, layout, warp_specialized=True)
+
+
 @requires_triton_38
 @pytest.mark.parametrize("cuda_arch,weights", ((80, "int4"), (89, "int4"), (90, "mxfp8"), (120, "fp8_128x128")))
 @pytest.mark.parametrize("layout", ("dense", "scattered"))
@@ -1034,10 +1066,9 @@ def _assert_quantized_dgrad_shared(
     else:
         weight, scales, group_k, row_div = backward._dgrad_operands(weight, scales)
     if "A" in pad_operands:
-        dy = dy.new_empty((dy.shape[0], n + 16 // dy.element_size()))[:, :n]
+        dy = _pad_operand_rows(dy, 16)
     if "B" in pad_operands:
-        width = weight.shape[-1]
-        weight = weight.new_empty((*weight.shape[:-1], width + 16 // weight.element_size()))[..., :width]
+        weight = _pad_operand_rows(weight, 16)
     if layout == "dense":
         kernel = backward.dgrad_matmul_2d_kernel
         launch = capture_launch(
@@ -1058,6 +1089,7 @@ def _assert_quantized_dgrad_shared(
         c for c in configs_without_shared_memory_pruning(kernel, launch)
         if bool(c.kwargs.get("WARP_SPEC")) == warp_specialized and c.kwargs.get("N_SUBTILES", 1) == 1
         and (cuda_arch >= 90 or bits or c.kwargs.get("SPLIT_K", 1) == 1)
+        and (not warp_specialized or cuda_arch != 90 or c.num_warps >= 8 and not dgrad.dgrad_wgmma(c))
         and (
             cuda_arch >= 120 and weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4")
             or not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1

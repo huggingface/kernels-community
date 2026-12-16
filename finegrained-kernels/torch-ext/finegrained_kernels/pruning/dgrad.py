@@ -496,10 +496,10 @@ def _hopper_narrow_warp_mma_smem(c, args):
     return max(_aligned_buffers(live, *queues), store)
 
 
-def _vectorizable_rows(tensor):
+def _vectorizable_rows(tensor, alignment=16):
     return (
         tensor.stride(-1) == 1 and tensor.data_ptr() % 16 == 0
-        and all(stride > 0 and stride * tensor.element_size() % 16 == 0 for stride in tensor.stride()[:-1])
+        and all(stride > 0 and stride * tensor.element_size() % alignment == 0 for stride in tensor.stride()[:-1])
     )
 
 
@@ -536,9 +536,12 @@ def dgrad_mma_smem(c, args):
             zeros = args.get("Bz")
             symmetric = zeros is None and args.get("Perm") is None and args.get("BsGlobal") is None
             if meta.get("WARP_SPEC"):
-                if major == 12 and integer == 8 and symmetric and meta.get("N_SUBTILES", 1) == 1:
+                one_tile = meta.get("N_SUBTILES", 1) == 1
+                if major == 12 and integer == 8 and symmetric and one_tile:
                     return sm12_quantized_mma_smem(c, args)
-                return None
+                # Hopper's eight- and sixteen-warp MMA v2 loops have no warp partitions in Triton 3.9 TTGIR.
+                if not (major == 9 and c.num_warps >= 8 and one_tile and not dgrad_wgmma(c)):
+                    return None
             rounded_int = integer == 4 and zeros is None and args.get("Perm") is None
             direct_int = integer and (args.get("BsGlobal") is None or rounded_int) and (
                 zeros is None or zeros.dtype in (torch.uint8, torch.int32) and zeros.is_contiguous()
@@ -594,10 +597,15 @@ def dgrad_mma_smem(c, args):
                 if args.get("Bz") is not None or args.get("Perm") is not None:
                     return None
         return quantized_dgrad_smem(c, args, tcgen)
-    if b.dtype not in (torch.bfloat16, torch.float16) or not a.is_contiguous():
-        raise UnsupportedSharedMemoryTarget
     hopper = major == 9
-    if hopper and b.is_contiguous():
+    if b.dtype not in (torch.bfloat16, torch.float16) or not (
+        a.is_contiguous() or hopper and _vectorizable_rows(a, alignment=32)
+    ):
+        raise UnsupportedSharedMemoryTarget
+    b_rows = b.is_contiguous() or hopper and _vectorizable_rows(b, alignment=32)
+    if hopper and c.kwargs.get("WARP_SPEC") and not (a.is_contiguous() and b.is_contiguous()):
+        return None
+    if hopper and b_rows:
         if dgrad_wgmma(c):
             if c.kwargs.get("WARP_SPEC") and c.num_warps == 4:
                 return _hopper_specialized_wgmma_smem(c, args)
@@ -615,7 +623,7 @@ def dgrad_mma_smem(c, args):
         if b.is_contiguous() or b.stride(-2) == 1 and b.data_ptr() % 16 == 0 and "STORE" not in args:
             return _mma_sync_smem(c, args)
     sm12x = major == 12
-    if not (hopper or is_sm10x() or sm12x) or not b.is_contiguous():
+    if not (hopper or is_sm10x() or sm12x) or not b_rows:
         raise UnsupportedSharedMemoryTarget
 
     k = c.kwargs

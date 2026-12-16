@@ -476,7 +476,9 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
                 # per warp, with a minimum 64-row panel.
                 scales = _warp_mma_scale_panel(bn, bk, group, warps)
         else:
-            decoded = min(b_values, 512 * warps)
+            # At sixteen warps a specialized 64-column tile exchanges both encoded panels.
+            panel = 1024 if meta.get("WARP_SPEC") and warps == 16 and bk == 64 else 512
+            decoded = min(b_values, panel * warps)
     alias_activation = cast or newer and integer in (2, 4) and tma_b and not rounded and (not wgmma or swapped_wgmma)
     if synchronous and alias_activation:
         activation, decoded = max(activation, decoded), 0
