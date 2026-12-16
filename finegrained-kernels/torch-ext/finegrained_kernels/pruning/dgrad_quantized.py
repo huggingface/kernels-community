@@ -425,8 +425,18 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     decoded = 2 * b_values
     scales = 0
     rounded = integer == 4 and args.get("BsGlobal") is not None
+    swapped_wgmma = wgmma and meta.get("SWAP_AB")
     if integer:
-        if integer == 8 and wgmma and meta.get("SWAP_AB") and not synchronous:
+        if integer < 8 and swapped_wgmma:
+            # The packed weight converts one register panel, or two at the
+            # pipelined MMA span of sixteen columns per warp.
+            panel = 1024 * warps
+            if synchronous and bk <= 8 * warps:
+                panel //= 2
+            elif not synchronous and bk == 16 * warps:
+                panel *= 2
+            decoded = min(decoded, panel)
+        elif integer == 8 and swapped_wgmma and not synchronous:
             # The transposed weight exchanges a register panel before WGMMA.
             if tma_b:
                 half_panel = bk == 256 and warps == 4 or bk == 128 and bn <= 4 * warps
@@ -467,7 +477,7 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
                 scales = _warp_mma_scale_panel(bn, bk, group, warps)
         else:
             decoded = min(b_values, 512 * warps)
-    alias_activation = cast or newer and integer in (2, 4) and tma_b and not (wgmma or rounded)
+    alias_activation = cast or newer and integer in (2, 4) and tma_b and not rounded and (not wgmma or swapped_wgmma)
     if synchronous and alias_activation:
         activation, decoded = max(activation, decoded), 0
 

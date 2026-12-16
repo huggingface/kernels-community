@@ -1102,16 +1102,20 @@ def test_sm12x_dgrad_integer_decode_shared_matches_compiled_limit(cuda_arch, wei
 @requires_triton_38
 @pytest.mark.parametrize("cuda_arch", (90,))
 @pytest.mark.parametrize("offset", (False, True))
-@pytest.mark.parametrize("rows", (8, 16))
-def test_hopper_swapped_int8_dgrad_shared_matches_compiled_limit(cuda_arch, offset, rows):
+@pytest.mark.parametrize("rows,group", ((8, 32), (16, 128)))
+@pytest.mark.parametrize("weight", ("int2", "int4", "int8"))
+def test_hopper_swapped_integer_dgrad_shared_matches_compiled_limit(cuda_arch, offset, rows, group, weight):
     n, k = 1024, 2048
-    w, scales, _ = WEIGHTS["int8"]["make"](n, k, 1)
+    w, scales, _ = WEIGHTS[weight]["make"](n, k, 1, group=group)
     dy = torch.zeros((rows, n), dtype=torch.bfloat16)
     if offset:
         dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
     backward = internals.backward
     kernel = backward.dgrad_matmul_2d_kernel
-    launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, w[0], scales[0], k // scales.shape[-1], 1, int_bits=8)
+    launch = capture_launch(
+        kernel, backward.dgrad_matmul_2d, dy, w[0], scales[0], group, 1,
+        int_bits=int(weight.removeprefix("int")),
+    )
     dgrad = internals.pruning.dgrad
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)

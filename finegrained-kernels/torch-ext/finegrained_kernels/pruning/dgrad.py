@@ -545,7 +545,7 @@ def dgrad_mma_smem(c, args):
             )
             if major == 9:
                 wgmma = dgrad_wgmma(c)
-                if meta.get("SWAP_AB") and not (integer == 8 and symmetric and wgmma):
+                if meta.get("SWAP_AB") and not (integer and symmetric and wgmma):
                     return None
                 if meta.get("K_SLICES", 1) > 1 or args["SWIZZLED_SCALES"] or integer and not direct_int:
                     return None
