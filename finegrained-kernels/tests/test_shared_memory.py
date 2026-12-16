@@ -1,5 +1,6 @@
 """Check the shared-memory models against compiled GEMMs."""
 
+from itertools import product
 from unittest.mock import patch
 
 import pytest
@@ -692,6 +693,43 @@ def test_mx_weight_only_grouped_shared_matches_compiled_kernel(weights):
         compiled = allocate_config(kernel, config, launch)
         predicted = internals.pruning.grouped.mx_weight_only_grouped_smem(config, launch)
         assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch,weights", [
+    (80, "mxfp4"),
+    *product((89, 90, 100, 120), ("mxfp4", "mxfp8", "nvfp4")),
+    *(pytest.param(121, weights, marks=requires_triton_39) for weights in ("mxfp4", "mxfp8", "nvfp4")),
+])
+@pytest.mark.parametrize("dtype,gathered,gate", [
+    (torch.bfloat16, False, False), (torch.float16, True, True), (torch.float32, False, True),
+])
+def test_mx_weight_only_grouped_scalar_shared(cuda_arch, weights, dtype, gathered, gate):
+    experts, n, k = 8, 1024, 1024
+    a = torch.zeros((1, k), dtype=dtype)
+    b, scales, global_scale = WEIGHTS[weights]["make"](n * (2 if gate else 1), k, experts)
+    starts = torch.ones(experts + 1, dtype=torch.int32)
+    starts[0] = 0
+    index = torch.zeros(1, dtype=torch.int32) if gathered else None
+    kernel = internals.grouped.mx_weight_only_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, internals.grouped.mx_weight_only_matmul_grouped, a, b, scales, starts,
+        gate=gate, gather_idx=index, scatter_idx=index, b_global_scale=global_scale,
+    )
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["COMPUTE_MODE"] == "scalar" and c.num_stages == 2
+    ]
+    grouped = internals.pruning.grouped
+    model = grouped.mx_weight_only_grouped_smem
+    assert_compiled_shared_limit(
+        kernel, launch, model, configs=configs,
+        tensor_memory=grouped.mx_weight_only_grouped_tmem, mma_path=lambda c: c.num_warps,
+    )
+    # Exercise the scalar decision alongside the unmodeled MMA configurations.
+    with patch.object(shared, "sm_shared_memory_limit", return_value=1024):
+        kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    assert all((repr(c) in kept) == (model(c, launch) <= 1024) for c in configs)
 
 
 @pytest.mark.slow

@@ -73,7 +73,9 @@ alongside the byte check. [Allocation tests](tests/test_shared_memory.py)
   regions and alignment, using a maximum for regions that reuse the same space. Include the physical store
   width for FP32 raw gate output and packed output formats. An indexed dgrad store can exchange FP32 values
   before casting to BF16, so count the conversion's operand type. Packed FP4 on pre-Blackwell CUDA targets can
-  also exchange a different layout from the Blackwell word-decoding path.
+  also exchange a different layout from the Blackwell word-decoding path. In the grouped MX scalar path,
+  the FP32 token exchange and the exchange of reduced scale groups reuse one shared slot. Both are implicit
+  layout conversions, so inspect their sizes even when TTGIR has no `ttg.local_alloc`.
 - **Tensor memory.** On Blackwell, also inspect the `ttng.tmem_alloc` operations and `metadata.tmem_size`.
   A warp-specialized FP8 dot can double-buffer its accumulator. An inline activation cast can live in tensor
   memory alongside that accumulator. Test both limits when the kernel uses both memory spaces.

@@ -1469,20 +1469,40 @@ def mx_grouped_tmem(c, args):
     return allocated_tmem_columns(columns)
 
 
-def mx_weight_only_grouped_smem(c, args) -> int:
+def mx_weight_only_grouped_smem(c, args) -> int | None:
     """``mx_weight_only_matmul_grouped_kernel``: bf16/fp16 A tiles and raw MX weight tiles (FP4 packed), each
     ``num_stages`` deep under warp specialization with a TMA load, else ``num_stages - 1``, plus the arm's restaged
     tile: the ``dot_scaled`` upcast MMA reads a bf16 copy of A (a TMA-fed warp-specialized loop also stages its
     fp32 accumulator); a tcgen05 ``dot`` stages the decoded weight tile (its A copy goes to tensor memory), an
     ``mma.sync`` ``dot`` restages A in its operand layout, and either ``dot`` may restage the UE8M0 scale tile outside
-    warp specialization. The CUDA-core ``scalar`` arm stages nothing. Measured fit verdicts: 48792 compiled configs
-    over 6 launches (GPT-OSS MXFP4 and MXFP8, decode to prefill), none mispredicted."""
-    if not is_sm10x():
-        raise UnsupportedSharedMemoryTarget
-
+    warp specialization. The CUDA-core arm exchanges the FP32 token and partial sums in a shared slot."""
     k = c.kwargs
-    if k.get("COMPUTE_MODE") == "scalar":
-        return 0
+    if k["COMPUTE_MODE"] == "scalar":
+        if not (is_nvidia() and is_triton_greater_or_equal("3.8")):
+            return None
+        if any(not t.is_contiguous() or t.data_ptr() % 16 for t in (args["A"], args["B"], args["Bs"])):
+            return None
+        major, _ = torch.cuda.get_device_capability()
+        if major not in (8, 9, 10, 12):
+            return None
+        bk = k["BLOCK_SIZE_K"]
+        panel = 4 * 32 * c.num_warps
+        # The contiguous input converts a warp panel on Hopper and newer.
+        # Wider inputs retain a longer register repetition in the exchange.
+        if args["A"].element_size() == 4:
+            token = 4 * bk if major == 8 else max(panel, bk)
+        elif bk > panel:
+            token = 2 * bk
+        else:
+            token = 4 * bk if major == 8 else panel
+        group = args["SCALE_GROUP_K"]
+        # The 32-element reduction returns FP32 sums in tiles of four values per lane.
+        sums = 4 * min(weight_rows(args, k["BLOCK_SIZE_N"]) * bk // group, panel) if group == 32 else 0
+        return max(token, sums)
+
+    if not is_sm10x():
+        return None
+
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
     bm, bk, stages = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages
     a = args["A"]
