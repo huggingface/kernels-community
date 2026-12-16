@@ -225,7 +225,7 @@ def nvfp4_requant_warps_pruner():
     )
 
 
-def fp4_act_warp_spec_pruner():
+def fp4_act_gate_warp_spec_pruner():
     """Filter dense W4A4 configurations whose decode partitions cannot lower."""
 
     def ok(c, args):

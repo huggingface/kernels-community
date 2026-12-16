@@ -80,7 +80,7 @@ def warp_spec_small_act_box_pruner(
     return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
 
 
-def dgrad_layout_pruner(min_rows: int = 16):
+def dgrad_subtile_pruner(min_rows: int = 16):
     """Dgrad warp-specialization and ``N_SUBTILES`` constraints:
     - a sub-step keeps at least ``min_rows`` reduction rows (the MMA's K atom);
     - only a warp-specialized loop overlaps one sub-step's decode with the other's MMA, so the axis is dropped

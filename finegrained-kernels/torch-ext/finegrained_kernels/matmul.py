@@ -180,7 +180,7 @@ from .pruning.dense import (
     block_static_2d_smem,
     block_static_2d_tmem,
     descriptor_needs_prequant_pruner,
-    fp4_act_warp_spec_pruner,
+    fp4_act_gate_warp_spec_pruner,
     fp4_activation_unpack_pruner,
     fp8_dot_tmem,
     full_precision_2d_smem,
@@ -1156,7 +1156,7 @@ def split_k_workspace(device: torch.device, partials_numel: int, counters_numel:
             swizzled_scale_config_pruner(),
             nvfp4_requant_warps_pruner(),
             warp_spec_compile_guard_pruner(),
-            fp4_act_warp_spec_pruner(),
+            fp4_act_gate_warp_spec_pruner(),
             fp4_activation_unpack_pruner(),
         )
     },
