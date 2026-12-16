@@ -237,9 +237,14 @@ def single_integer_decode_panel(c):
     return values <= 4096 or values == 8192 and c.num_warps == 4
 
 
-def integer_weight_descriptor_subtiles(c):
+def integer_weight_descriptor_subtiles(c, *, scatter=None):
     """Covered decode layouts for an aligned pointer A and descriptor B."""
     values = c.kwargs["BLOCK_SIZE_N"] * c.kwargs["BLOCK_SIZE_K"]
+    if scatter is not None:
+        # Short queues leave the barrier layout intact with an i32 row-index tile.
+        return scatter.dtype == torch.int32 and is_triton_greater_or_equal("3.9") and c.num_stages <= 4 and (
+            single_integer_decode_panel(c) or values >= 32768 and c.num_warps == 4
+        )
     return values >= 32768 or is_triton_greater_or_equal("3.9") and (
         single_integer_decode_panel(c) or values == 16384 and c.num_warps == 4
     )
@@ -251,6 +256,9 @@ def _integer_weight_descriptor_subtile_smem(c, args, rings, scale_panel):
     stages, warps = c.num_stages, c.num_warps
     newer = is_triton_greater_or_equal("3.9")
     values = bn * bk
+    scatter = args.get("ScatterIdx")
+    indices = bm * scatter.element_size() if scatter is not None else 0
+    rings += indices
     queues = _weight_descriptor_subtile_queues(stages, newer)
     state = weight_descriptor_worker_warps(c, narrow_integer=True)
     if newer and single_integer_decode_panel(c):
@@ -289,6 +297,13 @@ def _integer_weight_descriptor_subtile_smem(c, args, rings, scale_panel):
         full_panel = values == 4 * 1024 * warps and warps == 8
         if stages == 2 and full_panel and scale_panel >= 64 * warps and (args["INT_BITS"] == 2 or narrow_a):
             exchange += scale_panel
+        if indices and scale_panel >= 64 * warps:
+            # The second BF16 scale conversion moves past the row-index tile
+            # when it is no larger than the tile. A single refill can alias that conversion.
+            scale_exchange = min(scale_panel, 128 * warps)
+            single_refill = stages == 2 and values == 32768 and (args["INT_BITS"] == 2 or narrow_a)
+            if scale_exchange <= indices and not single_refill:
+                exchange += scale_exchange
     else:
         rings -= bm * bn  # The two subtiles share one activation refill.
         if narrow_a and warps == 4 and stages == 2 and scale_panel >= 64 * warps:

@@ -1213,20 +1213,23 @@ def test_hopper_swapped_integer_dgrad_shared_matches_compiled_limit(cuda_arch, o
 
 @requires_triton_38
 @pytest.mark.parametrize("bits", (2, 4))
-@pytest.mark.parametrize("grouped", (False, True))
+@pytest.mark.parametrize("layout", ("dense", "sorted", pytest.param("scattered", marks=requires_triton_39)))
 @pytest.mark.parametrize("group_size", (32, 128))
-def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped, group_size):
+def test_dgrad_integer_descriptor_subtile_relayout(bits, layout, group_size):
     n = k = 1024
-    experts = 4 if grouped else 1
+    experts = 1 if layout == "dense" else 4
+    scattered = layout == "scattered"
     weights, scales, _ = WEIGHTS[f"int{bits}"]["make"](n, k, experts, group=group_size)
     dy = torch.zeros((256, n), device=weights.device, dtype=torch.bfloat16)
     backward = internals.backward
     group_k = k // scales.shape[-1]
-    if grouped:
+    if layout != "dense":
         expert_start = torch.arange(experts + 1, dtype=torch.int32, device=dy.device) * (dy.shape[0] // experts)
+        order = torch.arange(dy.shape[0], dtype=torch.int32, device=dy.device) if scattered else None
         kernel = backward.dgrad_matmul_grouped_kernel
         launch = capture_launch(
             kernel, backward.dgrad_matmul_grouped, dy, weights, scales, expert_start, group_k, 1, int_bits=bits,
+            gather_idx=order, scatter_idx=order,
         )
     else:
         kernel = backward.dgrad_matmul_2d_kernel
@@ -1239,15 +1242,18 @@ def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped, group_size):
     weight_descriptors = [
         c for c in configs if c.kwargs.get("N_SUBTILES") == 2 and shared.tma_operands(c) == (False, True)
         and dgrad.dgrad_tcgen05(c)
-        and quantized.integer_weight_descriptor_subtiles(c)
+        and quantized.integer_weight_descriptor_subtiles(c, scatter=launch.get("ScatterIdx"))
     ]
     assert_compiled_shared_limit(
         kernel, launch, dgrad.dgrad_mma_smem, configs=weight_descriptors,
         tensor_memory=dgrad.dgrad_mma_tmem,
         mma_path=lambda c: (
-            c.num_warps, c.num_stages > 4, quantized.single_integer_decode_panel(c),
+            c.num_warps, c.num_stages > 4, scattered and c.num_stages == 2,
+            quantized.single_integer_decode_panel(c),
         ),
     )
+    if scattered:
+        return
     sample = {
         (config.kwargs["A_MEMORY_MODE"], config.kwargs["BLOCK_SIZE_K"]): config
         for config in configs
@@ -1267,7 +1273,7 @@ def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped, group_size):
     pruner = internals.pruning.grouped.dgrad_subtile_pruner()
     kept = pruner([boundary, wide_decode, wide_rows], launch)
     assert (wide_rows in kept) == shared.is_triton_greater_or_equal("3.9")
-    if grouped:
+    if layout == "sorted":
         assert (wide_decode in kept) == shared.is_triton_greater_or_equal("3.9")
 
 

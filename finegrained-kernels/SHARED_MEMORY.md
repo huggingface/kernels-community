@@ -2,9 +2,9 @@
 
 `exact_memory_pruner` applies a kernel's allocation formula to the autotune candidates before Triton compiles them.
 The model takes the launch arguments and the candidate config and returns shared-memory bytes. Tensor-memory columns,
-where applicable, have their own formula. Keep compilation and inspection in the tests. Production pruning uses
-the formula directly and the device's shared-memory limit. The formula selects the lowering for the active GPU and
-Triton release. Add its allocation formula and regression probe whenever an optimization introduces a different
+where applicable, have their own formula. Keep compilation and inspection in the tests. For each modeled path,
+production pruning compares the formula with the device limits. The formula selects the lowering for the active GPU
+and Triton release. Add its allocation formula and regression probe whenever an optimization introduces a different
 lowering.
 
 TTGIR is target-specific. Check its `ttg.target` attribute before comparing allocations. The same `tl.dot`
@@ -18,6 +18,11 @@ An allocation-only probe can stop there for debugging. It still pays for selecti
 pipeline, and partitioning warps for that candidate. On B200 with stock Triton 3.8, the previous dense FP8
 probe took a median 215 ms across 13 fitting cold specializations, compared with 426 ms for a full compile.
 [Triton CUDA backend](https://github.com/triton-lang/triton/blob/v3.8.0/third_party/nvidia/backend/compiler.py#L367)
+
+If a layout exchange resists a formula, measure its share of the legal grid and how often the tuner proposes it.
+Consider a deferred allocator check only for a rare case with measured low overhead on cold tuning. Run the check
+after the tuner proposes the candidate and before full compilation. Cache by the actual specialization, including
+target, compiler, operand layouts, and launch options. Resource rejections do not consume a measured trial.
 
 ## Capture the real lowering
 
