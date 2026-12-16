@@ -1109,6 +1109,31 @@ def test_hopper_quantized_warp_specialized_shared_matches_compiled_limit(cuda_ar
 
 @requires_triton_38
 @pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("weights", ("fp8_tensor", "int8"))
+def test_hopper_quantized_sliced_shared_matches_compiled_limit(cuda_arch, weights):
+    n, k = 1024, 2048
+    backward = internals.backward
+    kernel = backward.dgrad_matmul_2d_kernel
+    weight, scales, _ = WEIGHTS[weights]["make"](n, k, 1)
+    if weights == "int8":
+        bits, group, row_div = 8, k // scales.shape[-1], 1
+    else:
+        bits = 0
+        weight, scales, group, row_div = backward._dgrad_operands(weight, scales)
+    dy = torch.zeros((16, n), dtype=torch.bfloat16)
+    launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, weight[0], scales[0], group, row_div, int_bits=bits)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs.get("K_SLICES", 1) > 1
+    ]
+    assert_compiled_shared_limit(
+        kernel, launch, internals.pruning.dgrad.dgrad_mma_smem, configs=configs,
+        mma_path=lambda c: (c.num_warps, c.kwargs["K_SLICES"]),
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
 @pytest.mark.parametrize("weights", ("fp8_tensor", "int4", "mxfp4"))
 @pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
 def test_hopper_quantized_two_subtile_shared_matches_compiled_limit(cuda_arch, weights, layout):

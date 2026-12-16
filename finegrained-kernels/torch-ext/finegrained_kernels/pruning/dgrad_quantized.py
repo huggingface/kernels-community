@@ -9,6 +9,7 @@ from .shared import (
     mma_v2_store_smem,
     persistent_store_smem,
     shared_memory_end,
+    sliced_mma_reduction_smem,
     tma_operands,
     warp_partition_state,
     warp_partition_warps,
@@ -733,7 +734,9 @@ def quantized_dgrad_smem(c, args, tcgen):
     full_scale = bn * local_groups
     scale_dtype = args["Bs"].dtype
     fp32_scales = not integer and scale_dtype == torch.float32
-    sm12x = not tcgen and torch.cuda.get_device_capability()[0] == 12
+    major, _ = torch.cuda.get_device_capability()
+    sm12x = not tcgen and major == 12
+    hopper_sliced = sliced and major == 9
     fp4 = not integer and args["WEIGHT_VALUES_PER_BYTE"] > 1
     e4m3_scales = fp4 and scale_dtype != torch.uint8
     exponent_scales = not integer and not fp4 and scale_dtype == torch.uint8
@@ -841,6 +844,9 @@ def quantized_dgrad_smem(c, args, tcgen):
     activation_sets = (2 if tcgen else int(not sliced)) if offset_a else stages if tcgen and not cast_a else sets
     if sm12x and not (tma_a or offset_a) and a_tile < 128 * warps:
         activation_sets = int(not sliced or newer or fp32_scales and tma_b)
+    if hopper_sliced and not newer and not tma_a and a_tile < 128 * warps and (integer == 8 or not tma_b):
+        # A sub-quantum pointer load stays in registers on Triton 3.8.
+        activation_sets = 0
     synchronous = offset_a or not tma_a and a_tile < 128 * warps
     if sm12x and cast_a and synchronous and (not tma_b or fp4):
         activation_sets = 0  # The synchronous FP16 cast reuses the weight exchange.
@@ -990,9 +996,8 @@ def quantized_dgrad_smem(c, args, tcgen):
         store = mma_v2_store_smem(bm, bk, bk, warps, width)
     elif sm12x:
         store = max(store, mma_v2_store_smem(bm, bk, bk, warps, width))
-        if sliced and newer and args["SCALE_ROW_DIV"] == 1 and warps >= 8:
-            # The sliced dot exchanges FP32 partials across the reduction warps.
-            store = max(store, min(4 * bm * bk * m["K_SLICES"], 512 * warps))
+    if (sm12x or hopper_sliced) and sliced and newer and args["SCALE_ROW_DIV"] == 1 and warps >= 8:
+        store = max(store, sliced_mma_reduction_smem(bm, bk, m["K_SLICES"], warps))
     elif offset_a and split and exponent_scales and not tma_b:
         store = min(4 * bm * bk, 8192 * warps)
     count = tma_a + tma_b if sliced or cast_a else int(tma_a or tma_b)

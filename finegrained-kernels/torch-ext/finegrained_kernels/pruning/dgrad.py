@@ -585,7 +585,21 @@ def dgrad_mma_smem(c, args):
             )
             if major == 9:
                 wgmma = dgrad_wgmma(c)
-                if meta.get("K_SLICES", 1) > 1 or args["SWIZZLED_SCALES"] or integer and not direct_int:
+                if args["SWIZZLED_SCALES"] or integer and not direct_int:
+                    return None
+                if meta.get("K_SLICES", 1) > 1:
+                    if (
+                        "STORE" not in args and a.dtype == args["C"].dtype == torch.bfloat16 and symmetric
+                        and vectorizable_rows(a, alignment=32) and vectorizable_rows(b, alignment=32)
+                        and args["SCALE_ROW_DIV"] == 1
+                        and (
+                            integer == 8 and args["SCALE_GROUP_K"] == 128 and args["Bs"].dtype == torch.bfloat16
+                            or not integer and args["WEIGHT_VALUES_PER_BYTE"] == 1
+                            and args["Bs"].dtype == torch.float32 and args["SCALE_GROUP_K"] == 32
+                            and args["Bs"].stride()[-2:] == (0, 0)
+                        )
+                    ):
+                        return quantized_dgrad_smem(c, args, False)
                     return None
                 if meta.get("SWAP_AB"):
                     fp8_affine = (
