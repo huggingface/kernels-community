@@ -993,9 +993,18 @@ def test_sm12x_dgrad_integer_warp_specialized_shared_matches_compiled_limit(cuda
     _assert_quantized_dgrad_shared(cuda_arch, "int8", offset, layout, warp_specialized=True)
 
 
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch,weights", ((80, "int4"), (89, "int4"), (90, "mxfp8"), (120, "fp8_128x128")))
+@pytest.mark.parametrize("layout", ("dense", "scattered"))
+@pytest.mark.parametrize("pad_operands", ("A", "B", "AB"))
+def test_dgrad_quantized_row_padding_shared_matches_compiled_limit(cuda_arch, weights, layout, pad_operands):
+    _assert_quantized_dgrad_shared(cuda_arch, weights, False, layout, pad_operands=pad_operands)
+
+
 def _assert_quantized_dgrad_shared(
     cuda_arch, weights, offset, layout, *,
     zero_group=None, zero_dtype=torch.int32, act_order=False, round_to_fp8=False, warp_specialized=False,
+    pad_operands="",
 ):
     n, k = 1024, 2048
     experts = 1 if layout == "dense" else 4
@@ -1014,6 +1023,11 @@ def _assert_quantized_dgrad_shared(
         group_k, row_div = k // scales.shape[-1], 1
     else:
         weight, scales, group_k, row_div = backward._dgrad_operands(weight, scales)
+    if "A" in pad_operands:
+        dy = dy.new_empty((dy.shape[0], n + 16 // dy.element_size()))[:, :n]
+    if "B" in pad_operands:
+        width = weight.shape[-1]
+        weight = weight.new_empty((*weight.shape[:-1], width + 16 // weight.element_size()))[..., :width]
     if layout == "dense":
         kernel = backward.dgrad_matmul_2d_kernel
         launch = capture_launch(
@@ -1040,7 +1054,10 @@ def _assert_quantized_dgrad_shared(
         )
     ]
     mma_path = dgrad.dgrad_wgmma if cuda_arch == 90 else dgrad.dgrad_tcgen05
-    assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs, mma_path=mma_path)
+    assert_compiled_shared_limit(
+        kernel, launch, dgrad.dgrad_mma_smem, configs=configs,
+        mma_path=lambda c: (mma_path(c), c.kwargs.get("K_SLICES", 1)) if pad_operands else mma_path(c),
+    )
 
 
 @requires_triton_38

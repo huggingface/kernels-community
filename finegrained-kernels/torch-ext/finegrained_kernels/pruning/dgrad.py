@@ -496,15 +496,27 @@ def _hopper_narrow_warp_mma_smem(c, args):
     return max(_aligned_buffers(live, *queues), store)
 
 
+def _vectorizable_rows(tensor):
+    return (
+        tensor.stride(-1) == 1 and tensor.data_ptr() % 16 == 0
+        and all(stride > 0 and stride * tensor.element_size() % 16 == 0 for stride in tensor.stride()[:-1])
+    )
+
+
 def dgrad_mma_smem(c, args):
     """Shared allocation of the dense and grouped dgrad loops."""
     a, b = args["A"], args["B"]
-    if not is_triton_greater_or_equal("3.8") or a.dtype not in (torch.bfloat16, torch.float16) or not a.is_contiguous():
+    if not is_triton_greater_or_equal("3.8") or a.dtype not in (torch.bfloat16, torch.float16):
         raise UnsupportedSharedMemoryTarget
     major, minor = torch.cuda.get_device_capability() if is_nvidia() else (0, 0)
     if args["Bs"] is not None:
+        # On warp MMA and WGMMA, aligned row padding preserves the operand copy layout.
+        padded_rows = major in (8, 9, 12)
+        if not (a.is_contiguous() or padded_rows and _vectorizable_rows(a)):
+            raise UnsupportedSharedMemoryTarget
+        weight_row_major = b.is_contiguous() or padded_rows and _vectorizable_rows(b)
         integer = args["INT_BITS"]
-        if major == 8 and (integer or minor == 9) and b.is_contiguous():
+        if major == 8 and (integer or minor == 9) and weight_row_major:
             meta = c.kwargs
             if meta.get("WARP_SPEC") or meta.get("SWAP_AB"):
                 return None
@@ -519,7 +531,7 @@ def dgrad_mma_smem(c, args):
                 if args.get("BsGlobal") is not None and minor != 9:
                     return None
             return dgrad_mma_v2_quantized_smem(c, args)
-        if major in (9, 12) and b.is_contiguous():
+        if major in (9, 12) and weight_row_major:
             meta = c.kwargs
             zeros = args.get("Bz")
             symmetric = zeros is None and args.get("Perm") is None and args.get("BsGlobal") is None
@@ -582,7 +594,7 @@ def dgrad_mma_smem(c, args):
                 if args.get("Bz") is not None or args.get("Perm") is not None:
                     return None
         return quantized_dgrad_smem(c, args, tcgen)
-    if b.dtype not in (torch.bfloat16, torch.float16):
+    if b.dtype not in (torch.bfloat16, torch.float16) or not a.is_contiguous():
         raise UnsupportedSharedMemoryTarget
     hopper = major == 9
     if hopper and b.is_contiguous():

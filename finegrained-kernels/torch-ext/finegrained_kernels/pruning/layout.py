@@ -182,6 +182,21 @@ def mma_v2_output_scratch(
     return _exchange_bytes(rows * cols, width, source, destination, matrix_store)
 
 
+@lru_cache(maxsize=256)
+def mma_v2_sliced_a_scratch(reduction, slices, warps):
+    """BF16 activation exchange from scalar loads to a sliced 16-row MMA v2 tile."""
+    source = _blocked_layout((16, reduction), warps, vector=1)
+    slice_width = reduction // slices
+    slice_warps = min(warps, slices)
+    warp_bases = (0,) * ((warps // slice_warps).bit_length() - 1)
+    warp_bases += _axis_bits(slice_width, slice_width * slice_warps)
+    # The lane coordinates cover eight activation rows and both pairs of K columns.
+    lanes = (4, 8, reduction, 2 * reduction, 4 * reduction)
+    registers = (1, 2, 8 * reduction)
+    registers += tuple(bit for bit in _axis_bits(16, reduction) if bit not in warp_bases)
+    return _exchange_bytes(16 * reduction, 2, source, (registers, lanes, warp_bases), True)
+
+
 @lru_cache(maxsize=2048)
 def mma_v2_fp8_weight_scratch(bm, rows, bk, warps, vector):
     """Exchange from an emulated descriptor's blocked FP8 weight to MMA v2."""

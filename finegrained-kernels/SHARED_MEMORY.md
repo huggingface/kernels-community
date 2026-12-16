@@ -108,6 +108,12 @@ register repetitions the CUDA shared-memory swizzle can reuse. Its result depend
 shared-memory instructions. Check both the layout annotations and the allocation bytes when Triton changes
 either. [Triton swizzle implementation](https://github.com/triton-lang/triton/blob/v3.9.0/lib/Tools/GenericSwizzling.cpp)
 
+Check the row stride separately from the base address. In SM12x dgrad, a pointer activation with a
+16-byte-aligned row stride can still use scalar loads if the stride is indivisible by 32 bytes. For the
+sliced reduction, the activation exchange converts from a scalar blocked layout to an MMA layout whose
+warp bits select reduction slices. `mma_v2_sliced_a_scratch` builds those two layouts and uses the same
+swizzle calculation as the indexed output exchange.
+
 For concurrent warp partitions, check whether the allocator initially overlays their scratch slots.
 Hopper's WGMMA specialization can place two consumer exchanges at the same initial offset, then move
 the second exchange and any conflicting rings. The final extent follows from the ring and exchange

@@ -4,7 +4,7 @@ import torch
 import triton
 
 from ..compat import is_triton_greater_or_equal
-from .layout import mma_v2_output_scratch, wgmma_output_scratch
+from .layout import mma_v2_output_scratch, mma_v2_sliced_a_scratch, wgmma_output_scratch
 from .shared import (
     mma_v2_store_smem,
     persistent_store_smem,
@@ -17,6 +17,15 @@ from .shared import (
 )
 
 
+def _scalar_activation_rows(a):
+    # A 16-byte stride without 32-byte alignment uses the scalar activation layout.
+    return a.stride(-2) * a.element_size() % 32 != 0
+
+
+def _synchronous_dgrad_rows(a, descriptor):
+    return a.data_ptr() % 16 != 0 or not descriptor and _scalar_activation_rows(a)
+
+
 def dgrad_mma_v2_quantized_smem(c, args):
     """Decoded-weight exchange and store for SM8x with emulated descriptors."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
@@ -24,7 +33,7 @@ def dgrad_mma_v2_quantized_smem(c, args):
     values = bn * bk
     activation = 2 * bm * bn
     descriptor_a, descriptor_b = tma_operands(c)
-    if not descriptor_a and args["A"].data_ptr() % 16 == 0 and activation >= 128 * warps:
+    if not descriptor_a and not _synchronous_dgrad_rows(args["A"], descriptor_a) and activation >= 128 * warps:
         activation *= sets
     bits = args["INT_BITS"]
     decoded = 2 * values
@@ -401,7 +410,7 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     fp4 = not integer and args["WEIGHT_VALUES_PER_BYTE"] > 1
     fp32_scales = not integer and args["Bs"].dtype == torch.float32
     cast = not integer and args["A"].dtype == torch.float16
-    offset = args["A"].data_ptr() % 16 != 0
+    offset = _synchronous_dgrad_rows(args["A"], tma_a)
     newer = is_triton_greater_or_equal("3.9")
     split = meta.get("SPLIT_K", 1) > 1
     group = args["SCALE_GROUP_K"]
@@ -483,7 +492,7 @@ def sm12_quantized_mma_smem(c, args):
     sets = stages - 1
     tma_a, tma_b = tma_operands(c)
     specialized = c.kwargs.get("WARP_SPEC") and (tma_a or tma_b)
-    offset = args["A"].data_ptr() % 16 != 0
+    offset = _synchronous_dgrad_rows(args["A"], tma_a)
     integer = args["INT_BITS"]
     cast = not integer and args["A"].dtype == torch.float16
     newer = is_triton_greater_or_equal("3.9")
@@ -573,7 +582,7 @@ def quantized_dgrad_smem(c, args, tcgen):
     block_exponents = exponent_scales and group > 32
     mx_exponents = exponent_scales and group == 32
     cast_a = not integer and args["A"].dtype == torch.float16
-    offset_a = args["A"].data_ptr() % 16 != 0
+    offset_a = _synchronous_dgrad_rows(args["A"], tma_a)
     rounded = integer == 4 and args.get("BsGlobal") is not None
     a_tile, b_values = 2 * bm * bn, bn * bk
     b_width = integer or (4 if fp4 else 8)
@@ -670,9 +679,12 @@ def quantized_dgrad_smem(c, args, tcgen):
         activation_sets = 0  # The synchronous FP16 cast reuses the weight exchange.
     activation = activation_sets * a_tile
     if offset_a and sliced and tma_b and not (fp4 or integer):
-        # The synchronous activation on SM12x crosses through one warp panel.
-        exchange_rows = min(bn, max(64, 16 * warps)) if sm12x else bn // m["K_SLICES"]
-        activation = min(max(1024, 2 * bm * exchange_rows), 1024 * warps)
+        if sm12x and _scalar_activation_rows(args["A"]):
+            activation = mma_v2_sliced_a_scratch(bn, m["K_SLICES"], warps)
+        else:
+            # A base-pointer offset with vector-aligned rows converts a warp panel.
+            exchange_rows = min(bn, max(64, 16 * warps)) if sm12x else bn // m["K_SLICES"]
+            activation = min(max(1024, 2 * bm * exchange_rows), 1024 * warps)
 
     # Affine exponent loads exchange one scale tile unless their source
     # layout packs two decoded scale slices for the tcgen operand.
