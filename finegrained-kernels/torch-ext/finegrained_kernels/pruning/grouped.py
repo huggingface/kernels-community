@@ -932,6 +932,18 @@ def mxfp4_operand_warps_pruner():
     return config_filter(ok, when=when)
 
 
+def mx_grouped_wgmma_register_pruner():
+    def ok(c, args):
+        m = c.kwargs
+        if c.num_warps != 16 or m["COMPUTE_MODE"] != "dot_scaled" or m.get("SWAP_AB"):
+            return True
+        bm, rows = m["BLOCK_SIZE_M"], weight_rows(args, m["BLOCK_SIZE_N"])
+        # H100, Triton 3.8/3.9: ptxas needs at least 158 registers for the 128x512 tile with a 128-register limit.
+        return bm < 64 or bm * rows < 128 * 32 * c.num_warps
+
+    return config_filter(ok, when=lambda args: is_sm90() and is_triton_greater_or_equal("3.8"))
+
+
 def dgrad_grouped_warps_pruner():
     """Prune grouped dgrad configurations with known compile or numerical failures."""
     legacy_miscompile = not is_triton_greater_or_equal("3.7")
@@ -1351,14 +1363,60 @@ def _mx_grouped_fp4_dot_smem(c, args, bm, rows, bk):
     return max(loop, _mx_grouped_dot_store_smem(c, args, bm))
 
 
-def mx_grouped_smem(c, args) -> int | None:
-    """Operand and scale rings, compiler conversions, and barriers for grouped MX."""
-    if not is_sm10x():
+def _hopper_mx_grouped_smem(c, args, bm, rows, bk):
+    """Packed MX operands and one decoded BF16 weight tile for WGMMA."""
+    m = c.kwargs
+    a, b, a_scales, b_scales = (args[name] for name in ("A", "B", "As", "Bs"))
+    fp4 = b.dtype == torch.uint8
+    warps = c.num_warps
+    if not (
+        is_triton_greater_or_equal("3.8") and bm >= 64 and warps >= 4
+        and a.dtype == b.dtype and (fp4 or b.dtype == FP8_DTYPE)
+        and all(vectorizable_rows(t, alignment=32) for t in (a, b))
+        and all(t is not None and t.dtype == torch.uint8 and vectorizable_rows(t) for t in (a_scales, b_scales))
+        and args["SCALE_GROUP_K"] == MX_SCALE_GROUP_K and args["K"] % bk == 0
+        and args["N"] % m["BLOCK_SIZE_N"] == 0
+        and all(args.get(name) is None or args[name].dtype == torch.int32 for name in ("GatherIdx", "ScatterIdx"))
+        and args.get("PreAct") is None and not args.get("SWIZZLED_SCALES") and not args.get("SWIZZLED_OUT")
+        and (args.get("OUTPUT_FORMAT") in ("mxfp4", "mxfp8") or args["C"].dtype == torch.bfloat16)
+        and m["COMPUTE_MODE"] == "dot_scaled" and not m.get("WARP_SPEC") and not m.get("SWAP_AB")
+    ):
         return None
 
+    sets, groups = c.num_stages - 1, bk // MX_SCALE_GROUP_K
+    tma_a, tma_b = tma_operands(c)
+    tile_a, tile_b = bm * k_bytes(a, bk), rows * k_bytes(b, bk)
+    values = tile_a * (tma_a or tile_a >= 128 * warps) + tile_b * (tma_b or tile_b >= 128 * warps)
+    scales = 0
+    if groups >= 4:
+        # The packed dot broadcasts short scale panels. At BM=64, W=16
+        # and four groups, the activation instead reads its scales synchronously.
+        broadcast_a = fp4 and bm * groups <= 16 * warps and (groups, bm, warps) != (4, 64, 16)
+        broadcast_b = fp4 and rows * groups <= 16 * warps
+        if broadcast_a or affine_scales_stream(a_scales, bm, groups, warps):
+            scales += bm * groups
+        if broadcast_b or affine_scales_stream(b_scales, rows, groups, warps):
+            scales += rows * groups
+
+    # Triton 3.9 merges the MXFP8 TMA ready queues. The packed FP4
+    # copies retain separate queues through the unpacking pipeline.
+    merged = not fp4 and is_triton_greater_or_equal("3.9")
+    queues = int(tma_a or tma_b) if merged else tma_a + tma_b
+    # The gated and requantized stores reuse the mainloop's allocation.
+    return shared_memory_end(sets * (values + scales) + 2 * rows * bk, (8 * sets,) * queues)
+
+
+def mx_grouped_smem(c, args) -> int | None:
+    """Operand and scale rings, compiler conversions, and barriers for grouped MX."""
+    hopper = is_sm90()
+    if not (hopper or is_sm10x()):
+        return None
     k = c.kwargs
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
     bm, bk, stages, warps = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
+    if hopper:
+        return _hopper_mx_grouped_smem(c, args, bm, rows, bk)
+
     per_set = bm * k_bytes(args["A"], bk) + rows * k_bytes(args["B"], bk)
 
     if k.get("COMPUTE_MODE") != "dot_scaled":

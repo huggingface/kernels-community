@@ -353,6 +353,38 @@ def test_hopper_dense_mx_warpgroup_shared_matches_compiled_limit(cuda_arch, weig
     )
 
 
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))
+@pytest.mark.parametrize(("gate", "requant"), ((False, False), (True, False), (True, True)))
+@pytest.mark.parametrize("gathered", (False, True))
+def test_hopper_grouped_mx_warpgroup_shared_matches_compiled_limit(cuda_arch, weights, gate, requant, gathered):
+    problem = Problem(
+        weights=weights, activation_format=weights, gate=gate, bias=gate, quantize_output=requant,
+        N=1024, K=2048, S=128,
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    if gathered:
+        launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    else:
+        expert_start, gather, _ = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+        launch = capture_launch(
+            kernel, finegrained_kernels.matmul_grouped, a.index_select(0, gather.long()), b, None, scales,
+            expert_start=expert_start, gate=gate, activation_format=weights, quantize_output=requant,
+        )
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["COMPUTE_MODE"] == "dot_scaled" and c.kwargs["BLOCK_SIZE_M"] >= 64
+        and c.num_warps >= 4 and not c.kwargs.get("WARP_SPEC")
+    ]
+    assert_compiled_shared_limit(
+        kernel, launch, internals.pruning.grouped.mx_grouped_smem, configs=configs,
+        mma_path=lambda c: (c.num_warps, c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_K"]),
+    )
+
+
 @pytest.mark.slow
 @requires_triton_38
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))

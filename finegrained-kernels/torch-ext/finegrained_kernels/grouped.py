@@ -171,6 +171,7 @@ from .pruning.grouped import (
     mx_grouped_configs,
     mx_grouped_smem,
     mx_grouped_tmem,
+    mx_grouped_wgmma_register_pruner,
     mx_weight_only_grouped_configs,
     mx_weight_only_grouped_smem,
     mx_weight_only_grouped_tmem,
@@ -938,6 +939,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
         "early_config_prune": compose_pruners(
             tile_order_pruner(),
             mxfp4_operand_warps_pruner(),
+            mx_grouped_wgmma_register_pruner(),
             swizzled_out_bm_pruner(),
             packed_schedule_scope_pruner(),
             mx_config_pruner("K", "N"),
