@@ -29,6 +29,7 @@ from test_ops import (
     _routed,
     block_fp8_weight_only_matmul_grouped_kernel,
     int_weight_only_matmul_2d_kernel,
+    swizzle_mx_scales,
 )
 from utils import WEIGHTS, finegrained_kernels, internals
 
@@ -835,6 +836,706 @@ def test_batched_scalar_shared_matches_compiled_kernel(weights):
     for config in configs:
         compiled = allocate_config(kernel, config, launch)
         assert model(config, launch) == compiled.shared, str(config)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (80, 89, 90, 100, 120, sm121))
+@pytest.mark.parametrize(
+    "layout,offset,output_dtype",
+    (
+        ("dense", "", None), ("sorted", "", None), ("scattered", "", None), ("accumulate", "", None),
+        ("dense", "A", None), ("sorted", "A", None), ("scattered", "B", None),
+        ("dense", "", torch.float32), ("dense", "A", torch.float32),
+    ),
+)
+@pytest.mark.parametrize("cast", ("none", "activation", "weight", "both"))
+def test_full_precision_dgrad_matches_compiled_memory(layout, offset, output_dtype, cast, cuda_arch):
+    _assert_full_precision_dgrad_shared(layout, offset, output_dtype, cast, cuda_arch)
+
+
+def _pad_operand_rows(tensor, padding_bytes):
+    cols = tensor.shape[-1]
+    padded_cols = cols + padding_bytes // tensor.element_size()
+    return tensor.new_empty((*tensor.shape[:-1], padded_cols))[..., :cols]
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("layout", ("dense", "scattered"))
+@pytest.mark.parametrize("pad_operands", ("A", "B", "AB"))
+def test_hopper_full_precision_dgrad_row_padding(layout, pad_operands, cuda_arch):
+    _assert_full_precision_dgrad_shared(layout, "", None, "both", cuda_arch, pad_operands=pad_operands)
+
+
+def _assert_full_precision_dgrad_shared(layout, offset, output_dtype, cast, cuda_arch, *, pad_operands=""):
+    n = k = 1024
+    grouped = layout != "dense"
+    backward = internals.backward
+    dgrad = internals.pruning.dgrad
+    dy_dtype = torch.float16 if cast in ("activation", "both") else torch.bfloat16
+    weight_dtype = torch.float16 if cast in ("weight", "both") else torch.bfloat16
+    wide_activation = cuda_arch == 90 and offset == "A" and cast in ("activation", "both")
+    tokens = 256 if grouped else 64 if wide_activation else 16
+    dy = torch.zeros((tokens, n), dtype=dy_dtype)
+    weight = torch.zeros((4, n, k) if grouped else (n, k), dtype=weight_dtype)
+    if offset == "A":
+        dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
+    if offset == "B":
+        weight = weight.new_empty(weight.numel() + 1)[1:].view_as(weight)
+    if "A" in pad_operands:
+        dy = _pad_operand_rows(dy, 32)
+    if "B" in pad_operands:
+        weight = _pad_operand_rows(weight, 32)
+    if grouped:
+        expert_start = torch.arange(5, dtype=torch.int32) * 64
+        order = torch.arange(dy.shape[0], dtype=torch.int32)
+        indices = {}
+        if layout == "scattered":
+            indices = {"gather_idx": order, "scatter_idx": order}
+        elif layout == "accumulate":
+            indices = {"gather_idx": order // 2, "routed_idx": order, "num_input_rows": dy.shape[0] // 2}
+        kernel = backward.dgrad_matmul_grouped_kernel
+        launch = capture_launch(kernel, backward.dgrad_matmul_grouped, dy, weight, None, expert_start, 32, 1, **indices)
+    else:
+        kernel = backward.dgrad_matmul_2d_kernel
+        launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, weight, None, 32, 1, output_dtype=output_dtype)
+    limit = shared.sm_shared_memory_limit()
+    with patch.object(shared, "TMEM_COLUMNS", float("inf")):
+        configs = configs_without_shared_memory_pruning(kernel, launch)
+    kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
+    if cuda_arch == 90:
+        narrow_subtiles = [
+            c for c in configs if c.kwargs.get("N_SUBTILES", 1) > 1
+            and c.kwargs["BLOCK_SIZE_M"] < 64 and c.kwargs.get("WARP_SPEC") and not c.kwargs.get("SWAP_AB")
+        ]
+        assert all(dgrad.dgrad_mma_smem(c, launch) is not None for c in narrow_subtiles)
+        configs = [config for config in configs if dgrad.dgrad_mma_smem(config, launch) is not None]
+    assert configs
+    mma_path = dgrad.dgrad_wgmma if cuda_arch == 90 else dgrad.dgrad_tcgen05
+    witnesses = list(allocation_cases(configs, launch, dgrad.dgrad_mma_smem, limit, mma_path=mma_path))
+    if wide_activation:
+        # A wide WGMMA tile exchanges the FP16 activation in a single panel.
+        witnesses.extend(
+            c for c in configs if c.num_warps == 16 and c.num_stages == 6 and shared.tma_operands(c)[1]
+            and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (128, 256, 64)
+        )
+    if cuda_arch == 90 and offset == "A" and not grouped and not wide_activation:
+        witnesses.extend(
+            c for c in configs if c.kwargs.get("SWAP_AB") and c.num_warps == 2 and c.num_stages == 2
+            and shared.tma_operands(c) == (False, False)
+            and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (16, 32, 64)
+        )
+    for config in witnesses:
+        actual = allocate_config(kernel, config, launch)
+        predicted = (dgrad.dgrad_mma_smem(config, launch), dgrad.dgrad_mma_tmem(config, launch))
+        assert predicted == (actual.shared, actual.tmem), (str(config), predicted, actual[:2])
+        assert (repr(config) in kept) == (actual.shared <= limit and actual.tmem <= shared.TMEM_COLUMNS), str(config)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+@pytest.mark.parametrize(
+    "weights,swizzled,use_global_scale",
+    tuple(
+        (weights, False, False)
+        for weights in (
+            "fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4", "int2", "int4", "int8",
+        )
+    ) + (("mxfp4", True, False), ("mxfp8", True, False), ("nvfp4", True, False), ("nvfp4", False, True)),
+)
+def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled, use_global_scale):
+    backward = internals.backward
+    n = k = 1024
+    grouped = layout != "dense"
+    experts = 4 if grouped else 1
+    w, scales, global_scale = WEIGHTS[weights]["make"](n, k, experts)
+    global_scale = global_scale if use_global_scale else None
+    bits = int(weights.removeprefix("int")) if weights.startswith("int") else 0
+    if swizzled:
+        scales = swizzle_mx_scales(scales)
+    if bits:
+        group, row_div = k // scales.shape[-1], 1
+    else:
+        w, scales, group, row_div = backward._dgrad_operands(w, scales)
+    dy = torch.zeros((256 if grouped else 16, n), dtype=torch.bfloat16)
+    if grouped:
+        start = torch.arange(experts + 1, dtype=torch.int32) * 64
+        kernel = backward.dgrad_matmul_grouped_kernel
+        # The wrapper swaps the forward's maps. The dgrad A descriptor gathers rows.
+        order = torch.arange(dy.shape[0], dtype=torch.int32) if layout == "scattered" else None
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_grouped, dy, w, scales, start, group, row_div, int_bits=bits,
+            gather_idx=order, scatter_idx=order, w_global_scale=global_scale,
+        )
+    else:
+        kernel = backward.dgrad_matmul_2d_kernel
+        scales = scales if swizzled else scales[0]
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_2d, dy, w[0], scales, group, row_div, int_bits=bits,
+            w_global_scale=global_scale.flatten()[0] if global_scale is not None else None,
+        )
+    with patch.object(shared, "sm_shared_memory_limit", return_value=float("inf")):
+        kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
+        with patch.object(shared, "TMEM_COLUMNS", float("inf")):
+            configs = configs_without_shared_memory_pruning(kernel, launch)
+    dgrad = internals.pruning.dgrad
+    sample = [
+        c for c in configs if c.num_stages == 2 and c.num_warps == 4 and c.kwargs.get("GROUP_SIZE_M") in (None, 1)
+        and c.kwargs["BLOCK_SIZE_M"] in (64, 128) and c.kwargs["BLOCK_SIZE_N"] == 128
+        and c.kwargs["BLOCK_SIZE_K"] in (64, 512)
+        and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+    ]
+    assert sample
+    for config in sample:
+        actual = allocate_config(kernel, config, launch).tmem
+        assert dgrad.dgrad_mma_tmem(config, launch) == actual, str(config)
+        assert (repr(config) in kept) == (actual <= shared.TMEM_COLUMNS), str(config)
+
+    limit = shared.sm_shared_memory_limit()
+    fits = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
+    modeled = [c for c in configs if dgrad.dgrad_mma_smem(c, launch) is not None]
+    selected = list(allocation_cases(modeled, launch, dgrad.dgrad_mma_smem, limit, mma_path=dgrad.dgrad_tcgen05))
+    assert selected
+    if weights in ("fp8_tensor", "fp8_128x128"):
+        descriptor_subtiles = [
+            c for c in configs if c.kwargs.get("N_SUBTILES", 1) == 2
+            and dgrad.dgrad_tcgen05(c) and shared.tma_operands(c)[1]
+        ]
+        assert {shared.tma_operands(c) for c in descriptor_subtiles} == {(True, True), (False, True)}
+        modeled_ids = {id(c) for c in modeled}
+        assert all(id(c) in modeled_ids for c in descriptor_subtiles)
+        # This interior tile fits memory but the older pipeline needs 36 warps.
+        if layout != "scattered":
+            wide_worker = any(
+                shared.tma_operands(c) == (False, True) and c.num_warps == 8 and c.num_stages == 2
+                and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (64, 128, 128)
+                for c in descriptor_subtiles
+            )
+            assert wide_worker == shared.is_triton_greater_or_equal("3.9")
+    if bits in (2, 4) or weights in ("mxfp4", "mxfp8", "nvfp4", "fp8_128x128_ue8m0") and not swizzled:
+        dual_descriptor = [
+            c for c in configs if c.kwargs.get("N_SUBTILES", 1) == 2
+            and dgrad.dgrad_tcgen05(c) and all(shared.tma_operands(c))
+        ]
+        assert dual_descriptor
+        assert all(dgrad.dgrad_mma_smem(c, launch) is not None for c in dual_descriptor)
+    if not grouped and weights == "mxfp8":
+        # A small sliced dot materializes the full exponent-layout conversion.
+        selected.extend(
+            c for c in modeled
+            if c.kwargs.get("K_SLICES") == 4 and c.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+            and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (16, 64, 64)
+            and c.num_warps == 4 and c.num_stages == 2
+        )
+    if weights in ("mxfp4", "nvfp4") and not grouped:
+        # Eight warps exchange a full narrow decoded subtile.
+        selected.extend(
+            c for c in modeled if c.kwargs.get("N_SUBTILES", 1) == 2
+            and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (64, 32, 64)
+            and c.num_warps == 8 and c.num_stages == 2
+        )
+    if grouped and weights == "mxfp8" and not swizzled:
+        # The FP32 store can outlive the activation-descriptor pipeline.
+        selected.extend(
+            c for c in modeled if c.kwargs["WARP_SPEC"] and shared.tma_operands(c) == (True, False)
+            and (c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (128, 32, 512)
+            and c.num_warps == 4 and c.num_stages == 2
+        )
+    for config in selected:
+        actual = allocate_config(kernel, config, launch)
+        predicted = (dgrad.dgrad_mma_smem(config, launch), dgrad.dgrad_mma_tmem(config, launch))
+        assert predicted == (actual.shared, actual.tmem), (str(config), predicted, actual[:2])
+        assert (repr(config) in fits) == (actual.shared <= limit and actual.tmem <= shared.TMEM_COLUMNS), str(config)
+
+
+@requires_triton_38
+@pytest.mark.parametrize(
+    "cuda_arch,weights,offset,zero_group,act_order",
+    tuple((arch, weights, False, None, False) for arch in (80, 89) for weights in ("int2", "int4", "int8"))
+    + tuple((80, "mxfp4", offset, None, False) for offset in (False, True))
+    + tuple((89, weights, False, None, False) for weights in (
+        "fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4",
+    ))
+    + tuple(
+        (90, weights, offset, None, False)
+        for weights in (
+            "fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4", "mxfp8", "fp8_128x128_ue8m0", "int2", "int4", "int8",
+        )
+        for offset in (False, True)
+    )
+    + tuple(
+        pytest.param(arch, weights, offset, None, False, marks=requires_triton_39 if arch == 121 else ())
+        for arch in (120, 121)
+        for weights in (
+            "fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4", "mxfp8", "fp8_128x128_ue8m0", "int2", "int4", "int8",
+        )
+        for offset in (False, True)
+    )
+    + tuple(
+        pytest.param(arch, weights, offset, group, act_order, marks=requires_triton_39 if arch == 121 else ())
+        for arch in (90, 120, 121)
+        for weights in ("int2", "int4", "int8")
+        for offset, group, act_order in ((False, 32, False), (True, 128, False), (False, None, True), (True, 32, True))
+    ),
+)
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(
+    cuda_arch, weights, offset, zero_group, act_order, layout,
+):
+    _assert_quantized_dgrad_shared(cuda_arch, weights, offset, layout, zero_group=zero_group, act_order=act_order)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (80, 89))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+@pytest.mark.parametrize("offset", (False, True))
+def test_mxfp4_dgrad_bf16_shared_matches_compiled_limit(cuda_arch, layout, offset):
+    _assert_quantized_dgrad_shared(cuda_arch, "mxfp4", offset, layout, input_dtype=torch.bfloat16)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90, 120, sm121))
+@pytest.mark.parametrize("weights,zero_dtype", (("int2", torch.uint8), ("int4", torch.uint8), ("int4", None)))
+@pytest.mark.parametrize("layout", ("dense", "scattered"))
+def test_dgrad_integer_dequantization_shared_matches_compiled_limit(cuda_arch, weights, zero_dtype, layout):
+    _assert_quantized_dgrad_shared(
+        cuda_arch, weights, False, layout, zero_group=128 if zero_dtype else None,
+        zero_dtype=zero_dtype, round_to_fp8=zero_dtype is None,
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize(
+    "cuda_arch,weights,zero_dtype,act_order",
+    (
+        (80, "int2", torch.uint8, False),
+        (80, "int4", torch.int32, True),
+        (89, "int2", torch.uint8, False),
+        (89, "int8", torch.int32, True),
+        (89, "int4", None, False),
+    ),
+)
+@pytest.mark.parametrize("layout", ("dense", "scattered"))
+def test_sm8x_dgrad_integer_qparams_shared_matches_compiled_limit(cuda_arch, weights, zero_dtype, act_order, layout):
+    _assert_quantized_dgrad_shared(
+        cuda_arch, weights, False, layout, zero_group=128 if zero_dtype is not None else None,
+        zero_dtype=zero_dtype, act_order=act_order, round_to_fp8=zero_dtype is None,
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (120, sm121))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+@pytest.mark.parametrize("offset", (False, True))
+def test_sm12x_dgrad_integer_warp_specialized_shared_matches_compiled_limit(cuda_arch, layout, offset):
+    _assert_quantized_dgrad_shared(cuda_arch, "int8", offset, layout, warp_specialized=True)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("weights", ("int4", "mxfp4", "nvfp4", "mxfp8", "fp8_128x128", "fp8_128x128_ue8m0"))
+@pytest.mark.parametrize("layout", ("dense", "scattered"))
+def test_hopper_quantized_warp_specialized_shared_matches_compiled_limit(cuda_arch, weights, layout):
+    _assert_quantized_dgrad_shared(cuda_arch, weights, False, layout, warp_specialized=True)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("weights", ("fp8_tensor", "int8"))
+def test_hopper_quantized_sliced_shared_matches_compiled_limit(cuda_arch, weights):
+    n, k = 1024, 2048
+    backward = internals.backward
+    kernel = backward.dgrad_matmul_2d_kernel
+    weight, scales, _ = WEIGHTS[weights]["make"](n, k, 1)
+    if weights == "int8":
+        bits, group, row_div = 8, k // scales.shape[-1], 1
+    else:
+        bits = 0
+        weight, scales, group, row_div = backward._dgrad_operands(weight, scales)
+    dy = torch.zeros((16, n), dtype=torch.bfloat16)
+    launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, weight[0], scales[0], group, row_div, int_bits=bits)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs.get("K_SLICES", 1) > 1
+    ]
+    assert_compiled_shared_limit(
+        kernel, launch, internals.pruning.dgrad.dgrad_mma_smem, configs=configs,
+        mma_path=lambda c: (c.num_warps, c.kwargs["K_SLICES"]),
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("weights", ("fp8_tensor", "int4", "mxfp4"))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+def test_hopper_quantized_two_subtile_shared_matches_compiled_limit(cuda_arch, weights, layout):
+    _assert_quantized_dgrad_shared(
+        cuda_arch, weights, False, layout,
+        warp_specialized=True, input_dtype=torch.bfloat16, subtiles=2,
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (100,))
+@pytest.mark.parametrize("weights", ("int2", "int4", "int8", "fp8_tensor", "mxfp4"))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+def test_sm10x_quantized_warp_mma_shared_matches_compiled_limit(cuda_arch, weights, layout):
+    _assert_quantized_dgrad_shared(
+        cuda_arch, weights, False, layout, warp_specialized=True, input_dtype=torch.bfloat16,
+    )
+
+
+@requires_triton_39
+@pytest.mark.parametrize("cuda_arch", (100,))
+@pytest.mark.parametrize("weights", ("int2", "int4", "int8"))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+def test_sm10x_integer_tcgen05_activation_descriptor_shared(cuda_arch, weights, layout):
+    _assert_quantized_dgrad_shared(
+        cuda_arch, weights, False, layout, warp_specialized=True, tcgen05=True, input_dtype=torch.bfloat16,
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize(
+    "weight,group",
+    (("int2", 128), ("int4", 32), ("int8", 128), ("fp8_tensor", None), ("mxfp8", None)),
+)
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+def test_hopper_quantized_warpgroup_shared_matches_compiled_limit(cuda_arch, weight, group, dtype):
+    n, k = 1024, 2048
+    quantization = {} if group is None else {"group": group}
+    w, scales, _ = WEIGHTS[weight]["make"](n, k, 1, **quantization)
+    backward = internals.backward
+    bits = int(weight.removeprefix("int")) if group is not None else 0
+    if bits:
+        row_div = 1
+    else:
+        w, scales, group, row_div = backward._dgrad_operands(w, scales)
+    kernel = backward.dgrad_matmul_2d_kernel
+    dy = torch.zeros((16, n), dtype=dtype)
+    launch = capture_launch(
+        kernel, backward.dgrad_matmul_2d, dy, w[0], scales[0], group, row_div,
+        int_bits=bits, output_dtype=torch.float32 if dtype == torch.float16 else torch.bfloat16,
+    )
+    configs = []
+    for c in configs_without_shared_memory_pruning(kernel, launch):
+        m = c.kwargs
+        if not (c.num_warps == 4 and all(shared.tma_operands(c)) and m["WARP_SPEC"]):
+            continue
+        if m["BLOCK_SIZE_M"] != 64 or m.get("N_SUBTILES", 1) != 1:
+            continue
+        bn, bk = m["BLOCK_SIZE_N"], m["BLOCK_SIZE_K"]
+        if bits and bk <= 128 and bn * max(1, bk // group) <= 64 or not bits and (bn, bk) == (32, 64):
+            configs.append(c)
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.dgrad.dgrad_mma_smem, configs=configs)
+    if group == 32 and bits:
+        boundary = next(c for c in configs if (c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) == (32, 64))
+        broken = internals.compat.clone_config(boundary, BLOCK_SIZE_K=128)
+        assert internals.pruning.grouped.dgrad_subtile_pruner()([boundary, broken], launch) == [boundary]
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch,weights", ((80, "int4"), (89, "int4"), (90, "mxfp8"), (120, "fp8_128x128")))
+@pytest.mark.parametrize("layout", ("dense", "scattered"))
+@pytest.mark.parametrize("pad_operands", ("A", "B", "AB"))
+def test_dgrad_quantized_row_padding_shared_matches_compiled_limit(cuda_arch, weights, layout, pad_operands):
+    _assert_quantized_dgrad_shared(cuda_arch, weights, False, layout, pad_operands=pad_operands)
+
+
+def _assert_quantized_dgrad_shared(
+    cuda_arch, weights, offset, layout, *,
+    zero_group=None, zero_dtype=torch.int32, act_order=False, round_to_fp8=False, warp_specialized=False,
+    pad_operands="", input_dtype=torch.float16, tcgen05=False, subtiles=None,
+):
+    n, k = 1024, 2048
+    experts = 1 if layout == "dense" else 4
+    scale_args = {} if zero_group is None else {"group": zero_group}
+    weight, scales, global_scale = WEIGHTS[weights]["make"](n, k, experts, **scale_args)
+    zeros = torch.zeros_like(scales, dtype=zero_dtype) if zero_group is not None else None
+    order_k = torch.arange(k, dtype=torch.int32).repeat(experts, 1) if act_order else None
+    if round_to_fp8:
+        global_scale = torch.ones(experts, dtype=torch.float32)
+    dy = torch.zeros((16 if layout == "dense" else 256, n), dtype=input_dtype)
+    if offset:
+        dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
+    backward = internals.backward
+    bits = int(weights.removeprefix("int")) if weights.startswith("int") else 0
+    if bits:
+        group_k, row_div = k // scales.shape[-1], 1
+    else:
+        weight, scales, group_k, row_div = backward._dgrad_operands(weight, scales)
+    if "A" in pad_operands:
+        dy = _pad_operand_rows(dy, 16)
+    if "B" in pad_operands:
+        weight = _pad_operand_rows(weight, 16)
+    if layout == "dense":
+        kernel = backward.dgrad_matmul_2d_kernel
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_2d, dy, weight[0], scales[0], group_k, row_div,
+            int_bits=bits, w_global_scale=global_scale, w_zero=None if zeros is None else zeros[0],
+            perm=None if order_k is None else order_k[0],
+        )
+    else:
+        order = torch.arange(dy.shape[0], dtype=torch.int32) if layout == "scattered" else None
+        starts = torch.arange(experts + 1, dtype=torch.int32) * 64
+        kernel = backward.dgrad_matmul_grouped_kernel
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_grouped, dy, weight, scales, starts, group_k, row_div,
+            int_bits=bits, gather_idx=order, scatter_idx=order, w_global_scale=global_scale, w_zero=zeros, perm=order_k,
+        )
+    dgrad = internals.pruning.dgrad
+    candidates = configs_without_shared_memory_pruning(kernel, launch)
+    if layout != "dense" and (cuda_arch == 90 or bits and cuda_arch in (80, 89)):
+        assert not any(c.num_warps == 4 and c.kwargs.get("WARP_SPEC") for c in candidates)
+    configs = [
+        c for c in candidates
+        if bool(c.kwargs.get("WARP_SPEC")) == warp_specialized
+        and (
+            subtiles is None and warp_specialized and cuda_arch == 100 and not tcgen05
+            or c.kwargs.get("N_SUBTILES", 1) == (subtiles or 1)
+        )
+        and (cuda_arch >= 90 or bits or weights == "mxfp4" or c.kwargs.get("SPLIT_K", 1) == 1)
+        and (not warp_specialized or cuda_arch != 90 or c.num_warps >= 8)
+        and (
+            cuda_arch >= 120 and weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4")
+            or not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1
+        )
+    ]
+    if tcgen05:
+        configs = [c for c in configs if dgrad.dgrad_tcgen05(c) and shared.tma_operands(c) == (True, False)]
+    elif warp_specialized and cuda_arch == 100:
+        configs = [
+            c for c in configs if not dgrad.dgrad_tcgen05(c)
+            and (c.kwargs.get("N_SUBTILES", 1) > 1 or any(shared.tma_operands(c)))
+        ]
+    if subtiles == 2 and cuda_arch == 90:
+        configs = [c for c in configs if not c.kwargs.get("PACKED_SCHEDULE")]
+    mma_path = dgrad.dgrad_wgmma if cuda_arch == 90 else dgrad.dgrad_tcgen05
+
+    def lowering(c):
+        if pad_operands:
+            return mma_path(c), c.kwargs.get("K_SLICES", 1)
+        if subtiles == 2:
+            bm, bn = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MN")
+            return mma_path(c), c.num_warps, shared.tma_operands(c)[0] or bm * bn >= 128 * c.num_warps
+        return mma_path(c)
+
+    assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs, mma_path=lowering)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (120, sm121))
+@pytest.mark.parametrize("weight", ("int2", "int4", "int8"))
+@pytest.mark.parametrize("sliced", (False, True))
+@pytest.mark.parametrize("offset", (False, True))
+@pytest.mark.parametrize("group,dtype", ((32, torch.float16), (128, torch.float32)))
+def test_sm12x_dgrad_integer_decode_shared_matches_compiled_limit(cuda_arch, weight, sliced, offset, group, dtype):
+    n, k = 1024, 2048
+    w, scales, _ = WEIGHTS[weight]["make"](n, k, 1, group=group)
+    dy = torch.zeros((16, n), dtype=torch.bfloat16 if group == 32 else torch.float16)
+    if offset:
+        dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
+    backward = internals.backward
+    kernel = backward.dgrad_matmul_2d_kernel
+    launch = capture_launch(
+        kernel, backward.dgrad_matmul_2d, dy, w[0], scales[0], k // scales.shape[-1], 1,
+        int_bits=int(weight.removeprefix("int")), output_dtype=dtype,
+    )
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs.get("WARP_SPEC")
+        and (c.kwargs.get("K_SLICES", 1) > 1 if sliced else c.kwargs.get("SWAP_AB"))
+    ]
+    assert_compiled_shared_limit(
+        kernel, launch, internals.pruning.dgrad.dgrad_mma_smem, configs=configs,
+        mma_path=lambda c: (c.kwargs.get("K_SLICES", 1), sliced and c.num_warps == 4),
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("offset", (False, True))
+@pytest.mark.parametrize("rows,group", ((8, 32), (16, 128)))
+@pytest.mark.parametrize("weight", ("int2", "int4", "int8"))
+@pytest.mark.parametrize("wgmma", (False, True))
+def test_hopper_swapped_integer_dgrad_shared_matches_compiled_limit(cuda_arch, offset, rows, group, weight, wgmma):
+    n, k = 1024, 2048
+    w, scales, _ = WEIGHTS[weight]["make"](n, k, 1, group=group)
+    dy = torch.zeros((rows, n), dtype=torch.float16 if offset else torch.bfloat16)
+    if offset:
+        dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
+    backward = internals.backward
+    kernel = backward.dgrad_matmul_2d_kernel
+    launch = capture_launch(
+        kernel, backward.dgrad_matmul_2d, dy, w[0], scales[0], group, 1,
+        int_bits=int(weight.removeprefix("int")), output_dtype=torch.float32 if offset else torch.bfloat16,
+    )
+    dgrad = internals.pruning.dgrad
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs.get("WARP_SPEC") and c.kwargs.get("SWAP_AB") and dgrad.dgrad_wgmma(c) == wgmma
+    ]
+    assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs, mma_path=dgrad.dgrad_wgmma)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("rows", (1, 2, 8, 16))
+def test_hopper_swapped_mxfp4_dgrad_shared_matches_compiled_limit(cuda_arch, rows):
+    n, k = 1024, 2048
+    backward = internals.backward
+    dgrad = internals.pruning.dgrad
+    kernel = backward.dgrad_matmul_2d_kernel
+    b, scales, _ = WEIGHTS["mxfp4"]["make"](n, k, 1)
+    b, scales, group, row_div = backward._dgrad_operands(b, scales)
+    dy = torch.zeros((rows, n), dtype=torch.bfloat16)
+    launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, b[0], scales[0], group, row_div)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs.get("SWAP_AB") and not c.kwargs.get("WARP_SPEC")
+    ]
+
+    def mma_path(c):
+        bm, bn = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MN")
+        return dgrad.dgrad_wgmma(c), c.num_warps, 2 * bm * bn >= 128 * c.num_warps
+
+    assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs, mma_path=mma_path)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("weight", ("fp8_tensor", "fp8_rowwise", "fp8_128x128"))
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+@pytest.mark.parametrize("rows,offset", ((1, False), (2, True), (8, False), (16, False), (16, True)))
+def test_hopper_swapped_affine_fp8_dgrad_shared_matches_compiled_limit(cuda_arch, weight, dtype, rows, offset):
+    n, k = 1024, 1536
+    w, scales, _ = WEIGHTS[weight]["make"](n, k, 1)
+    backward = internals.backward
+    w, scales, group_k, row_div = backward._dgrad_operands(w, scales)
+    dy = torch.zeros((rows, n), dtype=dtype)
+    if offset:
+        dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
+    kernel = backward.dgrad_matmul_2d_kernel
+    launch = capture_launch(
+        kernel, backward.dgrad_matmul_2d, dy, w[0], scales[0], group_k, row_div,
+        output_dtype=torch.float32 if offset else torch.bfloat16,
+    )
+    dgrad = internals.pruning.dgrad
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs.get("SWAP_AB") and not c.kwargs.get("WARP_SPEC")
+    ]
+    assert_compiled_shared_limit(
+        kernel, launch, dgrad.dgrad_mma_smem, configs=configs,
+        mma_path=lambda c: (dgrad.dgrad_wgmma(c), c.num_warps),
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize("bits", (2, 4))
+@pytest.mark.parametrize("layout", ("dense", "sorted", pytest.param("scattered", marks=requires_triton_39)))
+@pytest.mark.parametrize("group_size", (32, 128))
+def test_dgrad_integer_descriptor_subtile_relayout(bits, layout, group_size):
+    n = k = 1024
+    experts = 1 if layout == "dense" else 4
+    scattered = layout == "scattered"
+    weights, scales, _ = WEIGHTS[f"int{bits}"]["make"](n, k, experts, group=group_size)
+    dy = torch.zeros((256, n), device=weights.device, dtype=torch.bfloat16)
+    backward = internals.backward
+    group_k = k // scales.shape[-1]
+    if layout != "dense":
+        expert_start = torch.arange(experts + 1, dtype=torch.int32, device=dy.device) * (dy.shape[0] // experts)
+        order = torch.arange(dy.shape[0], dtype=torch.int32, device=dy.device) if scattered else None
+        kernel = backward.dgrad_matmul_grouped_kernel
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_grouped, dy, weights, scales, expert_start, group_k, 1, int_bits=bits,
+            gather_idx=order, scatter_idx=order,
+        )
+    else:
+        kernel = backward.dgrad_matmul_2d_kernel
+        launch = capture_launch(
+            kernel, backward.dgrad_matmul_2d, dy, weights[0], scales[0], group_k, 1, int_bits=bits,
+        )
+    configs = configs_without_shared_memory_pruning(kernel, launch)
+    dgrad = internals.pruning.dgrad
+    quantized = internals.pruning.dgrad_quantized
+    weight_descriptors = [
+        c for c in configs if c.kwargs.get("N_SUBTILES") == 2 and shared.tma_operands(c) == (False, True)
+        and dgrad.dgrad_tcgen05(c)
+        and quantized.integer_weight_descriptor_subtiles(c, scatter=launch.get("ScatterIdx"))
+    ]
+    assert_compiled_shared_limit(
+        kernel, launch, dgrad.dgrad_mma_smem, configs=weight_descriptors,
+        tensor_memory=dgrad.dgrad_mma_tmem,
+        mma_path=lambda c: (
+            c.num_warps, c.num_stages > 4, scattered and c.num_stages == 2,
+            quantized.single_integer_decode_panel(c),
+        ),
+    )
+    if scattered:
+        return
+    sample = {
+        (config.kwargs["A_MEMORY_MODE"], config.kwargs["BLOCK_SIZE_K"]): config
+        for config in configs
+        if config.num_warps == 4 and config.num_stages == 2 and config.kwargs["WARP_SPEC"]
+        and config.kwargs.get("N_SUBTILES") == 2 and config.kwargs["BLOCK_SIZE_M"] == 64
+        and config.kwargs["BLOCK_SIZE_N"] == 128 and config.kwargs["BLOCK_SIZE_K"] in (128, 256)
+        and config.kwargs["B_MEMORY_MODE"] == "host_descriptor"
+    }
+    tiles = (128, 256) if shared.is_triton_greater_or_equal("3.9") else (256,)
+    assert sample.keys() == {(mode, tile) for mode in ("pointer", "host_descriptor") for tile in tiles}
+    for config in sample.values():
+        assert compile_config(kernel, config, launch).metadata.shared <= shared.sm_shared_memory_limit()
+    # Isolate the worker count and register-allocation checks from the memory limits.
+    boundary = sample["pointer", 256]
+    wide_decode = internals.compat.clone_config(boundary, num_warps=8, BLOCK_SIZE_K=512)
+    wide_rows = internals.compat.clone_config(boundary, num_warps=8, BLOCK_SIZE_N=256)
+    pruner = internals.pruning.grouped.dgrad_subtile_pruner()
+    kept = pruner([boundary, wide_decode, wide_rows], launch)
+    assert (wide_rows in kept) == shared.is_triton_greater_or_equal("3.9")
+    if layout == "sorted":
+        assert (wide_decode in kept) == shared.is_triton_greater_or_equal("3.9")
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (80, 89, 90, 100, 120, sm121))
+@pytest.mark.parametrize(
+    "weights,permute",
+    [(weights, False) for weights in ("bf16", "fp8_128x128", "mxfp8", "mxfp4", "nvfp4", "int2", "int4", "int8")]
+    + [(weights, True) for weights in ("bf16", "int2", "int4", "int8")],
+)
+def test_dgrad_batched_shared_matches_compiled_kernel(weights, permute):
+    if weights in ("fp8_128x128", "mxfp8", "nvfp4") and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("E4M3 requires SM89 or later")
+    e, n, k = 4, 1024, 1024
+    b, scales, global_scale = WEIGHTS[weights]["make"](n, k, e)
+    bits = int(weights.removeprefix("int")) if weights.startswith("int") else 0
+    if bits:
+        block_k, block_n = k // scales.shape[-1], 1
+    else:
+        b, scales, block_k, block_n = internals.backward._dgrad_operands(b, scales)
+    dy = torch.zeros((16, n), device=b.device, dtype=torch.bfloat16)
+    ids = torch.arange(dy.shape[0], device=b.device, dtype=torch.int32) % e
+    perm = torch.arange(k, device=b.device, dtype=torch.int32).expand(e, k).contiguous() if permute else None
+    kernel = internals.backward.dgrad_matmul_batched_kernel
+    launch = capture_launch(
+        kernel, internals.backward.dgrad_matmul_batched, dy, b, scales, ids, block_k, block_n,
+        output_dtype=torch.bfloat16 if permute else torch.float32,
+        w_global_scale=global_scale, int_bits=bits, perm=perm,
+    )
+    model = internals.pruning.batched.dgrad_batched_smem
+    configs = configs_without_shared_memory_pruning(kernel, launch)
+    sample = [
+        c for c in configs if c.num_stages == 2
+        and (c.kwargs["BLOCK_SIZE_N"], c.kwargs["BLOCK_SIZE_K"]) in ((32, 64), (256, 512))
+    ]
+    assert sample
+    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    for c in sample:
+        actual = allocate_config(kernel, c, launch).shared
+        assert actual == model(c, launch), (str(c), actual, model(c, launch))
+        assert (repr(c) in kept) == (actual <= shared.sm_shared_memory_limit())
 
 
 @pytest.mark.parametrize("cuda_arch", (

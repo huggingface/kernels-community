@@ -16,8 +16,14 @@
 of its own. Callers decide where a word comes from and how its lanes map to a tile; these only say what the
 instructions compute. Every wrapper needs an NVIDIA target (callers guard on ``is_nvidia``)."""
 
+import torch
 import triton
 import triton.language as tl
+
+from .compat import is_nvidia
+
+
+_HAS_PACKED_BF16_MUL = tl.constexpr(is_nvidia() and torch.cuda.get_device_capability()[0] >= 9)
 
 
 @triton.jit
@@ -79,9 +85,14 @@ def add_mul_x2(a, b, c, FP16: tl.constexpr):
     ``add_x2``."""
     ONE: tl.constexpr = "0x3C003C00" if FP16 else "0x3F803F80"
     X2: tl.constexpr = "f16x2" if FP16 else "bf16x2"
+    # On SM8x, an FMA with negative zero preserves the product's rounding and signed zero.
+    PRODUCT: tl.constexpr = (
+        "mul.rn." + X2 + " $0, d, c2;" if FP16 or _HAS_PACKED_BF16_MUL
+        else "mov.b32 b2, 0x80008000; fma.rn.bf16x2 $0, d, c2, b2;"
+    )
     return tl.inline_asm_elementwise(
         "{ .reg .b32 one, d, b2, c2; mov.b32 one, " + ONE + "; mov.b32 b2, {$2, $2}; mov.b32 c2, {$3, $3}; "
-        "fma.rn." + X2 + " d, $1, one, b2; mul.rn." + X2 + " $0, d, c2; }",
+        "fma.rn." + X2 + " d, $1, one, b2; " + PRODUCT + " }",
         "=r,r,h,h",
         [a, b, c],
         dtype=tl.uint32,

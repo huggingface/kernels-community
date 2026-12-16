@@ -80,12 +80,15 @@ from .compat import (
 from .descriptors import maybe_descriptor, rebind_dgrad_descriptors, rebind_dgrad_grouped_descriptors, weight_descriptor
 from . import batched, grouped, matmul, moe
 from .matmul import split_k_reduce, split_k_workspace
+from .pruning.batched import dgrad_batched_smem
+from .pruning.dgrad import dgrad_mma_smem, dgrad_mma_tmem
 from .pruning.shared import (
     PATH_ANCHOR_AXES,
     block_within_dim_pruner,
     compose_pruners,
     config_filter,
     descriptor_support_pruner,
+    exact_memory_pruner,
     group_size_m_pruner,
     int_split_k_pruner,
     k_slices_pruner,
@@ -361,7 +364,7 @@ def _dgrad_2d_configs():
     finite_check_args=("C",),
     prune_configs_by={
         "early_config_prune": compose_pruners(
-            block_within_dim_pruner("N"),  # exact N-loop: no tail mask, constant-stride advance
+            block_within_dim_pruner("N", "BLOCK_SIZE_N"),  # the reduction loop reads its last tile unmasked
             config_filter(  # the scale row advances by BN // SCALE_ROW_DIV — must be whole
                 lambda c, a: c.kwargs["BLOCK_SIZE_N"] % max(a.get("SCALE_ROW_DIV", 1), 1) == 0
             ),
@@ -377,7 +380,7 @@ def _dgrad_2d_configs():
             warp_spec_small_act_box_pruner(),
             dgrad_subtile_pruner(),
             descriptor_support_pruner(),
-            smem_pruner("BLOCK_SIZE_K"),
+            exact_memory_pruner(dgrad_mma_smem, dgrad_mma_tmem, fallback=smem_pruner()),
         )
     },
 )
@@ -642,7 +645,7 @@ def dgrad_matmul_2d(
     prune_configs_by={
         "early_config_prune": compose_pruners(
             dgrad_grouped_warps_pruner(),
-            block_within_dim_pruner("N"),  # exact N-loop: no tail mask, constant-stride advance
+            block_within_dim_pruner("N", "BLOCK_SIZE_N"),  # the reduction loop reads its last tile unmasked
             config_filter(  # the scale row advances by BN // SCALE_ROW_DIV — must be whole
                 lambda c, a: c.kwargs["BLOCK_SIZE_N"] % max(a.get("SCALE_ROW_DIV", 1), 1) == 0
             ),
@@ -653,7 +656,7 @@ def dgrad_matmul_2d(
             warp_spec_compile_guard_pruner(),
             dgrad_subtile_pruner(),
             descriptor_support_pruner(),
-            smem_pruner("BLOCK_SIZE_K"),
+            exact_memory_pruner(dgrad_mma_smem, dgrad_mma_tmem, fallback=smem_pruner()),
         )
     },
 )
@@ -1167,10 +1170,7 @@ def _weighted_reduce_dgrad(ctx, dY, rows, top_k_index, top_k_weights, num_expert
     n_trials=100,
     path_anchor_axes=PATH_ANCHOR_AXES,
     finite_check_args=("C",),
-    # No pruners. The smem model is fit to MMA loops — ``num_stages`` buffers of an A tile and a B
-    # tile, keyed on BLOCK_SIZE_M — and this loop has neither: the activation is a ``[BN]`` vector
-    # and the reduce is FMA, so there is no M dimension for it to reason about. A config that
-    # genuinely will not fit raises OutOfResources, which the tuner already inf-forgives.
+    prune_configs_by={"early_config_prune": exact_memory_pruner(dgrad_batched_smem)},
 )
 @triton.jit
 def dgrad_matmul_batched_kernel(

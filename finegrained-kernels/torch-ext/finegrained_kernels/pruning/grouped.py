@@ -37,6 +37,8 @@ from ..compat import (
 )
 from ..descriptors import rebind_grouped_descriptors, rebind_grouped_mx_descriptors
 from ..scheduling import fill_packed_schedule, single_buffered_acc
+from .dgrad import dgrad_descriptor_workers, dgrad_tcgen05, dgrad_wgmma
+from .dgrad_quantized import weight_descriptor_worker_warps
 from .layout import mma_v2_output_scratch
 from .shared import (
     accumulator_buffers,
@@ -79,7 +81,7 @@ def warp_spec_small_act_box_pruner(
 
 
 def dgrad_subtile_pruner(min_rows: int = 16):
-    """Dgrad ``N_SUBTILES``:
+    """Dgrad warp-specialization and ``N_SUBTILES`` constraints:
     - a sub-step keeps at least ``min_rows`` reduction rows (the MMA's K atom);
     - only a warp-specialized loop overlaps one sub-step's decode with the other's MMA, so the axis is dropped
       elsewhere;
@@ -89,14 +91,108 @@ def dgrad_subtile_pruner(min_rows: int = 16):
       under warp specialization is wrong; the swapped pair, matched modes and one sub-step run correct."""
 
     def ok(c, args):
-        sub = c.kwargs.get("N_SUBTILES", 1)
+        meta = c.kwargs
+        sub = meta.get("N_SUBTILES", 1)
+        tma_a, tma_b = tma_operands(c)
+        if (
+            meta.get("WARP_SPEC") and c.num_warps == 4 and "STORE" not in args
+            and dgrad_wgmma(c) and is_sm90() and is_triton_greater_or_equal("3.8")
+            and all(t.is_contiguous() or vectorizable_rows(t, alignment=32) for t in (args["A"], args["B"]))
+        ):
+            if args.get("Bs") is None:
+                # H100, Triton 3.8/3.9: 3,500+ partition or descriptor failures outside this WGMMA geometry.
+                if not (tma_a and meta["BLOCK_SIZE_M"] == 64 and meta["BLOCK_SIZE_K"] <= 128):
+                    return False
+                # H100, Triton 3.8/3.9: pointer-weight cubin probes lowered illegal 2-byte cp.async copies.
+                if not tma_b:
+                    return False
+            elif (
+                sub == 1 and meta["BLOCK_SIZE_M"] == 64 and tma_a and tma_b and args.get("INT_BITS")
+                and all(args.get(name) is None for name in ("Bz", "Perm", "BsGlobal"))
+            ):
+                bn, bk = meta["BLOCK_SIZE_N"], meta["BLOCK_SIZE_K"]
+                # H100, Triton 3.8/3.9: 184 scale tiles above 64 values failed the WGMMA producer commit.
+                if bn <= 64 and bk <= 128 and bn * max(1, bk // args["SCALE_GROUP_K"]) > 64:
+                    return False
+        if (
+            meta.get("WARP_SPEC") and c.num_warps == 16 and "STORE" not in args
+            and is_sm90() and is_triton_greater_or_equal("3.8") and args.get("Bs") is not None
+            and (meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_N"], meta["BLOCK_SIZE_K"]) == (128, 64, 512)
+        ):
+            scale_dtype, scale_group = args["Bs"].dtype, args["SCALE_GROUP_K"]
+            if sub == 1 and tma_b and scale_dtype == torch.uint8 and scale_group == 32:
+                # H100, Triton 3.8/3.9: this MXFP4/MXFP8 tile exceeded PTXAS's 128-register budget.
+                return False
+            if (
+                sub == 2 and args["A"].dtype == args["C"].dtype == torch.bfloat16
+                and all(args.get(name) is None for name in ("Bz", "Perm", "BsGlobal"))
+                and not args.get("SWIZZLED_SCALES")
+                and (
+                    args.get("INT_BITS") == 4 and scale_group == 128
+                    or args.get("WEIGHT_VALUES_PER_BYTE") == 2 and scale_dtype == torch.uint8 and scale_group == 32
+                    or scale_dtype == torch.float32 and scale_group == 32 and args["Bs"].stride()[-2:] == (0, 0)
+                )
+            ):
+                # H100, Triton 3.8/3.9: 82 two-subtile probes needed 154 registers with a 128-register budget.
+                return False
         if sub == 1:
             return True
-        mixed = (
-            c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
-            and c.kwargs.get("B_MEMORY_MODE", "pointer") == "pointer"
-        )
-        return bool(c.kwargs.get("WARP_SPEC")) and not mixed and config_dim(c, args, "BLOCK_SIZE_N") // sub >= min_rows
+        bn = config_dim(c, args, "BLOCK_SIZE_N")
+        if not meta.get("WARP_SPEC") or tma_a and not tma_b or bn // sub < min_rows:
+            return False
+        legacy_blackwell = is_sm10x() and is_triton_greater_or_equal("3.8") and not is_triton_greater_or_equal("3.9")
+        if (
+            is_sm90() and is_triton_greater_or_equal("3.9") and "STORE" not in args and args.get("Bs") is None
+            and tma_b and c.num_warps == 16 and meta["BLOCK_SIZE_M"] == 64
+            and meta["BLOCK_SIZE_K"] == 512 and bn <= 64
+            and args["A"].dtype == torch.float16 and args["B"].dtype == torch.bfloat16
+        ):
+            # H100, Triton 3.9: 20 FP16 activation probes failed PTXAS register allocation at this WGMMA geometry.
+            return False
+        if (
+            legacy_blackwell and tma_b and not tma_a and c.num_warps == 8 and dgrad_tcgen05(c)
+            and args["A"].dtype == torch.bfloat16 and args.get("Bs") is not None and args["Bs"].dtype == torch.float32
+            and not args.get("INT_BITS") and args["A"].data_ptr() % 16 == 0 and args["B"].is_contiguous()
+            and args.get("BsGlobal") is None
+        ):
+            # B200 / Triton 3.8: 125 two-subtile allocations used 36 warps, exceeding the 1,024-thread CTA limit.
+            if c.num_warps + weight_descriptor_worker_warps(c) > 32:
+                return False
+        if (
+            legacy_blackwell and tma_a and tma_b and c.num_warps == 8 and meta["BLOCK_SIZE_M"] >= 64
+            and args["A"].dtype == torch.float16 and args["B"].dtype in (torch.bfloat16, torch.float16)
+            and args.get("Bs") is None
+        ):
+            cast_b = args["B"].dtype == torch.float16
+            workers = dgrad_descriptor_workers(c, True, cast_b, False)
+            # B200 / Triton 3.8: shrinking the FP16 to TMEM worker failed relayout in 94 two-subtile probes.
+            if workers[int(cast_b)] < c.num_warps and (not cast_b or c.num_stages > 2):
+                return False
+        if (
+            legacy_blackwell and tma_b and c.num_warps in (4, 8) and meta["BLOCK_SIZE_M"] >= 64
+            and args.get("INT_BITS") in (2, 4) and args.get("BsGlobal") is None
+        ):
+            bk, bm = meta["BLOCK_SIZE_K"], meta["BLOCK_SIZE_M"]
+            symmetric = args.get("Bz") is None and args.get("Perm") is None
+            bf16 = args["A"].dtype == torch.bfloat16
+            # B200 / Triton 3.8: 147 mixed and 286 dual-descriptor INT2/4 probes failed relayout below this extent.
+            if bn // sub * bk < 16384 and (not tma_a or symmetric and bf16):
+                return False
+            aligned = args["A"].data_ptr() % 16 == 0 and args["B"].is_contiguous()
+            if not tma_a and symmetric and c.num_warps == 8 and bf16 and aligned:
+                # B200, Triton 3.8: 100 INT2/4 weight-descriptor probes exceeded the CTA limit at 36 warps.
+                if c.num_warps + weight_descriptor_worker_warps(c, narrow_integer=True) > 32:
+                    return False
+            if not tma_a and symmetric and "STORE" in args and c.num_warps == 8 and bf16:
+                bits = args["INT_BITS"]
+                sorted_rows = args.get("ScatterIdx") is None and args.get("GatherIdx") is None
+                # B200, Triton 3.8.0: 16 sorted and three routed/sorted INT2/4 probes failed PTXAS allocation.
+                if sorted_rows and bn in (128, 256) and c.num_stages in (2, 5):
+                    if bm == 64 and bk == 512 or bits == 4 and bm in (64, 128) and bk == 256:
+                        return False
+                if bits == 2 and (bm, bn, bk) == (128, 128, 256) and c.num_stages == 5:
+                    return False
+        return True
 
     return config_filter(ok)
 
@@ -849,10 +945,8 @@ def mx_grouped_wgmma_register_pruner():
 
 
 def dgrad_grouped_warps_pruner():
-    """``early_config_prune`` for a Triton 3.6 miscompile in the grouped dgrad kernel's top-k accumulate launch: one
-    config, 2 warps / 3 stages with a BM=128 BN=128 BK=256 pointer-dY / descriptor-W tile, returns WRONG values (B200,
-    MXFP8 W, relative error 1.39 in 3/3 processes). Every other admitted config is correct on 3.6, and this one at
-    4 warps or on 3.7.1 / 3.9 is too. Applies below Triton 3.7 only."""
+    """Prune grouped dgrad configurations with known compile or numerical failures."""
+    legacy_miscompile = not is_triton_greater_or_equal("3.7")
     bad = {
         "BLOCK_SIZE_M": 128,
         "BLOCK_SIZE_N": 128,
@@ -864,10 +958,33 @@ def dgrad_grouped_warps_pruner():
     }
 
     def ok(c, args):
-        kw = c.all_kwargs()
-        return not all(kw.get(k) == v for k, v in bad.items())
+        if c.kwargs.get("WARP_SPEC") and is_triton_greater_or_equal("3.8"):
+            full_precision = args.get("Bs") is None
+            sm8x = is_nvidia() and torch.cuda.get_device_capability()[0] == 8
+            # A100 and RTX 4090, Triton 3.8 and 3.9: all 118 full-precision WS probes failed in the pipeliner.
+            if full_precision and sm8x:
+                return False
+            # H100, Triton 3.8/3.9: warp specialization failed 294 full-precision and 1,231 quantized four-warp probes.
+            if c.num_warps == 4 and is_sm90():
+                return False
+            # Triton 3.8/3.9: four-warp INT2/4/8 task ID propagation failed for 635 A100 and 634 RTX 4090 probes.
+            if sm8x and c.num_warps == 4 and args.get("INT_BITS"):
+                return False
+        # B200, Triton 3.8 and 3.9: descriptor gathers failed relayout outside 128-row, four-warp tiles.
+        if (
+            args.get("ScatterIdx") is not None and c.kwargs.get("WARP_SPEC")
+            and c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
+            and is_sm10x() and is_triton_greater_or_equal("3.8")
+            and (c.kwargs["BLOCK_SIZE_M"] != 128 or c.num_warps != 4)
+        ):
+            return False
+        # B200, Triton 3.6: the two-warp MXFP8 top-k config had 1.39 relative error in all three runs.
+        if legacy_miscompile:
+            kw = c.all_kwargs()
+            return not all(kw.get(k) == v for k, v in bad.items())
+        return True
 
-    return config_filter(ok, when=lambda args: not is_triton_greater_or_equal("3.7"))
+    return config_filter(ok)
 
 
 def gated_pointer_weight_warp_spec_pruner():
