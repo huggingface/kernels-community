@@ -248,14 +248,12 @@ def _module_maps(src: Source, ext: str, comps: tuple, cache: dict):
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             defs[node.name] = node
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if public(node.target.id):
-                assigns.add(node.target.id)
-        elif isinstance(node, ast.Assign):
-            for t in node.targets:
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+            for t in targets:
                 if not isinstance(t, ast.Name):
                     continue
-                if t.id == "__all__":
+                if t.id == "__all__" and node.value is not None:
                     try:
                         all_decl = sorted(ast.literal_eval(node.value))
                     except (ValueError, TypeError):
