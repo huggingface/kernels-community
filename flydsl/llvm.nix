@@ -41,7 +41,12 @@ manylinux_2_28.stdenv.mkDerivation {
     owner = "llvm";
     repo = "llvm-project";
     rev = llvmRev;
-    hash = "sha256-se7P3JD7B8gs5qUz/lylLyRziHWb+0wnr4Mc2hTGydc=";
+    # `clang/bindings/python/.git_archival.txt` is `export-subst`ed by GitHub
+    # in a way that invalidates the hash of the archive.
+    postFetch = ''
+      rm -f $out/clang/bindings/python/.git_archival.txt
+    '';
+    hash = "sha256-nD2h7+Cvt9kRBZgIvQed7x90c5tSTl4/Cj5khqmMzzw=";
   };
 
   patches = map (name: "${flydslSrc}/thirdparty/llvm-extensions/${name}") patchNames;
