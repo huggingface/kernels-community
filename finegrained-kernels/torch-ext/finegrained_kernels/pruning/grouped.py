@@ -30,6 +30,7 @@ from ..compat import (
     is_sm10x,
     is_sm90,
     is_triton_greater_or_equal,
+    MX_SCALE_GROUP_K,
     narrow_scalar_autotuning_configs,
     persistent_programs_per_sm,
     pipeline_autotuning_configs,
@@ -1469,7 +1470,7 @@ def mx_grouped_tmem(c, args):
     return allocated_tmem_columns(columns)
 
 
-def mx_weight_only_grouped_smem(c, args) -> int | None:
+def mx_weight_only_grouped_smem(c, args) -> int:
     """``mx_weight_only_matmul_grouped_kernel``: bf16/fp16 A tiles and raw MX weight tiles (FP4 packed), each
     ``num_stages`` deep under warp specialization with a TMA load, else ``num_stages - 1``, plus the arm's restaged
     tile: the ``dot_scaled`` upcast MMA reads a bf16 copy of A (a TMA-fed warp-specialized loop also stages its
@@ -1479,12 +1480,12 @@ def mx_weight_only_grouped_smem(c, args) -> int | None:
     k = c.kwargs
     if k["COMPUTE_MODE"] == "scalar":
         if not (is_nvidia() and is_triton_greater_or_equal("3.8")):
-            return None
+            raise UnsupportedSharedMemoryTarget
         if any(not t.is_contiguous() or t.data_ptr() % 16 for t in (args["A"], args["B"], args["Bs"])):
-            return None
+            raise UnsupportedSharedMemoryTarget
         major, _ = torch.cuda.get_device_capability()
         if major not in (8, 9, 10, 12):
-            return None
+            raise UnsupportedSharedMemoryTarget
         bk = k["BLOCK_SIZE_K"]
         panel = 4 * 32 * c.num_warps
         # The contiguous input converts a warp panel on Hopper and newer.
@@ -1497,11 +1498,11 @@ def mx_weight_only_grouped_smem(c, args) -> int | None:
             token = 4 * bk if major == 8 else panel
         group = args["SCALE_GROUP_K"]
         # The 32-element reduction returns FP32 sums in tiles of four values per lane.
-        sums = 4 * min(weight_rows(args, k["BLOCK_SIZE_N"]) * bk // group, panel) if group == 32 else 0
+        sums = 4 * min(weight_rows(args, k["BLOCK_SIZE_N"]) * bk // group, panel) if group == MX_SCALE_GROUP_K else 0
         return max(token, sums)
 
     if not is_sm10x():
-        return None
+        raise UnsupportedSharedMemoryTarget
 
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
     bm, bk, stages = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages

@@ -797,10 +797,10 @@ def smem_pruner(
     ws_full_stages: bool = False,
     raw_a_staged: bool = False,
 ):
-    """Filter GEMMs using the operand-buffer lower bound on CUDA.
+    """Filter GEMMs using the legacy CUDA operand-buffer estimate.
 
     Use kernel-specific formulas through ``exact_memory_pruner`` for byte-level
-    accounting. This bound is also used on targets without a verified model.
+    accounting. The estimate also covers candidates without a verified formula.
     """
 
     def ok(c, args):
@@ -884,13 +884,13 @@ def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
 
 
 class UnsupportedSharedMemoryTarget(Exception):
-    """The allocation formula does not cover the active target or Triton release."""
+    """The allocation formula does not cover this lowering on the active target or Triton release."""
 
 
 def exact_memory_pruner(smem, tmem=None, fallback=None):
     """Filter by allocation bytes and optional tensor-memory columns.
 
-    A model can delegate an individual candidate by returning None.
+    A model can delegate a candidate by returning None or raising UnsupportedSharedMemoryTarget.
     """
 
     def prune(configs, named_args, **kwargs):
@@ -898,18 +898,20 @@ def exact_memory_pruner(smem, tmem=None, fallback=None):
         if not is_nvidia():
             return configs if fallback is None else fallback(configs, named_args, **kwargs)
         limit = sm_shared_memory_limit()
-        try:
-            sizes = [(c, smem(c, args)) for c in configs]
-        except UnsupportedSharedMemoryTarget:
-            kept = configs if fallback is None else fallback(configs, named_args, **kwargs)
-        else:
-            compatibility = None
-            if fallback is not None and any(size is None for _, size in sizes):
-                compatibility = {id(c) for c in fallback(configs, named_args, **kwargs)}
-            kept = [
-                c for c, size in sizes
-                if (size <= limit if size is not None else compatibility is None or id(c) in compatibility)
-            ]
+        sizes = []
+        for c in configs:
+            try:
+                size = smem(c, args)
+            except UnsupportedSharedMemoryTarget:
+                size = None
+            sizes.append((c, size))
+        compatibility = None
+        if fallback is not None and any(size is None for _, size in sizes):
+            compatibility = {id(c) for c in fallback(configs, named_args, **kwargs)}
+        kept = [
+            c for c, size in sizes
+            if (size <= limit if size is not None else compatibility is None or id(c) in compatibility)
+        ]
         if tmem is not None:
             kept = [c for c in kept if tmem(c, args) <= TMEM_COLUMNS]
         if not kept:
