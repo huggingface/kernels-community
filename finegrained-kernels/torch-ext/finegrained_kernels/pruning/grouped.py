@@ -1230,6 +1230,23 @@ def block_dynamic_grouped_matmul_pruner():
     return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
 
 
+def _mx_grouped_fp8_dot_smem(c, args, bm, rows, operands):
+    """FP8 operand rings, scale broadcast, and output exchange for the affine software dot."""
+    stages, warps = c.num_stages, c.num_warps
+    scale_rows = min(rows, 16384 // bm) if warps == 4 else rows
+    broadcast = 4 * scale_rows if rows >= 32 * warps else 0
+    ready = (8 * stages,) if any(tma_operands(c)) else ()
+    loop = shared_memory_end(stages * operands + broadcast, ready + (16,))
+
+    bn = c.kwargs["BLOCK_SIZE_N"]
+    output_width = args["C"].element_size()
+    # Narrow accumulator layouts exchange a full tile before the vector store.
+    full_bf16 = output_width == 2 and (bm == 64 and bn == 32 or warps == 8 and bm * bn == 4096)
+    full_fp32 = output_width == 4 and bm == 64 and bn == 32 and warps == 8
+    store = bm * bn * output_width if full_bf16 or full_fp32 else epilogue_store_scratch(c, args)
+    return max(loop, store)
+
+
 def mx_grouped_smem(c, args) -> int:
     """Operand and scale rings, compiler conversions, and barriers for grouped MX."""
     if not is_sm10x():
@@ -1241,6 +1258,13 @@ def mx_grouped_smem(c, args) -> int:
     per_set = bm * k_bytes(args["A"], bk) + rows * k_bytes(args["B"], bk)
 
     if k.get("COMPUTE_MODE") != "dot_scaled":
+        if (
+            tcgen05_dot(bm, warps) and args["A"].dtype == args["B"].dtype == FP8_DTYPE
+            and not k.get("WARP_SPEC") and not k.get("PACKED_SCHEDULE") and bk == args["SCALE_GROUP_K"]
+            and args.get("GatherIdx") is not None and args.get("PreAct") is None
+            and args["A"].data_ptr() % 16 == args["B"].data_ptr() % 16 == 0
+        ):
+            return _mx_grouped_fp8_dot_smem(c, args, bm, rows, per_set)
         return (stages - 1) * per_set
 
     group = 16 if args["Bs"].dtype == torch.float8_e4m3fn else 32

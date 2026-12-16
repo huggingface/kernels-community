@@ -534,6 +534,30 @@ def test_mx_grouped_software_dot_tensor_memory(weights, k):
 
 @pytest.mark.slow
 @requires_triton_38
+@pytest.mark.parametrize("gate", (False, True))
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32, torch.float8_e4m3fn))
+def test_mx_grouped_fp8_software_dot_shared_matches_compiled_limit(gate, dtype):
+    problem = Problem(
+        weights="mxfp8", activation_format="mxfp8", gate=gate, bias=gate, S=128, E=4, N=1024, K=96,
+        quantize_output=dtype == torch.float8_e4m3fn,
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale, output_dtype=dtype)
+    grouped = internals.pruning.grouped
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["COMPUTE_MODE"] == "dot" and not c.kwargs["PACKED_SCHEDULE"]
+        and shared.tcgen05_dot(c.kwargs["BLOCK_SIZE_M"], c.num_warps)
+    ]
+    assert_compiled_shared_limit(
+        kernel, launch, grouped.mx_grouped_smem, configs=configs, tensor_memory=grouped.mx_grouped_tmem,
+        mma_path=lambda c: (c.kwargs["BLOCK_SIZE_M"], c.num_warps),
+    )
+
+
+@requires_triton_38
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))
 @pytest.mark.parametrize(
     "quantization,swizzled", (("inline_quant", False), ("offline_quant", False), ("inline_quant", True))
