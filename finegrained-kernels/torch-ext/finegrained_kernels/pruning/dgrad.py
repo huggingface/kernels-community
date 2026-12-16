@@ -630,10 +630,11 @@ def dgrad_mma_smem(c, args):
                     fp4_subtiles or exponent_subtiles or integer_subtiles
                     or descriptors[1] and args["Bs"].dtype == torch.float32 and not integer
                 )
-                supported_workers = all(descriptors) or aligned and (descriptors[1] or not integer)
-                if not supported_workers or subtiles > 1 and not separate_queues:
+                if not (all(descriptors) or aligned) or subtiles > 1 and not separate_queues:
                     return None
                 if args.get("Bz") is not None or args.get("Perm") is not None:
+                    return None
+                if integer and not descriptors[1] and not is_triton_greater_or_equal("3.9"):
                     return None
         return quantized_dgrad_smem(c, args, tcgen)
     hopper = major == 9

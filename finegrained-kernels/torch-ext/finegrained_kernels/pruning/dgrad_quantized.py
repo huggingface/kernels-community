@@ -896,6 +896,9 @@ def quantized_dgrad_smem(c, args, tcgen):
             worker_tile = 32768 if fp4 else 8192
             decode_warps = min(warps, max(1, warps * b_values // worker_tile))
             state = 4 if decode_warps <= 2 else decode_warps + 4
+            if integer:
+                # The integer worker's largest live tensor is the decoded BF16 tile.
+                state = warp_partition_state(warps, (b_values // 2, 0), (1, 2))
             gathered = args.get("ScatterIdx") is not None
             scale_ring = 4 * full_scale * sets if fp32_scales else 0
             tiles = stages * a_tile + b_ring + decoded + scale_ring + 4 * bm * gathered

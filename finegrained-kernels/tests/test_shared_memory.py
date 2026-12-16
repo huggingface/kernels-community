@@ -1096,6 +1096,16 @@ def test_sm10x_quantized_warp_mma_shared_matches_compiled_limit(cuda_arch, weigh
     )
 
 
+@requires_triton_39
+@pytest.mark.parametrize("cuda_arch", (100,))
+@pytest.mark.parametrize("weights", ("int2", "int4", "int8"))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+def test_sm10x_integer_tcgen05_activation_descriptor_shared(cuda_arch, weights, layout):
+    _assert_quantized_dgrad_shared(
+        cuda_arch, weights, False, layout, warp_specialized=True, tcgen05=True, input_dtype=torch.bfloat16,
+    )
+
+
 @requires_triton_38
 @pytest.mark.parametrize("cuda_arch", (90,))
 @pytest.mark.parametrize(
@@ -1147,7 +1157,7 @@ def test_dgrad_quantized_row_padding_shared_matches_compiled_limit(cuda_arch, we
 def _assert_quantized_dgrad_shared(
     cuda_arch, weights, offset, layout, *,
     zero_group=None, zero_dtype=torch.int32, act_order=False, round_to_fp8=False, warp_specialized=False,
-    pad_operands="", input_dtype=torch.float16,
+    pad_operands="", input_dtype=torch.float16, tcgen05=False,
 ):
     n, k = 1024, 2048
     experts = 1 if layout == "dense" else 4
@@ -1192,7 +1202,7 @@ def _assert_quantized_dgrad_shared(
     configs = [
         c for c in candidates
         if bool(c.kwargs.get("WARP_SPEC")) == warp_specialized
-        and (warp_specialized and cuda_arch == 100 or c.kwargs.get("N_SUBTILES", 1) == 1)
+        and (warp_specialized and cuda_arch == 100 and not tcgen05 or c.kwargs.get("N_SUBTILES", 1) == 1)
         and (cuda_arch >= 90 or bits or weights == "mxfp4" or c.kwargs.get("SPLIT_K", 1) == 1)
         and (not warp_specialized or cuda_arch != 90 or c.num_warps >= 8 and not dgrad.dgrad_wgmma(c))
         and (
@@ -1200,7 +1210,9 @@ def _assert_quantized_dgrad_shared(
             or not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1
         )
     ]
-    if warp_specialized and cuda_arch == 100:
+    if tcgen05:
+        configs = [c for c in configs if dgrad.dgrad_tcgen05(c) and shared.tma_operands(c) == (True, False)]
+    elif warp_specialized and cuda_arch == 100:
         configs = [
             c for c in configs if not dgrad.dgrad_tcgen05(c)
             and (c.kwargs.get("N_SUBTILES", 1) > 1 or any(shared.tma_operands(c)))
