@@ -46,13 +46,15 @@ def test_private_module_changes_do_not_change_public_api(check, private_name, pr
     assert api() == baseline
 
 
-def test_nested_private_modules_are_excluded(check):
+@pytest.mark.parametrize("annotation", ["", ": list[str]"])
+def test_nested_private_modules_are_excluded(check, annotation):
     files = {
         "torch-ext/k/__init__.py": "from . import layers\n__all__ = ['layers']\n",
         "torch-ext/k/layers/__init__.py": (
             "from . import _internal\n"
             "def run(x): pass\n"
-            "__all__ = ['run', '_internal']\n"
+            "def helper(x): pass\n"
+            f"__all__{annotation} = ['run', '_internal']\n"
         ),
         "torch-ext/k/layers/_internal.py": "def helper(x): pass\n",
     }
