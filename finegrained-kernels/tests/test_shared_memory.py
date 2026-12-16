@@ -1191,7 +1191,8 @@ def _assert_quantized_dgrad_shared(
         assert not any(c.num_warps == 4 and c.kwargs.get("WARP_SPEC") for c in candidates)
     configs = [
         c for c in candidates
-        if bool(c.kwargs.get("WARP_SPEC")) == warp_specialized and c.kwargs.get("N_SUBTILES", 1) == 1
+        if bool(c.kwargs.get("WARP_SPEC")) == warp_specialized
+        and (warp_specialized and cuda_arch == 100 or c.kwargs.get("N_SUBTILES", 1) == 1)
         and (cuda_arch >= 90 or bits or weights == "mxfp4" or c.kwargs.get("SPLIT_K", 1) == 1)
         and (not warp_specialized or cuda_arch != 90 or c.num_warps >= 8 and not dgrad.dgrad_wgmma(c))
         and (
@@ -1200,7 +1201,10 @@ def _assert_quantized_dgrad_shared(
         )
     ]
     if warp_specialized and cuda_arch == 100:
-        configs = [c for c in configs if not dgrad.dgrad_tcgen05(c) and any(shared.tma_operands(c))]
+        configs = [
+            c for c in configs if not dgrad.dgrad_tcgen05(c)
+            and (c.kwargs.get("N_SUBTILES", 1) > 1 or any(shared.tma_operands(c)))
+        ]
     mma_path = dgrad.dgrad_wgmma if cuda_arch == 90 else dgrad.dgrad_tcgen05
     assert_compiled_shared_limit(
         kernel, launch, dgrad.dgrad_mma_smem, configs=configs,

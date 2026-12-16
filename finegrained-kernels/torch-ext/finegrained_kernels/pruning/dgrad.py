@@ -598,11 +598,12 @@ def dgrad_mma_smem(c, args):
         subtiles = meta.get("N_SUBTILES", 1)
         descriptors = tma_operands(c)
         if (
-            not tcgen and subtiles == 1 and meta.get("WARP_SPEC") and any(descriptors)
+            not tcgen and meta.get("WARP_SPEC") and (subtiles > 1 or any(descriptors))
             and a.dtype == torch.bfloat16 and a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
             and all(args.get(name) is None for name in ("Bz", "Perm", "BsGlobal"))
             and not args["SWIZZLED_SCALES"] and (
-                integer or args["Bs"].dtype == torch.float32 or args["WEIGHT_VALUES_PER_BYTE"] > 1
+                integer or args["WEIGHT_VALUES_PER_BYTE"] > 1
+                or args["Bs"].dtype == torch.float32 and (subtiles == 1 or args["SCALE_ROW_DIV"] == 1)
             )
         ):
             return blackwell_quantized_warp_mma_smem(c, args)

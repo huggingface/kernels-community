@@ -212,9 +212,12 @@ def mma_v2_fp8_weight_scratch(bm, rows, bk, warps, vector):
 
 
 @lru_cache(maxsize=2048)
-def mma_v2_integer_decode_scratch(bm, reduction, cols, warps):
+def mma_v2_integer_decode_scratch(bm, reduction, cols, warps, *, chained=False):
     """BF16 exchange from two decoded values per thread to the warp-MMA weight operand."""
-    row_warps, col_warps = _mma_v2_warps(bm, cols, warps)
+    if chained:
+        row_warps, col_warps = (warps, 1) if bm >= cols else (1, warps)
+    else:
+        row_warps, col_warps = _mma_v2_warps(bm, cols, warps)
     source = _blocked_layout((reduction, cols), warps, vector=2)
     registers = (cols,) + tuple(bit * cols for bit in _axis_bits(8, reduction))
     registers += _axis_bits(8 * col_warps, cols)

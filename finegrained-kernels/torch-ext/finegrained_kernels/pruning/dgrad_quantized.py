@@ -599,6 +599,8 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
 def blackwell_quantized_warp_mma_smem(c, args):
     """Operand rings and weight conversion for Blackwell warp MMA."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    subtiles = c.kwargs.get("N_SUBTILES", 1)
+    bn //= subtiles
     stages, warps = c.num_stages, c.num_warps
     sets = stages - 1
     tma_a, tma_b = tma_operands(c)
@@ -612,7 +614,9 @@ def blackwell_quantized_warp_mma_smem(c, args):
     a_tile = 2 * bm * bn
     synchronous = offset or not tma_a and a_tile < 128 * warps
     a_sets = stages if specialized and tma_a else 1 if synchronous else sets
-    activation = a_sets * a_tile
+    # Synchronous subtiles refill one activation slot. The pipelined copies
+    # keep a ring for each subtile.
+    activation = a_sets * a_tile * (1 if synchronous else subtiles)
     values = bn * bk
     group = args["SCALE_GROUP_K"]
     groups = max(1, bk // group)
@@ -628,8 +632,8 @@ def blackwell_quantized_warp_mma_smem(c, args):
             weights += 4 * sets * bn * groups
         exchange = 2 * values
         if integer < 8 and not rounded:
-            if specialized:
-                exchange = mma_v2_integer_decode_scratch(bm, bn, bk, warps)
+            if specialized or subtiles > 1:
+                exchange = mma_v2_integer_decode_scratch(bm, bn, bk, warps, chained=subtiles > 1)
             else:
                 # A single scale group can retain one decoded register repetition.
                 half_panel = bk <= group and (warps == 16 or bk == 8 * warps or warps == 2 and bk == 64 and bm >= 128)
@@ -664,15 +668,15 @@ def blackwell_quantized_warp_mma_smem(c, args):
 
     if not (integer or fp4 or fp32_scales) and synchronous and (cast or tma_b and newer):
         activation, exchange = max(activation, exchange), 0
-    loop = activation + weights + exchange
+    loop = activation + subtiles * weights + exchange
     width = 4 if "STORE" in args or split else args["C"].element_size()
     if integer and (rounded or args.get("Perm") is not None):
         store = _dgrad_output_smem(bm, bk, warps, args, split=split)
     else:
-        store = mma_v2_store_smem(bm, bk, bk, warps, width)
+        store = mma_v2_store_smem(bm, bk, bk, warps, width, chained=subtiles > 1)
     if specialized:
         # Each specialized descriptor producer has independent ready and empty arrays.
-        return persistent_store_smem(loop, store, (8 * stages,) * (2 * (tma_a + tma_b)))
+        return persistent_store_smem(loop, store, (8 * stages,) * (2 * subtiles * (tma_a + tma_b)))
     queues = (8 * sets,) * (tma_a + tma_b if cast else int(tma_a or tma_b))
     return max(shared_memory_end(loop, queues), store)
 
