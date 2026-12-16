@@ -539,7 +539,8 @@ def test_mx_grouped_software_dot_tensor_memory(weights, k):
     ("mxfp8", torch.bfloat16), ("mxfp8", torch.float32), ("mxfp8", torch.float8_e4m3fn),
     ("mxfp4", torch.bfloat16), ("mxfp4", torch.float32), ("nvfp4", torch.bfloat16), ("nvfp4", torch.float32),
 ))
-def test_mx_grouped_software_dot_shared_matches_compiled_limit(gate, weights, dtype):
+@pytest.mark.parametrize("sorted_rows", (False, True))
+def test_mx_grouped_software_dot_shared_matches_compiled_limit(gate, weights, dtype, sorted_rows):
     problem = Problem(
         weights=weights, activation_format=weights, gate=gate, bias=gate, S=128, E=4, N=1024,
         K=64 if weights == "mxfp4" else 96,
@@ -548,12 +549,21 @@ def test_mx_grouped_software_dot_shared_matches_compiled_limit(gate, weights, dt
     a, ids = _routed(problem)
     b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
     kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
-    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale, output_dtype=dtype)
+    if sorted_rows:
+        starts, gather, _ = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+        launch = capture_launch(
+            kernel, finegrained_kernels.matmul_grouped, a[gather.long()], b, None, scales,
+            expert_start=starts, b_global_scale=global_scale, activation_format=weights, gate=gate,
+            quantize_output=problem.quantize_output, output_dtype=None if problem.quantize_output else dtype,
+        )
+    else:
+        launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale, output_dtype=dtype)
     grouped = internals.pruning.grouped
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)
         if c.kwargs["COMPUTE_MODE"] == "dot" and not c.kwargs["PACKED_SCHEDULE"]
-        and shared.tcgen05_dot(c.kwargs["BLOCK_SIZE_M"], c.num_warps)
+        and (weights == "mxfp8" or shared.tcgen05_dot(c.kwargs["BLOCK_SIZE_M"], c.num_warps))
+        and (weights != "mxfp4" or not shared.tma_operands(c)[0])
     ]
     assert_compiled_shared_limit(
         kernel, launch, grouped.mx_grouped_smem, configs=configs, tensor_memory=grouped.mx_grouped_tmem,

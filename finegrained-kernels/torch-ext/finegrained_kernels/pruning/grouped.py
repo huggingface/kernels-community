@@ -38,6 +38,7 @@ from ..descriptors import rebind_grouped_descriptors, rebind_grouped_mx_descript
 from ..scheduling import fill_packed_schedule, single_buffered_acc
 from .dgrad import dgrad_descriptor_workers, dgrad_tcgen05, dgrad_wgmma
 from .dgrad_quantized import weight_descriptor_worker_warps
+from .layout import mma_v2_output_scratch
 from .shared import (
     accumulator_buffers,
     affine_scales_stream,
@@ -1232,7 +1233,7 @@ def block_dynamic_grouped_matmul_pruner():
 
 def _mx_grouped_dot_store_smem(c, args, bm):
     warps = c.num_warps
-    bn = c.kwargs["BLOCK_SIZE_N"]
+    bn = c.kwargs["BLOCK_SIZE_N"] * args["C"].shape[-1] // args["N"]
     output_width = args["C"].element_size()
     # Narrow accumulator layouts exchange a full tile before the vector store.
     full_bf16 = output_width == 2 and (bm == 64 and bn == 32 or warps == 8 and bm * bn == 4096)
@@ -1250,14 +1251,37 @@ def _mx_grouped_fp8_dot_smem(c, args, bm, rows, operands):
     return max(loop, _mx_grouped_dot_store_smem(c, args, bm))
 
 
+def _mx_grouped_fp8_warp_mma_smem(c, args, bm, rows, bk):
+    """FP8 rings and overlapping activation, weight, and scale conversions."""
+    sets, warps = c.num_stages - 1, c.num_warps
+    tma_a, tma_b = tma_operands(c)
+    a_tile, b_tile = bm * bk, rows * bk
+    a_sync = not tma_a and a_tile < 128 * warps
+    b_sync = not tma_b and b_tile < 128 * warps
+    rings = sets * (a_tile * (not a_sync) + b_tile * (not b_sync))
+
+    # An eight-column MMA in a two-warp CTA shares the upper scale repetition.
+    a_scale = 4 * bm if bm >= 32 * warps else 0
+    b_scale_rows = min(rows, 256) if warps == 2 else rows
+    b_scale = 4 * b_scale_rows if rows >= 32 * warps else 0
+    scratch = max(a_tile * a_sync, b_tile * b_sync, a_scale, b_scale)
+    loop = shared_memory_end(rings + scratch, (8 * sets,) * (tma_a + tma_b))
+
+    bn = c.kwargs["BLOCK_SIZE_N"] * args["C"].shape[-1] // args["N"]
+    width = args["C"].element_size()
+    vector = max(1, min(16 // width, bm * bn // (32 * warps)))
+    store = mma_v2_output_scratch(bm, bn, warps, width, vector=vector, split_gate=bn < rows)
+    return max(loop, store)
+
+
 def _mx_grouped_fp4_dot_smem(c, args, bm, rows, bk):
     """Packed rings and one decoded weight tile for a software dot."""
     sets, warps = c.num_stages - 1, c.num_warps
-    _, tma_b = tma_operands(c)
+    tma_a, tma_b = tma_operands(c)
     a_ring = sets * bm * bk // 2
     b_tile = rows * bk // 2
     b_ring = sets * b_tile if tma_b or b_tile >= 128 * warps else 0
-    ready = (8 * sets,) if tma_b else ()
+    ready = (8 * sets,) if tma_a or tma_b else ()
     if bk == args["SCALE_GROUP_K"]:
         decoded = rows * bk  # MXFP4 decodes to FP8 when the dot covers one scale group.
         if tma_b and sets == 1:
@@ -1288,16 +1312,19 @@ def mx_grouped_smem(c, args) -> int:
 
     if k.get("COMPUTE_MODE") != "dot_scaled":
         if (
-            tcgen05_dot(bm, warps) and not k.get("WARP_SPEC") and not k.get("PACKED_SCHEDULE")
-            and args.get("GatherIdx") is not None and args.get("PreAct") is None
+            not k.get("WARP_SPEC") and not k.get("PACKED_SCHEDULE") and args.get("PreAct") is None
             and args["A"].data_ptr() % 16 == args["B"].data_ptr() % 16 == 0
         ):
             group = args["SCALE_GROUP_K"]
+            tc = tcgen05_dot(bm, warps)
             if bk == group and args["A"].dtype == args["B"].dtype == FP8_DTYPE:
-                return _mx_grouped_fp8_dot_smem(c, args, bm, rows, per_set)
+                if tc:
+                    return _mx_grouped_fp8_dot_smem(c, args, bm, rows, per_set)
+                return _mx_grouped_fp8_warp_mma_smem(c, args, bm, rows, bk)
             fp4 = args["A"].dtype == args["B"].dtype == torch.uint8
-            fp4_dot = bk == group or bk == 2 * group and args["Bs"].dtype == FP8_DTYPE
-            if fp4 and fp4_dot and not tma_operands(c)[0] and args.get("OUTPUT_FORMAT") is None:
+            mx_dot = bk == group and not tma_operands(c)[0]
+            nv_dot = bk == 2 * group and args["Bs"].dtype == FP8_DTYPE
+            if tc and fp4 and (mx_dot or nv_dot) and args.get("OUTPUT_FORMAT") is None:
                 return _mx_grouped_fp4_dot_smem(c, args, bm, rows, bk)
         return (stages - 1) * per_set
 
