@@ -650,14 +650,19 @@ def test_mx_weight_only_2d_shared_matches_compiled_limit(weights, gate, dtype, c
 
 
 @requires_triton_38
-@pytest.mark.parametrize("weight", ("mxfp4", "mxfp8", "nvfp4"))
+@pytest.mark.parametrize("weight,offset", (
+    ("mxfp4", "A"), ("mxfp8", "A"), ("nvfp4", "A"), ("nvfp4", "B"), ("nvfp4", "AB"),
+))
 @pytest.mark.parametrize("gate", (False, True))
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
-def test_mx_weight_only_offset_activation_shared_matches_compiled_limit(weight, gate, dtype):
+def test_mx_weight_only_offset_shared_matches_compiled_limit(weight, gate, dtype, offset):
     problem = Problem(weights=weight, activation_format="bf16", gate=gate, S=256, N=1024, K=2048, dtype=dtype)
     a, _ = _routed(problem)
-    a = a.new_empty(a.numel() + 1)[1:].view_as(a)
+    if "A" in offset:
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a)
     b, scales, global_scale = _make_weights(problem, WEIGHTS[weight], problem.E)
+    if "B" in offset:
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b)
     kernel = internals.matmul.mx_weight_only_matmul_2d_kernel
     launch = capture_launch(
         kernel, internals.matmul.mx_weight_only_matmul_2d, a, b[0], scales[0],
@@ -667,6 +672,7 @@ def test_mx_weight_only_offset_activation_shared_matches_compiled_limit(weight, 
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)
         if c.kwargs["COMPUTE_MODE"] == "dot" and not c.kwargs["WARP_SPEC"] and not c.kwargs["SWAP_AB"]
+        and ("B" not in offset or shared.tcgen05_dot(c.kwargs["BLOCK_SIZE_M"], c.num_warps))
     ]
     assert_compiled_shared_limit(
         kernel, launch, dense.mx_weight_only_2d_smem, configs=configs, tensor_memory=dense.mx_weight_only_2d_tmem,

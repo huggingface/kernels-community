@@ -26,6 +26,7 @@ from ..compat import (
     is_nvidia,
     is_sm10x,
     is_triton_greater_or_equal,
+    NVFP4_SCALE_GROUP_K,
     pipeline_autotuning_configs,
     sm_count,
     split_k_autotuning_configs,
@@ -1599,8 +1600,8 @@ def mx_weight_only_2d_smem(c, args):
     if meta.get("WARP_SPEC") or meta.get("SWAP_AB"):
         return None
     a, b, scales = args["A"], args["B"], args["Bs"]
-    offset_a = a.data_ptr() % 16 != 0
-    if not a.is_contiguous() or any(not tensor.is_contiguous() or tensor.data_ptr() % 16 for tensor in (b, scales)):
+    offset_a, offset_b = (operand.data_ptr() % 16 != 0 for operand in (a, b))
+    if not all(operand.is_contiguous() for operand in (a, b, scales)) or scales.data_ptr() % 16:
         return None
     if offset_a and a.element_size() != 2:
         return None
@@ -1608,19 +1609,27 @@ def mx_weight_only_2d_smem(c, args):
     bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     rows = weight_rows(args, bn)
     if meta["COMPUTE_MODE"] == "dot_scaled":
-        if offset_a:
+        if offset_a or offset_b:
             return None
         return _mx_weight_only_scaled_smem(c, args, bm, rows, bk)
     if meta["COMPUTE_MODE"] != "dot":
         return None
     sets, warps = c.num_stages - 1, c.num_warps
     tcgen = tcgen05_dot(bm, warps)
+    if offset_b and not (
+        tcgen and b.dtype in FP4_STORAGE and args["SCALE_GROUP_K"] == NVFP4_SCALE_GROUP_K and a.element_size() == 2
+    ):
+        return None
     tma_a, tma_b = tma_operands(c)
     a_sets = (2 if tcgen else 1) if offset_a else c.num_stages if tcgen else sets
     tile_a = a.element_size() * bm * bk
     tile_b = k_bytes(b, bk) * rows
     decoded = a.element_size() * rows * bk if tcgen else 0
-    b_sets = 1 if offset_a and not tma_b and tile_b < 128 * warps else sets
+    if offset_b:
+        # The synchronous load stages only the decoded operand for CTA MMA.
+        b_sets = 0
+    else:
+        b_sets = 1 if offset_a and not tma_b and tile_b < 128 * warps else sets
     rings = a_sets * tile_a + b_sets * tile_b + decoded
 
     scale_cols = bk // args["SCALE_GROUP_K"]
@@ -1643,6 +1652,9 @@ def mx_weight_only_2d_smem(c, args):
         scale_bytes = scale_sets * scale_tile
     elif scale_tile < 32 * warps:
         scale_bytes = 0
+    elif offset_b:
+        # The synchronous NVFP4 decode exchanges the BF16 scales with the weight tile.
+        scale_bytes = min(2 * scale_tile, 512 * warps)
     elif not tcgen:
         # With a descriptor weight, the scale exchange precedes the synchronous A tile.
         scale_bytes = 0 if newer and offset_a and tma_b else scale_tile
