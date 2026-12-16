@@ -30,7 +30,6 @@ from .dgrad_quantized import (
 )
 from .shared import (
     allocated_tmem_columns,
-    UnsupportedSharedMemoryTarget,
     mma_v2_store_smem,
     persistent_store_smem,
     shared_memory_end,
@@ -511,13 +510,13 @@ def dgrad_mma_smem(c, args):
     """Shared allocation of the dense and grouped dgrad loops."""
     a, b = args["A"], args["B"]
     if not is_triton_greater_or_equal("3.8") or a.dtype not in (torch.bfloat16, torch.float16):
-        raise UnsupportedSharedMemoryTarget
+        return None
     major, minor = torch.cuda.get_device_capability() if is_nvidia() else (0, 0)
     if args["Bs"] is not None:
         # On warp MMA and WGMMA, aligned row padding preserves the operand copy layout.
         padded_rows = major in (8, 9, 12)
         if not (a.is_contiguous() or padded_rows and vectorizable_rows(a)):
-            raise UnsupportedSharedMemoryTarget
+            return None
         weight_row_major = b.is_contiguous() or padded_rows and vectorizable_rows(b)
         integer = args["INT_BITS"]
         mxfp4 = (
@@ -592,7 +591,7 @@ def dgrad_mma_smem(c, args):
                 return None
             return quantized_dgrad_smem(c, args, False)
         if not (is_sm10x() and b.is_contiguous()):
-            raise UnsupportedSharedMemoryTarget
+            return None
         tcgen = dgrad_tcgen05(c)
         meta = c.kwargs
         subtiles = meta.get("N_SUBTILES", 1)
@@ -641,7 +640,7 @@ def dgrad_mma_smem(c, args):
     if b.dtype not in (torch.bfloat16, torch.float16) or not (
         a.is_contiguous() or hopper and vectorizable_rows(a, alignment=32)
     ):
-        raise UnsupportedSharedMemoryTarget
+        return None
     b_rows = b.is_contiguous() or hopper and vectorizable_rows(b, alignment=32)
     if hopper and b_rows:
         if dgrad_wgmma(c):
@@ -662,7 +661,7 @@ def dgrad_mma_smem(c, args):
             return _mma_sync_smem(c, args)
     sm12x = major == 12
     if not (hopper or is_sm10x() or sm12x) or not b_rows:
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")

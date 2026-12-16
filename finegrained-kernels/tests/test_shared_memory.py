@@ -332,6 +332,27 @@ def test_tensor_grouped_shared_matches_compiled_limit(static, gathered, act_fn, 
     assert_compiled_shared_limit(kernel, launch, shared.fp8_dot_smem)
 
 
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))
+@pytest.mark.parametrize("gate", (False, True))
+def test_hopper_dense_mx_warpgroup_shared_matches_compiled_limit(cuda_arch, weights, gate):
+    problem = Problem(weights=weights, gate=gate, bias=gate, N=1024, K=2048, S=128)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.matmul.mx_dynamic_matmul_kernel
+    launch = capture_launch(kernel, _op, problem, "matmul", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["COMPUTE_MODE"] == "dot_scaled" and not c.kwargs.get("WARP_SPEC")
+        and not c.kwargs.get("PERSISTENT") and c.kwargs["BLOCK_SIZE_M"] in (64, 128) and c.num_warps >= 4
+    ]
+    assert_compiled_shared_limit(
+        kernel, launch, dense.mx_dynamic_2d_smem, configs=configs,
+        mma_path=lambda c: (c.num_warps, c.kwargs["BLOCK_SIZE_M"], c.num_stages == 2),
+    )
+
+
 @pytest.mark.slow
 @requires_triton_38
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8", "nvfp4"))

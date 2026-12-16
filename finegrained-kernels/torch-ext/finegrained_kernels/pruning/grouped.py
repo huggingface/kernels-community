@@ -56,7 +56,6 @@ from .shared import (
     tcgen05_accumulator_columns,
     tcgen05_dot,
     tma_operands,
-    UnsupportedSharedMemoryTarget,
     vectorizable_rows,
     weight_rows,
 )
@@ -529,11 +528,11 @@ def _block_fp8_grouped_store_smem(c, args, bm, rows, rings, scale_scratch=0):
 def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
     """Value rings, descriptor barriers and block-scale reduction scratch."""
     if not is_nvidia() or not is_triton_greater_or_equal("3.8"):
-        raise UnsupportedSharedMemoryTarget
+        return None
     major, minor = torch.cuda.get_device_capability()
     emulated = (major, minor) == (8, 9)
     if not (emulated or major in (9, 12)):
-        raise UnsupportedSharedMemoryTarget
+        return None
     offset_a, offset_b = (args[k].data_ptr() % 16 != 0 for k in ("A", "B"))
 
     stages, sets = c.num_stages, c.num_stages - 1
@@ -600,7 +599,7 @@ def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
     return size
 
 
-def block_static_grouped_smem(c, args) -> int:
+def block_static_grouped_smem(c, args) -> int | None:
     """Operand and epilogue staging for the grouped static FP8 dot."""
     meta = c.kwargs
     bm, bn, bk = (config_dim(c, args, f"BLOCK_SIZE_{axis}") for axis in "MNK")
@@ -657,7 +656,7 @@ def block_static_grouped_smem(c, args) -> int:
     return shared_memory_end(sets * (a_tile + b_tile) + converted, ready)
 
 
-def block_dynamic_grouped_smem(c, args) -> int:
+def block_dynamic_grouped_smem(c, args) -> int | None:
     """Shared rings and software scale exchanges of the grouped dynamic FP8 dot."""
     meta = c.kwargs
     bm, bn, bk = (config_dim(c, args, f"BLOCK_SIZE_{axis}") for axis in "MNK")
@@ -736,10 +735,10 @@ def block_dynamic_grouped_smem(c, args) -> int:
 def full_precision_grouped_smem(c, args) -> int | None:
     """Allocation of the grouped BF16/FP16 dot, including the persistent store."""
     if not (is_nvidia() and is_triton_greater_or_equal("3.8")):
-        raise UnsupportedSharedMemoryTarget
+        return None
     major, minor = torch.cuda.get_device_capability()
     if major not in (8, 9, 10, 12):
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
@@ -1339,10 +1338,10 @@ def _mx_grouped_fp4_dot_smem(c, args, bm, rows, bk):
     return max(loop, _mx_grouped_dot_store_smem(c, args, bm))
 
 
-def mx_grouped_smem(c, args) -> int:
+def mx_grouped_smem(c, args) -> int | None:
     """Operand and scale rings, compiler conversions, and barriers for grouped MX."""
     if not is_sm10x():
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
@@ -1487,7 +1486,7 @@ def mx_grouped_tmem(c, args):
     return allocated_tmem_columns(columns)
 
 
-def mx_weight_only_grouped_smem(c, args) -> int:
+def mx_weight_only_grouped_smem(c, args) -> int | None:
     """``mx_weight_only_matmul_grouped_kernel``: bf16/fp16 A tiles and raw MX weight tiles (FP4 packed), each
     ``num_stages`` deep under warp specialization with a TMA load, else ``num_stages - 1``, plus the arm's restaged
     tile: the ``dot_scaled`` upcast MMA reads a bf16 copy of A (a TMA-fed warp-specialized loop also stages its
@@ -1497,12 +1496,12 @@ def mx_weight_only_grouped_smem(c, args) -> int:
     k = c.kwargs
     if k["COMPUTE_MODE"] == "scalar":
         if not (is_nvidia() and is_triton_greater_or_equal("3.8")):
-            raise UnsupportedSharedMemoryTarget
+            return None
         if any(not t.is_contiguous() or t.data_ptr() % 16 for t in (args["A"], args["B"], args["Bs"])):
-            raise UnsupportedSharedMemoryTarget
+            return None
         major, _ = torch.cuda.get_device_capability()
         if major not in (8, 9, 10, 12):
-            raise UnsupportedSharedMemoryTarget
+            return None
         bk = k["BLOCK_SIZE_K"]
         panel = 4 * 32 * c.num_warps
         # The contiguous input converts a warp panel on Hopper and newer.
@@ -1519,7 +1518,7 @@ def mx_weight_only_grouped_smem(c, args) -> int:
         return max(token, sums)
 
     if not is_sm10x():
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
     bm, bk, stages = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages

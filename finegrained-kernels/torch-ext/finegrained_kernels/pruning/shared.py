@@ -883,14 +883,10 @@ def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
     return is_sm10x() and m_rows >= 64 and num_warps in (4, 8)
 
 
-class UnsupportedSharedMemoryTarget(Exception):
-    """The allocation formula does not cover this lowering on the active target or Triton release."""
-
-
 def exact_memory_pruner(smem, tmem=None, fallback=None):
     """Filter by allocation bytes and optional tensor-memory columns.
 
-    A model can delegate a candidate by returning None or raising UnsupportedSharedMemoryTarget.
+    A model returns None when it does not cover a candidate.
     """
 
     def prune(configs, named_args, **kwargs):
@@ -898,13 +894,7 @@ def exact_memory_pruner(smem, tmem=None, fallback=None):
         if not is_nvidia():
             return configs if fallback is None else fallback(configs, named_args, **kwargs)
         limit = sm_shared_memory_limit()
-        sizes = []
-        for c in configs:
-            try:
-                size = smem(c, args)
-            except UnsupportedSharedMemoryTarget:
-                size = None
-            sizes.append((c, size))
+        sizes = [(c, smem(c, args)) for c in configs]
         compatibility = None
         if fallback is not None and any(size is None for _, size in sizes):
             compatibility = {id(c) for c in fallback(configs, named_args, **kwargs)}
@@ -1241,7 +1231,7 @@ def _grouped_fp8_sm12x_smem(c, args, a, b):
     return a if args["A"].element_size() > 1 and async_a and async_b else a + b
 
 
-def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
+def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int | None:
     """The FP8 ``tl.dot`` K loops (per-tensor / row-wise grouped and block-dynamic 2D). Buffered sets: the weight
     tile ``num_stages`` deep on tcgen05, else ``num_stages - 1``; A the same when FP8, ``num_stages - 1`` when a raw
     bf16 tile the loop quantizes. A 16-warp specialized pointer loop is not pipelined: one FP8 A tile, plus one weight
@@ -1261,7 +1251,7 @@ def fp8_dot_smem(c, args, pointer_ws_extra_set: bool = False) -> int:
         and is_triton_greater_or_equal("3.8")
     )
     if not (is_sm10x() or hopper_grouped or consumer_grouped or ada_grouped):
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
     rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
@@ -1364,7 +1354,7 @@ def _grouped_fp8_swapped_smem(bm, rows, bk, a_ring, b_ring, stages, warps):
     return shared_memory_end(size, (8,) * 5)  # two barrier pairs and the dot wait barrier
 
 
-def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
+def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
     """The grouped weight-only K loops (bf16/fp16 activations against weights decoded in registers: block-FP8, MX,
     INT). Buffered sets: A ``num_stages`` deep on an unswapped tcgen05 dot or a warp-specialized TMA load, else
     ``num_stages - 1``; raw weights ``num_stages`` deep under warp specialization with a TMA load, else
@@ -1375,7 +1365,7 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int:
     Measured fit verdicts: 48420 block-FP8 and 42608 INT compiled configs over 15 launches, none mispredicted.
     ``two_d``: the dense 2D kernels' loop differences (see ``weight_only_2d_smem``)."""
     if not is_sm10x():
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
 

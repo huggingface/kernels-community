@@ -30,19 +30,18 @@ from .shared import (
     tcgen05_dot,
     tma_operands,
     vectorizable_rows,
-    UnsupportedSharedMemoryTarget,
     token_row_stages,
     weight_rows,
 )
 
 
-def dgrad_batched_smem(c, args) -> int:
+def dgrad_batched_smem(c, args) -> int | None:
     """Shared layout exchange for the batched gradient's FP32 scalar reduction."""
     if not (is_nvidia() and is_triton_greater_or_equal("3.8")):
-        raise UnsupportedSharedMemoryTarget
+        return None
     major, _ = torch.cuda.get_device_capability()
     if major not in (8, 9, 10, 12):
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "NK")
     warps = c.num_warps
@@ -112,10 +111,10 @@ def dgrad_batched_smem(c, args) -> int:
     return max(reduction, store, dy_tile, scale)
 
 
-def int_weight_only_batched_smem(c, args) -> int:
+def int_weight_only_batched_smem(c, args) -> int | None:
     """Shared staging for the batched integer-weight dot and scalar reduction."""
     if not is_sm10x():
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
     rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
@@ -329,23 +328,23 @@ def tensor_batched_buffers(c, args):
     return tiles, barriers, scratch
 
 
-def tensor_batched_smem(c, args) -> int:
+def tensor_batched_smem(c, args) -> int | None:
     if not is_nvidia():
-        raise UnsupportedSharedMemoryTarget
+        return None
     major, minor = torch.cuda.get_device_capability()
     if major != 10 and not ((major in (9, 12) or (major, minor) == (8, 9)) and is_triton_greater_or_equal("3.8")):
-        raise UnsupportedSharedMemoryTarget
+        return None
     tiles, barriers, scratch = tensor_batched_buffers(c, args)
     return shared_memory_end(sum(tiles) + scratch, barriers)
 
 
-def full_precision_batched_smem(c, args) -> int:
+def full_precision_batched_smem(c, args) -> int | None:
     """Value rings and the synchronous token conversion of a batched BF16/FP16 dot."""
     if not is_nvidia():
-        raise UnsupportedSharedMemoryTarget
+        return None
     major, _ = torch.cuda.get_device_capability()
     if major != 10 and not (major in (8, 9, 12) and is_triton_greater_or_equal("3.8")):
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
@@ -381,14 +380,14 @@ def full_precision_batched_smem(c, args) -> int:
     return shared_memory_end(a_bytes + b_bytes, ready)
 
 
-def block_fp8_weight_only_batched_smem(c, args) -> int:
+def block_fp8_weight_only_batched_smem(c, args) -> int | None:
     """Shared staging of the batched FP8 weight-only dot and its block scales."""
     if not (is_nvidia() and is_triton_greater_or_equal("3.8")):
-        raise UnsupportedSharedMemoryTarget
+        return None
     major, minor = torch.cuda.get_device_capability()
     ada = (major, minor) == (8, 9)
     if not (ada or major in (9, 10, 12)):
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     meta = c.kwargs
     bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
@@ -517,16 +516,16 @@ def block_fp8_weight_only_batched_smem(c, args) -> int:
     return mainloop
 
 
-def block_fp8_batched_smem(c, args) -> int:
+def block_fp8_batched_smem(c, args) -> int | None:
     """Value rings and scale conversion in the static and dynamic block-FP8 loops."""
     if not is_nvidia():
-        raise UnsupportedSharedMemoryTarget
+        return None
     major, minor = torch.cuda.get_device_capability()
     emulated = (major, minor) == (8, 9)
     if not (major == 10 or is_triton_greater_or_equal("3.8") and (emulated or major in (9, 12))):
-        raise UnsupportedSharedMemoryTarget
+        return None
     if any(args[name].stride(-1) != 1 for name in ("A", "B")):
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
     bm, bn, bk = (config_dim(c, args, f"BLOCK_SIZE_{axis}") for axis in "MNK")
@@ -628,10 +627,10 @@ def _mx_batched_scalar_smem(c, args, rows, bk, weight_row_bytes, tma_b):
     return max(store, token, reduced)
 
 
-def mx_batched_smem(c, args) -> int:
+def mx_batched_smem(c, args) -> int | None:
     """Weight and scale rings, token staging, and barriers in the batched scaled dot."""
     if not is_sm10x():
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
     rows = weight_rows(args, k["BLOCK_SIZE_N"])

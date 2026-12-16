@@ -25,6 +25,7 @@ from ..compat import (
     get_active_device_type,
     is_nvidia,
     is_sm10x,
+    is_sm90,
     is_triton_greater_or_equal,
     NVFP4_SCALE_GROUP_K,
     pipeline_autotuning_configs,
@@ -54,10 +55,10 @@ from .shared import (
     tcgen05_accumulator_columns,
     tcgen05_dot,
     tma_operands,
-    UnsupportedSharedMemoryTarget,
     TMEM_COLUMNS,
     token_row_stages,
     warp_mma_descriptor_smem,
+    vectorizable_rows,
     weight_only_grouped_smem,
     weight_rows,
 )
@@ -578,10 +579,10 @@ def _tensor_2d_streams_activation(args):
 def full_precision_2d_smem(c, args) -> int | None:
     """Shared operand staging, MMA barriers, and layout exchanges of the plain dense dot."""
     if not (is_nvidia() and is_triton_greater_or_equal("3.8")):
-        raise UnsupportedSharedMemoryTarget
+        return None
     major, minor = torch.cuda.get_device_capability()
     if major not in (8, 9, 10, 12):
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
     bm, bn, bk = (k[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
@@ -914,7 +915,7 @@ def _tensor_2d_mma_sync_smem(c, args):
     return shared_memory_end(a_bytes + b_bytes, (8 * sets,) * 2 if tma else ())
 
 
-def tensor_2d_smem(c, args) -> int:
+def tensor_2d_smem(c, args) -> int | None:
     if not is_sm10x():
         arch = _tensor_2d_cuda_arch()
         if arch == 89 and is_triton_greater_or_equal("3.8"):
@@ -923,7 +924,7 @@ def tensor_2d_smem(c, args) -> int:
             return _tensor_2d_mma_sync_smem(c, args)
         if arch == 121 and is_triton_greater_or_equal("3.9"):
             return _tensor_2d_mma_sync_smem(c, args)
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
     if k.get("SWAP_AB"):
@@ -1109,17 +1110,17 @@ def _fp8_2d_ada_smem(c, args, bk, *, scale_in_loop=False):
     return max(loop, store)
 
 
-def block_static_2d_smem(c, args) -> int:
+def block_static_2d_smem(c, args) -> int | None:
     """Operand rings, column-scale exchange, and pipeline barriers for the static FP8 dot."""
     if not is_triton_greater_or_equal("3.8"):
-        raise UnsupportedSharedMemoryTarget
+        return None
     if not is_sm10x():
         arch = _tensor_2d_cuda_arch()
         if arch == 89:
             return _fp8_2d_ada_smem(c, args, args["block_k"], scale_in_loop=True)
         if arch in (90, 120) or arch == 121 and is_triton_greater_or_equal("3.9"):
             return _block_static_2d_mma_sync_smem(c, args, arch)
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     meta = c.kwargs
     bm, bn, bk = meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_N"], args["block_k"]
@@ -1262,7 +1263,7 @@ def _block_dynamic_2d_warp_mma_smem(c, args, bm, bn, rows, arch):
     return shared_memory_end(shared_memory_end(ring, ready), (reduction,), alignment=128)
 
 
-def block_dynamic_2d_smem(c, args) -> int:
+def block_dynamic_2d_smem(c, args) -> int | None:
     """Shared allocations for the block-scaled FP8 dot."""
     k = c.kwargs
     bm, bn, stages = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_N"], c.num_stages
@@ -1271,7 +1272,7 @@ def block_dynamic_2d_smem(c, args) -> int:
     if not is_sm10x():
         arch = _tensor_2d_cuda_arch()
         if arch not in (89, 90, 120, 121) or not is_triton_greater_or_equal("3.8"):
-            raise UnsupportedSharedMemoryTarget
+            return None
         return _block_dynamic_2d_warp_mma_smem(c, args, bm, bn, rows, arch)
 
     if is_triton_greater_or_equal("3.8") and persistent:
@@ -1383,7 +1384,7 @@ def int_2d_descriptor_smem(c, args):
     return None
 
 
-def weight_only_2d_smem(c, args) -> int:
+def weight_only_2d_smem(c, args) -> int | None:
     """The dense 2D weight-only K loops (``block_fp8_weight_only_matmul_2d_kernel``,
     ``int_weight_only_matmul_2d_kernel``): ``weight_only_grouped_smem`` with ``two_d``, plus
 
@@ -1397,7 +1398,7 @@ def weight_only_2d_smem(c, args) -> int:
 
     Measured fit verdicts: 53960 block-FP8 and 52600 INT compiled configs over 9 launches, none mispredicted."""
     if not is_sm10x():
-        raise UnsupportedSharedMemoryTarget
+        return None
     if (modeled := int_2d_descriptor_smem(c, args)) is not None:
         return modeled
 
@@ -1426,7 +1427,52 @@ def weight_only_2d_smem(c, args) -> int:
     return a_sets * bm * bk * a.element_size() + (stages - 1) * weight_set + decoded + barriers
 
 
-def mx_dynamic_2d_smem(c, args) -> int:
+def hopper_mx_dynamic_2d_smem(c, args):
+    """Raw activation and packed weight rings for Hopper's BF16 warp-group dot."""
+    m = c.kwargs
+    bm, bn, bk = (m[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    a, b = args["A"], args["B"]
+    fp4 = b.dtype in FP4_STORAGE
+    if not (
+        a.dtype == torch.bfloat16 and (fp4 or b.dtype == torch.float8_e4m3fn)
+        and vectorizable_rows(a, alignment=32) and vectorizable_rows(b, alignment=32)
+        and args["Bs"].dtype == torch.uint8 and vectorizable_rows(args["Bs"]) and args["SCALE_GROUP_K"] == 32
+        and not args.get("LORA_RANK") and args.get("PreAct") is None
+        and args.get("OUTPUT_FORMAT") is None and not args.get("SWIZZLED_SCALES")
+        and args.get("ACTIVATION_FORMAT") == ("mxfp4" if fp4 else "mxfp8")
+        and args["C"].dtype == torch.bfloat16
+        and m.get("COMPUTE_MODE") == "dot_scaled" and not m.get("WARP_SPEC") and not m.get("SWAP_AB")
+        and not m.get("PERSISTENT") and m.get("SPLIT_K", 1) == 1 and bm in (64, 128) and c.num_warps >= 4
+    ):
+        return None
+
+    sets, warps = c.num_stages - 1, c.num_warps
+    tma_a, tma_b = tma_operands(c)
+    rows = weight_rows(args, bn)
+    packed = rows * k_bytes(b, bk)
+    activation = 2 * bm * bk
+    weights = sets * packed if tma_b or packed >= 128 * warps else 0
+    groups = bk // args["SCALE_GROUP_K"]
+    scale_tile = rows * groups
+    newer = is_triton_greater_or_equal("3.9")
+    # Narrow scale panels use a broadcast layout with four contiguous
+    # scale bytes per active lane. Two-column panels cannot issue cp.async.
+    replicated_scales = (fp4 or newer) and scale_tile <= 16 * warps
+    streams_scales = groups >= 4 and (
+        replicated_scales or affine_scales_stream(args["Bs"], rows, groups, warps)
+    )
+    scale = sets * scale_tile if streams_scales else 0
+    if newer and not fp4 and not tma_b and warps == 16 and bm == 64 and rows == 32 and groups == 16:
+        # The scale conversion overlaps the encoded activation tile in this
+        # layout. With BM=128 it reuses the decoded weight's slot.
+        scale += scale_tile
+    # Triton 3.8 keeps a decoded activation beside the BF16 weight. The
+    # Triton 3.9 activation conversion reuses the decoded weight's slot.
+    loop = sets * activation + weights + scale + 2 * rows * bk + (0 if newer else activation)
+    return shared_memory_end(loop, (8 * sets,) * (tma_a + tma_b))
+
+
+def mx_dynamic_2d_smem(c, args) -> int | None:
     """``mx_dynamic_matmul_kernel``'s K loop, on pre-quantized activations or a raw bf16 tile it quantizes inline.
     One buffered set is A (packed FP4 / FP8, or the raw bf16 tile) and the weight tile (byte-padded for a mixed
     FP8 x FP4 native MMA), ``num_stages`` deep when TMA-loaded under warp specialization or as swizzled-scale
@@ -1439,8 +1485,10 @@ def mx_dynamic_2d_smem(c, args) -> int:
     ``rows x BK >= 64K`` (a pre-quantized A also needs ``BM x BK >= 64K``) or a raw-A ``rows x BK < 16K`` (measured).
     Measured fit verdicts: 28695 compiled configs over 13 launches (MXFP8/MXFP4/NVFP4, swizzled and affine scales,
     raw and pre-quantized activations), none mispredicted."""
+    if is_sm90() and is_triton_greater_or_equal("3.8"):
+        return hopper_mx_dynamic_2d_smem(c, args)
     if not is_sm10x():
-        raise UnsupportedSharedMemoryTarget
+        return None
 
     k = c.kwargs
     rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
@@ -1595,7 +1643,7 @@ def _mx_weight_only_scaled_smem(c, args, bm, rows, bk):
 def mx_weight_only_2d_smem(c, args):
     """Operand rings and scale exchange for dense register-decoded MX weights."""
     if not (is_sm10x() and is_triton_greater_or_equal("3.8")):
-        raise UnsupportedSharedMemoryTarget
+        return None
     meta = c.kwargs
     if meta.get("WARP_SPEC") or meta.get("SWAP_AB"):
         return None
