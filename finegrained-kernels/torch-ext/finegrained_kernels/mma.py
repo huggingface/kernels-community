@@ -1344,12 +1344,12 @@ def block_dynamic_dot(
 
 @triton.jit
 def static_dot(acc, a, b, b_s, SWAP_AB: tl.constexpr, BLOCK_SIZE_K: tl.constexpr, FAKE_BATCH: tl.constexpr):
-    """static format K-step: plain (swap-aware) fp8 dot + per-K-block weight rescale. FAKE_BATCH
-    (single-token decode) routes the rescale down the weight-row (M) dim; else it broadcasts across
-    the N columns. The per-tensor activation scale is applied post-loop."""
+    """static format K-step: plain (swap-aware) fp8 dot + per-K-block weight rescale. The swapped
+    fake batch puts weight rows on M. Otherwise the weight scale broadcasts across N.
+    The per-tensor activation scale is applied after the loop."""
     b_sd = decode_group_scale(b_s)
     d = fp8_dot(a, b, SWAP_AB, BLOCK_SIZE_K)
-    if FAKE_BATCH:
+    if FAKE_BATCH and SWAP_AB:
         acc = tl.fma(d, b_sd[:, None], acc)
     else:
         acc = tl.fma(d, b_sd[None, :], acc)

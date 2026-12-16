@@ -394,6 +394,7 @@ def dequant_block_fp8_weight_tile(
     expert,
     offs_n,
     offs_k,
+    k_off,
     stride_scale_e,
     stride_scale_n,
     stride_scale_k,
@@ -406,12 +407,11 @@ def dequant_block_fp8_weight_tile(
     """Rescale an FP8 tile to the raw activation dtype, retaining coarse block scales.
 
     Gate/up weight rows alternate per value; their scale rows alternate per block.
-    ``offs_k`` is a contiguous K tile starting at a multiple of its width.
+    ``offs_k`` starts at the scalar ``k_off``, a multiple of the tile width.
     """
     scale_n = weight_scale_rows(offs_n, BLOCK_N, GATE_SCALES)
     tile_k: tl.constexpr = offs_k.shape[0]
-    first_k = tl.min(offs_k, 0)
-    tl.device_assert(first_k % tile_k == 0, "weight K tiles must start on their tile grid")
+    tl.device_assert(k_off % tile_k == 0, "weight K tiles must start on their tile grid")
     if BLOCK_K % tile_k == 0 or tile_k % BLOCK_K == 0:
         # Broadcast compact K-group scales rather than staging a full FP32 tile.
         groups: tl.constexpr = max(tile_k // BLOCK_K, 1)
@@ -419,7 +419,7 @@ def dequant_block_fp8_weight_tile(
             Scales
             + expert * stride_scale_e
             + scale_n[:, None] * stride_scale_n
-            + (first_k // BLOCK_K + tl.arange(0, groups)[None, :]) * stride_scale_k
+            + (k_off // BLOCK_K + tl.arange(0, groups)[None, :]) * stride_scale_k
         )
         scales = decode_group_scale(tl.load(ptrs))
         if SWAP_AB:
