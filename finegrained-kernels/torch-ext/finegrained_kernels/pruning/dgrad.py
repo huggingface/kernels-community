@@ -25,6 +25,7 @@ from .dgrad_quantized import (
     dgrad_mma_v2_quantized_smem,
     hopper_quantized_dgrad_smem,
     quantized_dgrad_smem,
+    single_integer_decode_panel,
     sm12_quantized_mma_smem,
 )
 from .shared import (
@@ -577,7 +578,7 @@ def dgrad_mma_smem(c, args):
         integer_subtiles = subtiles > 1 and integer in (2, 4) and (
             all(descriptors) or descriptors[1] and args.get("ScatterIdx") is None
             and args["Bs"].dtype == torch.bfloat16
-            and (weight_values >= 32768 or weight_values <= 4096 and is_triton_greater_or_equal("3.9"))
+            and (weight_values >= 32768 or single_integer_decode_panel(c) and is_triton_greater_or_equal("3.9"))
         )
         if subtiles > 1 or meta.get("WARP_SPEC") and any(descriptors):
             if not tcgen or a.dtype != torch.bfloat16:

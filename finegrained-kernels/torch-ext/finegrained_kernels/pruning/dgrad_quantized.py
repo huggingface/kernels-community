@@ -230,6 +230,12 @@ def _weight_descriptor_subtile_queues(stages, newer):
     return queues + ((16, 16) + (8,) * 6 if newer else (16,) + (8,) * 9)
 
 
+def single_integer_decode_panel(c):
+    """Whether both subtiles reuse one layout exchange on Triton 3.9."""
+    values = c.kwargs["BLOCK_SIZE_N"] * c.kwargs["BLOCK_SIZE_K"]
+    return values <= 4096 or values == 8192 and c.num_warps == 4
+
+
 def _integer_weight_descriptor_subtile_smem(c, args, rings, scale_panel):
     """Shared rings for two independent INT2/4 decode workers and a pointer activation."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
@@ -238,18 +244,19 @@ def _integer_weight_descriptor_subtile_smem(c, args, rings, scale_panel):
     values = bn * bk
     queues = _weight_descriptor_subtile_queues(stages, newer)
     state = weight_descriptor_worker_warps(c, narrow_integer=True)
-    if newer and values <= 4096:
+    if newer and single_integer_decode_panel(c):
         # Both packed tiles reuse one unpacked exchange. The scale conversion
         # needs at most two 64-byte layout repetitions.
+        exchange = min(values, 1024 * warps)
         if scale_panel < 64:
-            return warp_shared_memory_end(rings + values, state, queues)
+            return warp_shared_memory_end(rings + exchange, state, queues)
         scales = min(scale_panel, 128)
         # Eight worker IDs fit between the single-barrier slots.
         padding = 16 * (state > 8)
-        if 8 * stages > 32:
+        if 8 * stages > 32 and values <= 4096:
             # Long ready/empty arrays may intervene between the completion slots.
             padding += 16 * (2 if scales == 64 else args["INT_BITS"] == 2)
-        return shared_memory_end(rings + values + scales, queues) + padding
+        return shared_memory_end(rings + exchange + scales, queues) + padding
 
     # Each reduction step exchanges one register panel of BF16 weights.
     exchange = 2 * 1024 * warps
