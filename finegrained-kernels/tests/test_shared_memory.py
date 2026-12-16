@@ -1961,30 +1961,50 @@ def test_block_fp8_weight_only_batched_shared_matches_compiled_limit(weights, ga
 
 @requires_triton_38
 @pytest.mark.parametrize("weights", ("fp8_tensor", "fp8_128x128"))
-@pytest.mark.parametrize("op", ("matmul", "grouped"))
-def test_block_fp8_weight_only_tile_shared_matches_compiled_limit(weights, op):
-    problem = Problem(weights=weights, activation_format="bf16", S=16, N=2048, K=2048)
+@pytest.mark.parametrize(
+    "cuda_arch,op,gate",
+    ((100, "matmul", False), (100, "grouped", False), (90, "matmul", False), (90, "matmul", True),
+     (90, "grouped", False), (90, "grouped", True), (90, "sorted", False)),
+)
+def test_block_fp8_weight_only_tile_shared_matches_compiled_limit(cuda_arch, weights, op, gate):
+    problem = Problem(
+        weights=weights, activation_format="bf16", gate=gate, bias=gate,
+        S=128 if cuda_arch == 90 else 16, N=2048, K=2048,
+    )
     a, ids = _routed(problem)
     b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
     if op == "matmul":
         kernel = internals.matmul.block_fp8_weight_only_matmul_2d_kernel
         model = dense.weight_only_2d_smem
+        operator = internals.matmul.block_fp8_weight_only_matmul_2d
     else:
         kernel = block_fp8_weight_only_matmul_grouped_kernel
         model = shared.weight_only_grouped_smem
-    launch = capture_launch(kernel, _op, problem, op, a, ids, b, scales, global_scale)
-    limit = shared.sm_shared_memory_limit()
+        operator = internals.grouped.block_fp8_weight_only_matmul_grouped
+    with patch.object(operator.paths, "forced", "inline_dequant"):
+        if op == "sorted":
+            starts = torch.arange(problem.E + 1, dtype=torch.int32) * (problem.S // problem.E)
+            launch = capture_launch(
+                kernel, finegrained_kernels.matmul_grouped, a, b, None, scales,
+                expert_start=starts, activation_format="bf16",
+            )
+        else:
+            launch = capture_launch(kernel, _op, problem, op, a, ids, b, scales, global_scale)
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)
         if not c.kwargs["WARP_SPEC"] and c.kwargs["SCALE_MODE"] == "tile"
     ]
-    assert configs
-    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
-    for config in allocation_cases(configs, launch, model, limit):
-        compiled = allocate_config(kernel, config, launch)
-        predicted = model(config, launch)
-        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
-        assert (repr(config) in kept) == (compiled.shared <= limit), str(config)
+    if cuda_arch == 90:
+        configs = [
+            c for c in configs
+            if not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1
+            and c.kwargs["BLOCK_SIZE_M"] >= 64 and c.num_warps >= 4
+            and shared.weight_rows(launch, c.kwargs["BLOCK_SIZE_N"]) * c.kwargs["BLOCK_SIZE_K"] >= 128 * c.num_warps
+        ]
+    assert_compiled_shared_limit(
+        kernel, launch, model, configs=configs,
+        mma_path=(lambda c: c.num_warps) if cuda_arch == 90 else None,
+    )
 
 
 @requires_triton_38

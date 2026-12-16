@@ -1397,6 +1397,8 @@ def weight_only_2d_smem(c, args) -> int | None:
       conversion scratch below BM=64).
 
     Measured fit verdicts: 53960 block-FP8 and 52600 INT compiled configs over 9 launches, none mispredicted."""
+    if is_sm90():
+        return weight_only_grouped_smem(c, args, two_d=True)
     if not is_sm10x():
         return None
     if (modeled := int_2d_descriptor_smem(c, args)) is not None:

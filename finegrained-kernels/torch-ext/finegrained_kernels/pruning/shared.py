@@ -1356,32 +1356,44 @@ def _grouped_fp8_swapped_smem(bm, rows, bk, a_ring, b_ring, stages, warps):
 
 def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
     """The grouped weight-only K loops (bf16/fp16 activations against weights decoded in registers: block-FP8, MX,
-    INT). Buffered sets: A ``num_stages`` deep on an unswapped tcgen05 dot or a warp-specialized TMA load, else
+    INT). Buffered sets: A ``num_stages`` deep on an unswapped tcgen05 or WGMMA dot or a warp-specialized TMA load, else
     ``num_stages - 1``; raw weights ``num_stages`` deep under warp specialization with a TMA load, else
     ``num_stages - 1``; block-FP8 scale tiles ``num_stages - 1`` deep; one mbarrier per TMA-loaded set. The
-    decoded weight tile is staged for an unswapped tcgen05 dot (a swapped one keeps it in tensor memory), and for an
+    decoded weight tile is staged for unswapped tcgen05 and WGMMA dots, and for an
     ``mma.sync`` dot when an INT tile with its group scale applied (``SCALE_MODE="tile"``) needs a layout change:
     symmetric from BM=64 or up to 64 values a thread, with zero points from BM=64 and one weight row a thread.
     Measured fit verdicts: 48420 block-FP8 and 42608 INT compiled configs over 15 launches, none mispredicted.
     ``two_d``: the dense 2D kernels' loop differences (see ``weight_only_2d_smem``)."""
-    if not is_sm10x():
+    hopper = is_sm90() and is_triton_greater_or_equal("3.8")
+    if not (is_sm10x() or hopper):
         return None
 
     k = c.kwargs
 
     if k.get("COMPUTE_MODE") == "scalar":
-        return 0
+        return None if hopper else 0
 
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
     bm, bk, stages, warps = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
     a, b = args["A"], args["B"]
+    if hopper and not (
+        a.dtype == args["C"].dtype == torch.bfloat16 and b.dtype == FP8_DTYPE
+        and args["Bs"].dtype == torch.float32 and args["Bs"].is_contiguous()
+        and vectorizable_rows(a, alignment=32) and vectorizable_rows(b, alignment=32)
+        and args.get("PreAct") is None and args.get("RoutedIdx") is None
+        and all(args.get(name) is None or args[name].dtype == torch.int32 for name in ("GatherIdx", "ScatterIdx"))
+        and bm >= 64 and warps >= 4 and rows * bk >= 128 * warps
+        and not k.get("SWAP_AB") and not k.get("WARP_SPEC") and k.get("K_SLICES", 1) == 1
+        and k.get("SCALE_MODE", "tile") == "tile"
+    ):
+        return None
     int_words = b.dtype == torch.uint32
     # an integer weight is uint32 words of 32 // bits K values: bits / 8 bytes per K per row
     b_k = bk * 4 * b.shape[-1] // args["K"] if int_words else k_bytes(b, bk)
     swap, ws = k.get("SWAP_AB"), k.get("WARP_SPEC")
     tc = tcgen05_dot(rows if swap else bm, warps)
     tma_a, tma_b = tma_operands(c)
-    a_sets = stages if (tc and not swap) or (ws and tma_a) else stages - 1
+    a_sets = stages if ((tc or hopper) and not swap) or (ws and tma_a) else stages - 1
     b_sets = stages if ws and tma_b else stages - 1
     block_scaled = "BLOCK_K" in args and args["Bs"].shape[-1] > 1
     unpipelined = ws and not tc and not tma_b and not int_words
@@ -1414,7 +1426,7 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
     ):
         return _grouped_fp8_swapped_smem(bm, rows, bk, a_sets * bm * bk * a.element_size(), weight_tiles, stages, warps)
 
-    staged = tc and not swap
+    staged = (tc or hopper) and not swap
 
     if two_d and not tc and int_words and bm < 64:
         # the 2D INT mma.sync loop stages the decoded tile for INT8 up to 64 values a thread, for INT4/INT2 only when
@@ -1456,10 +1468,10 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
 
     buffers = a_sets * bm * bk * a.element_size() + weight_tiles + (stages - 1) * scales + decoded
     if b.dtype == FP8_DTYPE and not ws and k.get("SCALE_MODE", "tile") == "tile" and is_triton_greater_or_equal("3.8"):
-        if tc and not swap:
+        if (tc or hopper) and not swap:
             # The separately pipelined A and B copies have their own ready barriers.
             ready = tuple(8 * sets for enabled, sets in ((tma_a, a_sets), (tma_b, b_sets)) if enabled)
-            return shared_memory_end(buffers, ready + (16,))
+            return shared_memory_end(buffers, ready + ((16,) if tc else ()))
         if tc:
             # The two transfers share a ready array when the decoded weight stays in TMEM.
             ready = (8 * b_sets,) if tma_a or tma_b else ()
