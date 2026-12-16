@@ -1157,10 +1157,11 @@ def test_hopper_swapped_integer_dgrad_shared_matches_compiled_limit(cuda_arch, o
 @requires_triton_38
 @pytest.mark.parametrize("bits", (2, 4))
 @pytest.mark.parametrize("grouped", (False, True))
-def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):
+@pytest.mark.parametrize("group_size", (32, 128))
+def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped, group_size):
     n = k = 1024
     experts = 4 if grouped else 1
-    weights, scales, _ = WEIGHTS[f"int{bits}"]["make"](n, k, experts)
+    weights, scales, _ = WEIGHTS[f"int{bits}"]["make"](n, k, experts, group=group_size)
     dy = torch.zeros((256, n), device=weights.device, dtype=torch.bfloat16)
     backward = internals.backward
     group_k = k // scales.shape[-1]
@@ -1175,9 +1176,19 @@ def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped):
         launch = capture_launch(
             kernel, backward.dgrad_matmul_2d, dy, weights[0], scales[0], group_k, 1, int_bits=bits,
         )
+    configs = configs_without_shared_memory_pruning(kernel, launch)
+    dgrad = internals.pruning.dgrad
+    weight_descriptors = [
+        c for c in configs if c.kwargs.get("N_SUBTILES") == 2 and shared.tma_operands(c) == (False, True)
+        and dgrad.dgrad_tcgen05(c) and c.kwargs["BLOCK_SIZE_N"] * c.kwargs["BLOCK_SIZE_K"] >= 32768
+    ]
+    assert_compiled_shared_limit(
+        kernel, launch, dgrad.dgrad_mma_smem, configs=weight_descriptors,
+        tensor_memory=dgrad.dgrad_mma_tmem, mma_path=lambda c: (c.num_warps, min(c.num_stages, 3)),
+    )
     sample = {
         (config.kwargs["A_MEMORY_MODE"], config.kwargs["BLOCK_SIZE_K"]): config
-        for config in configs_without_shared_memory_pruning(kernel, launch)
+        for config in configs
         if config.num_warps == 4 and config.num_stages == 2 and config.kwargs["WARP_SPEC"]
         and config.kwargs.get("N_SUBTILES") == 2 and config.kwargs["BLOCK_SIZE_M"] == 64
         and config.kwargs["BLOCK_SIZE_N"] == 128 and config.kwargs["BLOCK_SIZE_K"] in (128, 256)

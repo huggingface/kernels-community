@@ -225,19 +225,49 @@ def weight_descriptor_worker_warps(c, *, narrow_integer=False):
     return warp_partition_state(c.num_warps, registers, minimum)
 
 
+def _weight_descriptor_subtile_queues(stages, newer):
+    queues = (8 * stages,) * 4
+    return queues + ((16, 16) + (8,) * 6 if newer else (16,) + (8,) * 9)
+
+
+def _integer_weight_descriptor_subtile_smem(c, args, rings, scale_panel):
+    """Shared rings for two independent INT2/4 decode workers and a pointer activation."""
+    bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    stages, warps = c.num_stages, c.num_warps
+    newer = is_triton_greater_or_equal("3.9")
+    # Each reduction step exchanges one register panel of BF16 weights.
+    exchange = 2 * 1024 * warps
+    narrow_a = bm * bn == 4096 and bk == 512
+    if newer:
+        # A single refill can leave the scale panel live outside the decoder.
+        # INT4 can place it inside the packed-ring slot when the activation is wider.
+        full_panel = bn * bk == 4 * 1024 * warps and warps == 8
+        if stages == 2 and full_panel and scale_panel >= 64 * warps and (args["INT_BITS"] == 2 or narrow_a):
+            exchange += scale_panel
+    else:
+        rings -= bm * bn  # The two subtiles share one activation refill.
+        if narrow_a and warps == 4 and stages == 2 and scale_panel >= 64 * warps:
+            exchange += min(scale_panel, 128 * warps)
+        elif narrow_a and warps == 8 and stages <= 3 and scale_panel >= 64 * warps:
+            exchange += (4 - stages) * scale_panel
+    state = weight_descriptor_worker_warps(c, narrow_integer=True)
+    return warp_shared_memory_end(rings + exchange, state, _weight_descriptor_subtile_queues(stages, newer))
+
+
 def _fp8_weight_descriptor_subtile_smem(c, args, rings, scale_bytes):
     """The FP8 decode and pointer activation have separate producer partitions."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     stages, warps = c.num_stages, c.num_warps
     gathered = args.get("ScatterIdx") is not None
     rings += 4 * bm * gathered
-    queues = (8 * stages,) * 4
+    newer = is_triton_greater_or_equal("3.9")
+    queues = _weight_descriptor_subtile_queues(stages, newer)
     state = weight_descriptor_worker_warps(c)
     narrow = bn * bk == 2048
-    if is_triton_greater_or_equal("3.9"):
+    if newer:
         if narrow and (stages == 2 or gathered and stages in (4, 5)):
             state = 0  # The worker IDs occupy completion-barrier padding.
-        return warp_shared_memory_end(rings + scale_bytes, state, queues + (16, 16) + (8,) * 6)
+        return warp_shared_memory_end(rings + scale_bytes, state, queues)
 
     # The older pipeline shares one activation half-tile and has a separate MMA worker.
     rings -= bm * bn
@@ -245,7 +275,7 @@ def _fp8_weight_descriptor_subtile_smem(c, args, rings, scale_bytes):
         state = 0
     elif gathered and (bn, bk, warps, stages) == (32, 128, 4, 3):
         state = 0
-    return warp_shared_memory_end(rings + scale_bytes, state, queues + (16,) + (8,) * 9)
+    return warp_shared_memory_end(rings + scale_bytes, state, queues)
 
 
 def _fp4_subtile_scale_exchange(scale_tile, decode_warps, warps, e4m3, newer):
@@ -617,8 +647,11 @@ def quantized_dgrad_smem(c, args, tcgen):
                     return _fp4_descriptor_subtile_smem(c, args, rings, full_scale, e4m3_scales)
             if fp32_scales:
                 return _fp8_descriptor_subtile_smem(c, args, rings, scale, b_values)
-        if fp32_scales and tma_b:
-            return _fp8_weight_descriptor_subtile_smem(c, args, rings, scale)
+        if tma_b:
+            if integer in (2, 4):
+                return _integer_weight_descriptor_subtile_smem(c, args, rings, full_scale)
+            if fp32_scales:
+                return _fp8_weight_descriptor_subtile_smem(c, args, rings, scale)
         # The MMA keeps a decoded tile and uses independent accumulator slots for the subtiles.
         exchange = 0
         if fp32_scales and bk >= group and bn <= args["SCALE_ROW_DIV"] and sets > 1:
