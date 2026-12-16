@@ -236,6 +236,14 @@ def single_integer_decode_panel(c):
     return values <= 4096 or values == 8192 and c.num_warps == 4
 
 
+def integer_weight_descriptor_subtiles(c):
+    """Covered decode layouts for an aligned pointer A and descriptor B."""
+    values = c.kwargs["BLOCK_SIZE_N"] * c.kwargs["BLOCK_SIZE_K"]
+    return values >= 32768 or is_triton_greater_or_equal("3.9") and (
+        single_integer_decode_panel(c) or values == 16384 and c.num_warps == 4
+    )
+
+
 def _integer_weight_descriptor_subtile_smem(c, args, rings, scale_panel):
     """Shared rings for two independent INT2/4 decode workers and a pointer activation."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
@@ -257,6 +265,19 @@ def _integer_weight_descriptor_subtile_smem(c, args, rings, scale_panel):
             # Long ready/empty arrays may intervene between the completion slots.
             padding += 16 * (2 if scales == 64 else args["INT_BITS"] == 2)
         return shared_memory_end(rings + exchange + scales, queues) + padding
+
+    if newer and values == 16384:
+        # The first worker exchanges a full register panel. The second worker
+        # either exchanges half a panel or retains a narrow weight in registers.
+        panel = 1024 * warps
+        if bn < 64 and bm < 128:
+            return shared_memory_end(rings + panel + min(128, scale_panel), queues)
+        live = rings + panel + panel // 2
+        store = args["C"].element_size() * bm * bk // 4
+        if store > live:
+            # The output exchange reuses both MMA completion slots.
+            return warp_shared_memory_end(store, state, (8 * stages,) * 4 + (8,) * 6)
+        return warp_shared_memory_end(live, state, queues)
 
     # Each reduction step exchanges one register panel of BF16 weights.
     exchange = 2 * 1024 * warps
