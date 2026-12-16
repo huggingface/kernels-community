@@ -605,6 +605,14 @@ def dgrad_mma_smem(c, args):
                     fp8_affine = (
                         not integer and args["WEIGHT_VALUES_PER_BYTE"] == 1 and args["Bs"].dtype == torch.float32
                     )
+                    if (
+                        not integer and symmetric and args["WEIGHT_VALUES_PER_BYTE"] == 2
+                        and args["Bs"].dtype == torch.uint8 and args["SCALE_GROUP_K"] == 32
+                        and a.dtype == args["C"].dtype == torch.bfloat16 and "STORE" not in args
+                        and not meta.get("WARP_SPEC")
+                        and vectorizable_rows(a, alignment=32) and vectorizable_rows(b, alignment=32)
+                    ):
+                        return hopper_quantized_dgrad_smem(c, args, wgmma)
                     if not (integer and symmetric or fp8_affine):
                         return None
                     if not wgmma:

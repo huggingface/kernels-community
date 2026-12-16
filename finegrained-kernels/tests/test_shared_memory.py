@@ -1349,6 +1349,30 @@ def test_hopper_swapped_integer_dgrad_shared_matches_compiled_limit(cuda_arch, o
 
 @requires_triton_38
 @pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("rows", (1, 2, 8, 16))
+def test_hopper_swapped_mxfp4_dgrad_shared_matches_compiled_limit(cuda_arch, rows):
+    n, k = 1024, 2048
+    backward = internals.backward
+    dgrad = internals.pruning.dgrad
+    kernel = backward.dgrad_matmul_2d_kernel
+    b, scales, _ = WEIGHTS["mxfp4"]["make"](n, k, 1)
+    b, scales, group, row_div = backward._dgrad_operands(b, scales)
+    dy = torch.zeros((rows, n), dtype=torch.bfloat16)
+    launch = capture_launch(kernel, backward.dgrad_matmul_2d, dy, b[0], scales[0], group, row_div)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs.get("SWAP_AB") and not c.kwargs.get("WARP_SPEC")
+    ]
+
+    def mma_path(c):
+        bm, bn = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MN")
+        return dgrad.dgrad_wgmma(c), c.num_warps, 2 * bm * bn >= 128 * c.num_warps
+
+    assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs, mma_path=mma_path)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
 @pytest.mark.parametrize("weight", ("fp8_tensor", "fp8_rowwise", "fp8_128x128"))
 @pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
 @pytest.mark.parametrize("rows,offset", ((1, False), (2, True), (8, False), (16, False), (16, True)))
@@ -2023,12 +2047,13 @@ def test_block_fp8_weight_only_tile_shared_matches_compiled_limit(cuda_arch, wei
         configs = [
             c for c in configs
             if not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1
-            and c.kwargs["BLOCK_SIZE_M"] >= 64 and c.num_warps >= 4
             and shared.weight_rows(launch, c.kwargs["BLOCK_SIZE_N"]) * c.kwargs["BLOCK_SIZE_K"] >= 128 * c.num_warps
         ]
+    def hopper_mma(c):
+        return c.num_warps, c.kwargs["BLOCK_SIZE_M"] >= 64 and c.num_warps >= 4
+
     assert_compiled_shared_limit(
-        kernel, launch, model, configs=configs,
-        mma_path=(lambda c: c.num_warps) if cuda_arch == 90 else None,
+        kernel, launch, model, configs=configs, mma_path=hopper_mma if cuda_arch == 90 else None,
     )
 
 

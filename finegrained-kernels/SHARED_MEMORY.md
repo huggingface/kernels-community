@@ -128,6 +128,10 @@ The source gives each thread two adjacent BF16 values after unpacking. The desti
 come from the MMA tile. A change in the warp split can halve the shared exchange even when the
 encoded weight rings stay the same.
 
+The swapped Hopper MXFP4 loop uses the same calculation for the descriptor-fed weight. The packed
+copy width defines the source layout after FP4 decoding. The target is WGMMA's register operand.
+Triton 3.8 also materializes a BF16 weight tile beside this exchange.
+
 For concurrent warp partitions, check whether the allocator initially overlays their scratch slots.
 Hopper's WGMMA specialization can place two consumer exchanges at the same initial offset, then move
 the second exchange and any conflicting rings. The final extent follows from the ring and exchange

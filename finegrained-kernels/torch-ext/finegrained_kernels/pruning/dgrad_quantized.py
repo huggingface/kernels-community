@@ -4,7 +4,13 @@ import torch
 import triton
 
 from ..compat import is_triton_greater_or_equal
-from .layout import mma_v2_integer_decode_scratch, mma_v2_output_scratch, mma_v2_sliced_a_scratch, wgmma_output_scratch
+from .layout import (
+    mma_v2_integer_decode_scratch,
+    mma_v2_output_scratch,
+    mma_v2_sliced_a_scratch,
+    wgmma_fp4_weight_scratch,
+    wgmma_output_scratch,
+)
 from .shared import (
     mma_v2_store_smem,
     persistent_store_smem,
@@ -586,6 +592,11 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
                 # The indexed or asymmetric path retains one decoded register repetition.
                 per_warp //= 2
             decoded = min(decoded, per_warp * warps)
+    elif fp4 and swapped_wgmma and tma_b and not synchronous:
+        # A descriptor-fed FP4 tile exchanges one register panel before WGMMA.
+        # Triton 3.8 also stages the converted BF16 operand.
+        panel = wgmma_fp4_weight_scratch(bn, bk, warps)
+        decoded = panel if newer else decoded + panel
     elif fp32_scales:
         # With swapped operands WGMMA accepts the descriptor-fed decoded
         # weight from registers. The pointer path still stages it.
@@ -607,6 +618,12 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
             # At sixteen warps a specialized 64-column tile exchanges both encoded panels.
             panel = 1024 if meta.get("WARP_SPEC") and warps == 16 and bk == 64 else 512
             decoded = min(b_values, panel * warps)
+    swapped_fp4 = fp4 and meta.get("SWAP_AB")
+    synchronous_tma = swapped_fp4 and not wgmma and newer and tma_a and a_tile == 64
+    if swapped_fp4 and not wgmma and (synchronous or synchronous_tma):
+        # The synchronous activation exchange or descriptor refill can reuse
+        # the decoded weight slot. A single 64-byte TMA refill waits in that slot.
+        activation = 0
     alias_activation = cast and not cast_swapped_fp8 or (
         newer and integer in (2, 4) and tma_b and not rounded and (not wgmma or swapped_wgmma)
     )
@@ -618,8 +635,8 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
         # per pipelined step even when both raw operands arrive by TMA.
         activation += a_tile * (not synchronous)
         ready = (8 * sets * (tma_a or tma_b),)
-    elif wgmma or cast:
-        ready = (8 * a_sets * tma_a, 8 * sets * tma_b)
+    elif wgmma or cast or swapped_fp4:
+        ready = (8 * a_sets * (tma_a and not synchronous_tma), 8 * sets * tma_b)
     else:
         ready = (8 * sets * (tma_a or tma_b),)
     loop = activation + sets * b_tile * bool(tma_b or integer) + decoded + scales
@@ -628,6 +645,8 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     width = 4 if "STORE" in args or split else args["C"].element_size()
     if integer and (rounded or args.get("Bz") is not None or args.get("Perm") is not None):
         return max(loop, _dgrad_output_smem(bm, bk, warps, args, split=split, wgmma=wgmma))
+    if swapped_fp4 and not wgmma:
+        return max(loop, _dgrad_output_smem(bm, bk, warps, args, split=split, transpose=True))
     store = wgmma_store_smem(bm, bk, warps, width) if wgmma else mma_v2_store_smem(bm, bk, bk, warps, width)
     return max(loop, store)
 

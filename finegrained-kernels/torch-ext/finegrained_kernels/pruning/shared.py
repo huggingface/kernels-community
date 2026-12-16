@@ -1382,7 +1382,7 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
         and vectorizable_rows(a, alignment=32) and vectorizable_rows(b, alignment=32)
         and args.get("PreAct") is None and args.get("RoutedIdx") is None
         and all(args.get(name) is None or args[name].dtype == torch.int32 for name in ("GatherIdx", "ScatterIdx"))
-        and bm >= 64 and warps >= 4 and rows * bk >= 128 * warps
+        and rows * bk >= 128 * warps
         and not k.get("SWAP_AB") and not k.get("WARP_SPEC") and k.get("K_SLICES", 1) == 1
         and k.get("SCALE_MODE", "tile") == "tile"
     ):
@@ -1392,8 +1392,9 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
     b_k = bk * 4 * b.shape[-1] // args["K"] if int_words else k_bytes(b, bk)
     swap, ws = k.get("SWAP_AB"), k.get("WARP_SPEC")
     tc = tcgen05_dot(rows if swap else bm, warps)
+    wgmma = hopper and bm >= 64 and warps >= 4
     tma_a, tma_b = tma_operands(c)
-    a_sets = stages if ((tc or hopper) and not swap) or (ws and tma_a) else stages - 1
+    a_sets = stages if ((tc or wgmma) and not swap) or (ws and tma_a) else stages - 1
     b_sets = stages if ws and tma_b else stages - 1
     block_scaled = "BLOCK_K" in args and args["Bs"].shape[-1] > 1
     unpipelined = ws and not tc and not tma_b and not int_words
@@ -1426,7 +1427,7 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
     ):
         return _grouped_fp8_swapped_smem(bm, rows, bk, a_sets * bm * bk * a.element_size(), weight_tiles, stages, warps)
 
-    staged = (tc or hopper) and not swap
+    staged = (tc or wgmma) and not swap
 
     if two_d and not tc and int_words and bm < 64:
         # the 2D INT mma.sync loop stages the decoded tile for INT8 up to 64 values a thread, for INT4/INT2 only when
@@ -1468,7 +1469,7 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
 
     buffers = a_sets * bm * bk * a.element_size() + weight_tiles + (stages - 1) * scales + decoded
     if b.dtype == FP8_DTYPE and not ws and k.get("SCALE_MODE", "tile") == "tile" and is_triton_greater_or_equal("3.8"):
-        if (tc or hopper) and not swap:
+        if (tc or wgmma) and not swap:
             # The separately pipelined A and B copies have their own ready barriers.
             ready = tuple(8 * sets for enabled, sets in ((tma_a, a_sets), (tma_b, b_sets)) if enabled)
             return shared_memory_end(buffers, ready + ((16,) if tc else ()))

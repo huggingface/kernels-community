@@ -236,3 +236,25 @@ def wgmma_output_scratch(rows, cols, warps, width, *, vector):
     shape = rows, cols
     source = _accumulator_layout(shape, (row_warps, col_warps), instr_cols, (0, 1))
     return _exchange_bytes(rows * cols, width, source, _blocked_layout(shape, warps, vector), True)
+
+
+
+@lru_cache(maxsize=256)
+def wgmma_fp4_weight_scratch(rows, bk, warps):
+    """Shared exchange from a decoded MXFP4 descriptor to WGMMA's register operand."""
+    # A 16-byte packed load decodes to 32 contiguous BF16 values. Smaller
+    # tiles spread those values over the available lanes before decoding.
+    regs_k = min(32, bk * rows // (32 * warps))
+    lanes_k = min(32, bk // regs_k)
+    levels = (((regs_k, 1), (0, 1)), ((lanes_k, 32 // lanes_k), (0, 1)), ((1, warps), (0, 1)))
+    regs, lanes, warp_bits, repeats = _layout_bases((bk, rows), levels)
+    source = (regs + repeats, lanes, warp_bits)
+
+    # WGMMA's register operand distributes eight K values over the lane
+    # group, with the other lane bits selecting groups of four weight rows.
+    n_regs = (rows // 2, 1, *_axis_bits(8, rows // 2))
+    k_regs = (8, *_axis_bits(16 * warps, bk))
+    mma_regs = n_regs + tuple(bit * rows for bit in k_regs)
+    mma_lanes = (2, 4, rows, 2 * rows, 4 * rows)
+    mma_warps = tuple(bit * rows if bit < bk else 0 for bit in _axis_bits(16, 16 * warps))
+    return _exchange_bytes(bk * rows, 2, source, (mma_regs, mma_lanes, mma_warps), True)
