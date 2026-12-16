@@ -150,8 +150,8 @@ from .pruning.shared import (
     block_within_dim_pruner,
     compose_pruners,
     descriptor_support_pruner,
-    legacy_memory_pruner as exact_memory_pruner,
-    fp8_dot_smem,
+    exact_memory_pruner,
+    fp8_dot_smem as fp8_dot_smem,
     fp8_dot_warp_pruner,
     gate_stacked_tmem_trap_pruner,
     group_size_m_pruner,
@@ -177,10 +177,13 @@ from .pruning.dense import (
     block_dynamic_2d_warp_spec_pruner,
     block_dynamic_mma_width_pruner,
     block_m_cap_pruner,
+    block_static_2d_smem,
+    block_static_2d_tmem,
     descriptor_needs_prequant_pruner,
     fp4_act_gate_warp_spec_pruner,
     fp4_activation_unpack_pruner,
     fp8_dot_tmem,
+    full_precision_2d_smem,
     int_2d_warp_spec_pruner,
     matched_memory_modes_pruner,
     mx_2d_dot_scope_pruner,
@@ -188,6 +191,8 @@ from .pruning.dense import (
     mx_auxiliary_pruner,
     mx_dynamic_2d_smem,
     mx_matmul_configs,
+    mx_weight_only_2d_smem,
+    mx_weight_only_2d_tmem,
     native_mma_m_pruner,
     nvfp4_requant_warps_pruner,
     persistent_tmem_pruner,
@@ -195,6 +200,8 @@ from .pruning.dense import (
     scalar_max_m_pruner,
     swap_decode_scope_pruner,
     tensor_2d_configs,
+    tensor_2d_smem,
+    tensor_2d_warp_spec_pruner,
     weight_only_2d_smem,
 )
 
@@ -612,7 +619,8 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
             swap_decode_scope_pruner(),
             native_mma_m_pruner(),
             descriptor_support_pruner(),
-            exact_memory_pruner(fp8_dot_smem, fp8_dot_tmem, fallback=smem_pruner(raw_a_staged=True)),
+            tensor_2d_warp_spec_pruner(),
+            exact_memory_pruner(tensor_2d_smem, fp8_dot_tmem, fallback=smem_pruner()),
         )
     },
 )
@@ -849,7 +857,7 @@ def w8a8_tensor_dynamic_fp8_matmul_kernel(
             descriptor_needs_prequant_pruner(),
             matched_memory_modes_pruner(),
             descriptor_support_pruner(),
-            smem_pruner("block_k"),
+            exact_memory_pruner(block_static_2d_smem, block_static_2d_tmem, fallback=smem_pruner("block_k")),
         )
     },
 )
@@ -1526,7 +1534,7 @@ assert all(
             gate_stacked_tmem_trap_pruner(),
             warp_spec_compile_guard_pruner(),
             descriptor_support_pruner(),
-            smem_pruner("BLOCK_SIZE_K"),
+            exact_memory_pruner(mx_weight_only_2d_smem, mx_weight_only_2d_tmem, fallback=smem_pruner()),
         )
     },
 )
@@ -1797,7 +1805,7 @@ def split_k_reduce(
             warp_spec_compile_guard_pruner(),
             int_2d_warp_spec_pruner(),
             descriptor_support_pruner(),
-            exact_memory_pruner(weight_only_2d_smem, weight_only_grouped_tmem, fallback=smem_pruner("BLOCK_SIZE_K")),
+            exact_memory_pruner(weight_only_2d_smem, weight_only_grouped_tmem, fallback=smem_pruner()),
         )
     },
 )
@@ -2271,9 +2279,9 @@ def block_fp8_weight_only_matmul_2d_kernel(
             matched_memory_modes_pruner(),
             descriptor_support_pruner(),
             gate_stacked_tmem_trap_pruner(),
-            smem_pruner(),
             warp_spec_compile_guard_pruner(),
             k_slices_pruner(),
+            exact_memory_pruner(full_precision_2d_smem, fallback=smem_pruner()),
         )
     },
 )
@@ -2762,7 +2770,7 @@ def w8a8_tensor_dynamic_fp8_matmul(
 
     C = A.new_empty(A.shape[:-1] + (gate_out_cols(N, gate, act_fn),), dtype=output_dtype)
     # placeholder boxes, re-bound per tuned config by rebind_tiled_descriptors
-    a_descriptor = TensorDescriptor(qA, [a_rows, K], [K, 1], [1, 16])
+    a_descriptor = TensorDescriptor(qA, [a_rows, K], list(qA.stride()), [1, 16]) if can_back_descriptor(qA) else None
     b_descriptor = weight_descriptor(B, [1, 16])
 
     pre_act = pre_activation_buffer(M, N, C, save_pre_activation and gate and act_fn is not None)
