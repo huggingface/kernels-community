@@ -36,6 +36,7 @@ from .shared import (
     sliced_mma_reduction_smem,
     tcgen05_dot,
     tma_operands,
+    vectorizable_rows,
     warp_mma_descriptor_smem,
     warp_partition_state,
     warp_partition_warps,
@@ -496,13 +497,6 @@ def _hopper_narrow_warp_mma_smem(c, args):
     return max(_aligned_buffers(live, *queues), store)
 
 
-def _vectorizable_rows(tensor, alignment=16):
-    return (
-        tensor.stride(-1) == 1 and tensor.data_ptr() % 16 == 0
-        and all(stride > 0 and stride * tensor.element_size() % alignment == 0 for stride in tensor.stride()[:-1])
-    )
-
-
 def dgrad_mma_smem(c, args):
     """Shared allocation of the dense and grouped dgrad loops."""
     a, b = args["A"], args["B"]
@@ -512,9 +506,9 @@ def dgrad_mma_smem(c, args):
     if args["Bs"] is not None:
         # On warp MMA and WGMMA, aligned row padding preserves the operand copy layout.
         padded_rows = major in (8, 9, 12)
-        if not (a.is_contiguous() or padded_rows and _vectorizable_rows(a)):
+        if not (a.is_contiguous() or padded_rows and vectorizable_rows(a)):
             raise UnsupportedSharedMemoryTarget
-        weight_row_major = b.is_contiguous() or padded_rows and _vectorizable_rows(b)
+        weight_row_major = b.is_contiguous() or padded_rows and vectorizable_rows(b)
         integer = args["INT_BITS"]
         if major == 8 and (integer or minor == 9) and weight_row_major:
             meta = c.kwargs
@@ -599,12 +593,10 @@ def dgrad_mma_smem(c, args):
         return quantized_dgrad_smem(c, args, tcgen)
     hopper = major == 9
     if b.dtype not in (torch.bfloat16, torch.float16) or not (
-        a.is_contiguous() or hopper and _vectorizable_rows(a, alignment=32)
+        a.is_contiguous() or hopper and vectorizable_rows(a, alignment=32)
     ):
         raise UnsupportedSharedMemoryTarget
-    b_rows = b.is_contiguous() or hopper and _vectorizable_rows(b, alignment=32)
-    if hopper and c.kwargs.get("WARP_SPEC") and not (a.is_contiguous() and b.is_contiguous()):
-        return None
+    b_rows = b.is_contiguous() or hopper and vectorizable_rows(b, alignment=32)
     if hopper and b_rows:
         if dgrad_wgmma(c):
             if c.kwargs.get("WARP_SPEC") and c.num_warps == 4:

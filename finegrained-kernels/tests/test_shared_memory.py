@@ -807,8 +807,6 @@ def _assert_full_precision_dgrad_shared(layout, offset, output_dtype, cast, cuda
         configs = configs_without_shared_memory_pruning(kernel, launch)
     kept = {repr(config) for config in kernel.early_config_prune(kernel.configs, launch)}
     if cuda_arch == 90:
-        if pad_operands:
-            configs = [c for c in configs if not c.kwargs.get("WARP_SPEC")]
         narrow_subtiles = [
             c for c in configs if c.kwargs.get("N_SUBTILES", 1) > 1
             and c.kwargs["BLOCK_SIZE_M"] < 64 and c.kwargs.get("WARP_SPEC") and not c.kwargs.get("SWAP_AB")

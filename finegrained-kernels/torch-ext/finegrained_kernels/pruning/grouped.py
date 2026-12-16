@@ -56,6 +56,7 @@ from .shared import (
     tcgen05_dot,
     tma_operands,
     UnsupportedSharedMemoryTarget,
+    vectorizable_rows,
     weight_rows,
 )
 
@@ -96,7 +97,7 @@ def dgrad_layout_pruner(min_rows: int = 16):
         if (
             meta.get("WARP_SPEC") and c.num_warps == 4 and "STORE" not in args and args.get("Bs") is None
             and dgrad_wgmma(c) and is_sm90() and is_triton_greater_or_equal("3.8")
-            and args["A"].is_contiguous() and args["B"].is_contiguous()
+            and all(t.is_contiguous() or vectorizable_rows(t, alignment=32) for t in (args["A"], args["B"]))
         ):
             # H100, Triton 3.8/3.9: 3,500+ measured partition or descriptor failures outside this WGMMA geometry.
             if not (tma_a and meta["BLOCK_SIZE_M"] == 64 and meta["BLOCK_SIZE_K"] <= 128):

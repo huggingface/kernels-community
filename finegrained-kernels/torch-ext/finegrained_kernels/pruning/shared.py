@@ -944,6 +944,13 @@ def epilogue_store_scratch(c, args):
     return bm * cols * out.element_size() // 4
 
 
+def vectorizable_rows(tensor, alignment=16):
+    return (
+        tensor.stride(-1) == 1 and tensor.data_ptr() % 16 == 0
+        and all(stride > 0 and stride * tensor.element_size() % alignment == 0 for stride in tensor.stride()[:-1])
+    )
+
+
 def tma_operands(c) -> tuple[bool, bool]:
     """Whether A and B arrive by TMA (any non-pointer memory mode)."""
     k = c.kwargs
