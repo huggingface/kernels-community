@@ -1181,11 +1181,18 @@ def test_dgrad_integer_descriptor_subtile_relayout(bits, grouped, group_size):
     dgrad = internals.pruning.dgrad
     weight_descriptors = [
         c for c in configs if c.kwargs.get("N_SUBTILES") == 2 and shared.tma_operands(c) == (False, True)
-        and dgrad.dgrad_tcgen05(c) and c.kwargs["BLOCK_SIZE_N"] * c.kwargs["BLOCK_SIZE_K"] >= 32768
+        and dgrad.dgrad_tcgen05(c)
+        and (
+            c.kwargs["BLOCK_SIZE_N"] * c.kwargs["BLOCK_SIZE_K"] >= 32768
+            or shared.is_triton_greater_or_equal("3.9") and c.kwargs["BLOCK_SIZE_N"] * c.kwargs["BLOCK_SIZE_K"] <= 4096
+        )
     ]
     assert_compiled_shared_limit(
         kernel, launch, dgrad.dgrad_mma_smem, configs=weight_descriptors,
-        tensor_memory=dgrad.dgrad_mma_tmem, mma_path=lambda c: (c.num_warps, min(c.num_stages, 3)),
+        tensor_memory=dgrad.dgrad_mma_tmem,
+        mma_path=lambda c: (
+            c.num_warps, c.num_stages > 4, c.kwargs["BLOCK_SIZE_N"] * c.kwargs["BLOCK_SIZE_K"] <= 4096,
+        ),
     )
     sample = {
         (config.kwargs["A_MEMORY_MODE"], config.kwargs["BLOCK_SIZE_K"]): config

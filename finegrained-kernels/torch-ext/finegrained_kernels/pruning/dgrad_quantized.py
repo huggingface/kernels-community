@@ -235,13 +235,29 @@ def _integer_weight_descriptor_subtile_smem(c, args, rings, scale_panel):
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     stages, warps = c.num_stages, c.num_warps
     newer = is_triton_greater_or_equal("3.9")
+    values = bn * bk
+    queues = _weight_descriptor_subtile_queues(stages, newer)
+    state = weight_descriptor_worker_warps(c, narrow_integer=True)
+    if newer and values <= 4096:
+        # Both packed tiles reuse one unpacked exchange. The scale conversion
+        # needs at most two 64-byte layout repetitions.
+        if scale_panel < 64:
+            return warp_shared_memory_end(rings + values, state, queues)
+        scales = min(scale_panel, 128)
+        # Eight worker IDs fit between the single-barrier slots.
+        padding = 16 * (state > 8)
+        if 8 * stages > 32:
+            # Long ready/empty arrays may intervene between the completion slots.
+            padding += 16 * (2 if scales == 64 else args["INT_BITS"] == 2)
+        return shared_memory_end(rings + values + scales, queues) + padding
+
     # Each reduction step exchanges one register panel of BF16 weights.
     exchange = 2 * 1024 * warps
     narrow_a = bm * bn == 4096 and bk == 512
     if newer:
         # A single refill can leave the scale panel live outside the decoder.
         # INT4 can place it inside the packed-ring slot when the activation is wider.
-        full_panel = bn * bk == 4 * 1024 * warps and warps == 8
+        full_panel = values == 4 * 1024 * warps and warps == 8
         if stages == 2 and full_panel and scale_panel >= 64 * warps and (args["INT_BITS"] == 2 or narrow_a):
             exchange += scale_panel
     else:
@@ -250,8 +266,7 @@ def _integer_weight_descriptor_subtile_smem(c, args, rings, scale_panel):
             exchange += min(scale_panel, 128 * warps)
         elif narrow_a and warps == 8 and stages <= 3 and scale_panel >= 64 * warps:
             exchange += (4 - stages) * scale_panel
-    state = weight_descriptor_worker_warps(c, narrow_integer=True)
-    return warp_shared_memory_end(rings + exchange, state, _weight_descriptor_subtile_queues(stages, newer))
+    return warp_shared_memory_end(rings + exchange, state, queues)
 
 
 def _fp8_weight_descriptor_subtile_smem(c, args, rings, scale_bytes):

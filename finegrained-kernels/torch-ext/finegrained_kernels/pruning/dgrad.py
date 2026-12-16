@@ -573,9 +573,11 @@ def dgrad_mma_smem(c, args):
         exponent_subtiles = affine_subtiles and args["Bs"].dtype == torch.uint8 and (
             args["SCALE_GROUP_K"] == 32 or args["SCALE_GROUP_K"] == args["SCALE_ROW_DIV"] == 128
         )
+        weight_values = meta["BLOCK_SIZE_N"] * meta["BLOCK_SIZE_K"]
         integer_subtiles = subtiles > 1 and integer in (2, 4) and (
             all(descriptors) or descriptors[1] and args.get("ScatterIdx") is None
-            and args["Bs"].dtype == torch.bfloat16 and meta["BLOCK_SIZE_N"] * meta["BLOCK_SIZE_K"] >= 32768
+            and args["Bs"].dtype == torch.bfloat16
+            and (weight_values >= 32768 or weight_values <= 4096 and is_triton_greater_or_equal("3.9"))
         )
         if subtiles > 1 or meta.get("WARP_SPEC") and any(descriptors):
             if not tcgen or a.dtype != torch.bfloat16:
