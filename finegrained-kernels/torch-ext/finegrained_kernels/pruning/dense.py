@@ -627,7 +627,9 @@ def full_precision_2d_smem(c, args) -> int | None:
             if args.get("PreAct") is not None:
                 store = max(store, mma_v2_store_smem(bm, rows, rows, warps, args["PreAct"].element_size()))
             return max(loop, store)
-        if ws and not (major == 8 and tma and not swap):
+        # H100, Triton 3.8/3.9: these warp counts matched the ordinary ring allocation in 164 probes.
+        hopper_wide = major == 9 and warps >= 8
+        if ws and not (hopper_wide or major == 8 and tma and not swap):
             return None
         wgmma = major == 9 and (rows if swap else bm) >= 64 and warps >= 4 and (not swap or bm >= 8)
         sets = stages if wgmma else stages - 1
@@ -644,7 +646,7 @@ def full_precision_2d_smem(c, args) -> int | None:
         b_live = (sets if b_aligned else 1) * b_tile
         if not swap or wgmma:
             return b_live + (sets if a_aligned else 1) * a_tile
-        if a_aligned:
+        if a_aligned and not (ws and hopper_wide and a_tile < 128 * warps):
             return b_live + sets * a_tile
         if major == 9:
             # A synchronous activation in the swapped MMA v2 dot converts one warp-distributed panel.

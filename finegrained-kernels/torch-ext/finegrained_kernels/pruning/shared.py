@@ -1376,9 +1376,16 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
     rows = weight_rows(args, k["BLOCK_SIZE_N"])
     bm, bk, stages, warps = k["BLOCK_SIZE_M"], k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
     a, b = args["A"], args["B"]
+    wgmma = hopper and bm >= 64 and warps >= 4
+    hopper_int4 = (
+        wgmma and b.dtype == torch.uint32 and args.get("INT_BITS") == 4 and args.get("SCALE_GROUP_K") == 128
+        and args["Bs"].dtype == torch.bfloat16 and bk <= 256
+        and all(args.get(name) is None for name in ("Bz", "Perm", "BsGlobal", "AsGlobal", "ACT_QUANT"))
+    )
     if hopper and not (
-        a.dtype == args["C"].dtype == torch.bfloat16 and b.dtype == FP8_DTYPE
-        and args["Bs"].dtype == torch.float32 and args["Bs"].is_contiguous()
+        a.dtype == args["C"].dtype == torch.bfloat16
+        and (hopper_int4 or b.dtype == FP8_DTYPE and args["Bs"].dtype == torch.float32)
+        and args["Bs"].is_contiguous()
         and vectorizable_rows(a, alignment=32) and vectorizable_rows(b, alignment=32)
         and args.get("PreAct") is None and args.get("RoutedIdx") is None
         and all(args.get(name) is None or args[name].dtype == torch.int32 for name in ("GatherIdx", "ScatterIdx"))
@@ -1392,7 +1399,6 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
     b_k = bk * 4 * b.shape[-1] // args["K"] if int_words else k_bytes(b, bk)
     swap, ws = k.get("SWAP_AB"), k.get("WARP_SPEC")
     tc = tcgen05_dot(rows if swap else bm, warps)
-    wgmma = hopper and bm >= 64 and warps >= 4
     tma_a, tma_b = tma_operands(c)
     a_sets = stages if ((tc or wgmma) and not swap) or (ws and tma_a) else stages - 1
     b_sets = stages if ws and tma_b else stages - 1
@@ -1467,12 +1473,21 @@ def weight_only_grouped_smem(c, args, two_d: bool = False) -> int | None:
         if swap and mode == "act":  # the scaled activation tile is restaged as the swapped MMA's operand
             decoded += bm * bk * a.element_size()
 
+    if hopper_int4 and two_d and bk == 2 * args["SCALE_GROUP_K"] and rows != 16 * warps:
+        # When both BF16 group scales are register-contiguous, the dense loop
+        # copies the four bytes as one vector. At 16 rows per warp each lane
+        # holds only one scale. The grouped loop loads these scales in registers.
+        scales = 2 * rows * args["Bs"].element_size()
+
     buffers = a_sets * bm * bk * a.element_size() + weight_tiles + (stages - 1) * scales + decoded
+    if wgmma:
+        ready = tuple(8 * sets for enabled, sets in ((tma_a, a_sets), (tma_b, b_sets)) if enabled)
+        return shared_memory_end(buffers, ready)
     if b.dtype == FP8_DTYPE and not ws and k.get("SCALE_MODE", "tile") == "tile" and is_triton_greater_or_equal("3.8"):
-        if (tc or wgmma) and not swap:
+        if tc and not swap:
             # The separately pipelined A and B copies have their own ready barriers.
             ready = tuple(8 * sets for enabled, sets in ((tma_a, a_sets), (tma_b, b_sets)) if enabled)
-            return shared_memory_end(buffers, ready + ((16,) if tc else ()))
+            return shared_memory_end(buffers, ready + (16,))
         if tc:
             # The two transfers share a ready array when the decoded weight stays in TMEM.
             ready = (8 * b_sets,) if tma_a or tma_b else ()

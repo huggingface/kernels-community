@@ -1583,6 +1583,7 @@ def test_full_precision_2d_shared_matches_compiled_limit(weights, dtype, m, gate
             c for c in configs
             if (
                 not c.kwargs["WARP_SPEC"]
+                or cuda_arch == 90 and c.num_warps >= 8
                 or cuda_arch in (80, 89, 120, 121) and not c.kwargs["SWAP_AB"]
                 or cuda_arch in (120, 121) and all(shared.tma_operands(c))
             )
@@ -2006,6 +2007,31 @@ def test_block_fp8_weight_only_batched_shared_matches_compiled_limit(weights, ga
     kernel = internals.batched.block_fp8_weight_only_matmul_batched_kernel
     launch = capture_launch(kernel, _op, problem, "batched", a, ids, b, scales, global_scale)
     assert_compiled_shared_limit(kernel, launch, internals.pruning.batched.block_fp8_weight_only_batched_smem)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("op", ("matmul", "grouped"))
+@pytest.mark.parametrize("gate", (False, True))
+def test_hopper_int4_weight_only_wgmma_shared_matches_compiled_limit(cuda_arch, op, gate):
+    problem = Problem(weights="int4", activation_format="bf16", gate=gate, bias=gate, S=128, N=1024, K=2048)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS["int4"], problem.E)
+    if op == "matmul":
+        kernel = int_weight_only_matmul_2d_kernel
+        model = dense.weight_only_2d_smem
+    else:
+        kernel = internals.grouped.int_weight_only_matmul_grouped_kernel
+        model = shared.weight_only_grouped_smem
+    launch = capture_launch(kernel, _op, problem, op, a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs.get("WARP_SPEC") and not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1
+        and c.kwargs["BLOCK_SIZE_M"] >= 64 and c.num_warps >= 4
+        and c.kwargs["BLOCK_SIZE_K"] <= 2 * launch["SCALE_GROUP_K"]
+        and shared.weight_rows(launch, c.kwargs["BLOCK_SIZE_N"]) * c.kwargs["BLOCK_SIZE_K"] >= 128 * c.num_warps
+    ]
+    assert_compiled_shared_limit(kernel, launch, model, configs=configs, mma_path=lambda c: c.num_warps)
 
 
 @requires_triton_38
