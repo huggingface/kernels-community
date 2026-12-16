@@ -1108,6 +1108,17 @@ def test_hopper_quantized_warp_specialized_shared_matches_compiled_limit(cuda_ar
 
 
 @requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("weights", ("fp8_tensor", "int4", "mxfp4"))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+def test_hopper_quantized_two_subtile_shared_matches_compiled_limit(cuda_arch, weights, layout):
+    _assert_quantized_dgrad_shared(
+        cuda_arch, weights, False, layout,
+        warp_specialized=True, input_dtype=torch.bfloat16, subtiles=2,
+    )
+
+
+@requires_triton_38
 @pytest.mark.parametrize("cuda_arch", (100,))
 @pytest.mark.parametrize("weights", ("int2", "int4", "int8", "fp8_tensor", "mxfp4"))
 @pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
@@ -1178,7 +1189,7 @@ def test_dgrad_quantized_row_padding_shared_matches_compiled_limit(cuda_arch, we
 def _assert_quantized_dgrad_shared(
     cuda_arch, weights, offset, layout, *,
     zero_group=None, zero_dtype=torch.int32, act_order=False, round_to_fp8=False, warp_specialized=False,
-    pad_operands="", input_dtype=torch.float16, tcgen05=False,
+    pad_operands="", input_dtype=torch.float16, tcgen05=False, subtiles=None,
 ):
     n, k = 1024, 2048
     experts = 1 if layout == "dense" else 4
@@ -1223,7 +1234,10 @@ def _assert_quantized_dgrad_shared(
     configs = [
         c for c in candidates
         if bool(c.kwargs.get("WARP_SPEC")) == warp_specialized
-        and (warp_specialized and cuda_arch == 100 and not tcgen05 or c.kwargs.get("N_SUBTILES", 1) == 1)
+        and (
+            subtiles is None and warp_specialized and cuda_arch == 100 and not tcgen05
+            or c.kwargs.get("N_SUBTILES", 1) == (subtiles or 1)
+        )
         and (cuda_arch >= 90 or bits or weights == "mxfp4" or c.kwargs.get("SPLIT_K", 1) == 1)
         and (not warp_specialized or cuda_arch != 90 or c.num_warps >= 8)
         and (
@@ -1238,11 +1252,19 @@ def _assert_quantized_dgrad_shared(
             c for c in configs if not dgrad.dgrad_tcgen05(c)
             and (c.kwargs.get("N_SUBTILES", 1) > 1 or any(shared.tma_operands(c)))
         ]
+    if subtiles == 2 and cuda_arch == 90:
+        configs = [c for c in configs if not c.kwargs.get("PACKED_SCHEDULE")]
     mma_path = dgrad.dgrad_wgmma if cuda_arch == 90 else dgrad.dgrad_tcgen05
-    assert_compiled_shared_limit(
-        kernel, launch, dgrad.dgrad_mma_smem, configs=configs,
-        mma_path=lambda c: (mma_path(c), c.kwargs.get("K_SLICES", 1)) if pad_operands else mma_path(c),
-    )
+
+    def lowering(c):
+        if pad_operands:
+            return mma_path(c), c.kwargs.get("K_SLICES", 1)
+        if subtiles == 2:
+            bm, bn = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MN")
+            return mma_path(c), c.num_warps, shared.tma_operands(c)[0] or bm * bn >= 128 * c.num_warps
+        return mma_path(c)
+
+    assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs, mma_path=lowering)
 
 
 @requires_triton_38

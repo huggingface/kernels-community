@@ -488,6 +488,41 @@ def _dgrad_output_smem(bm, bk, warps, args, *, split, wgmma=False, matrix_store=
     return max(store, 4 * bk) if permuted else store
 
 
+def hopper_quantized_subtile_smem(c, args, wgmma):
+    """Independent operand rings and reused decoded weight tiles in Hopper's two-subtile loop."""
+    meta = c.kwargs
+    bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    subtiles, sets, warps = meta["N_SUBTILES"], c.num_stages - 1, c.num_warps
+    tma_a, tma_b = tma_operands(c)
+    a_sets = c.num_stages if wgmma else sets
+    a_tile = 2 * bm * bn // subtiles
+    stream_a = tma_a or a_tile >= 128 * warps
+    a_ring = a_tile * (a_sets * subtiles if stream_a else 1)
+    integer = args["INT_BITS"]
+    fp4 = args["WEIGHT_VALUES_PER_BYTE"] > 1
+    bits = integer or (4 if fp4 else 8)
+    b_ring = bn * bk * bits * sets // 8 if tma_b or integer else 0
+    scale_ring = 4 * bn * max(1, bk // args["SCALE_GROUP_K"]) * sets if not (integer or fp4) else 0
+    decoded = 2 * (bn // subtiles) * bk if wgmma or not tma_b or fp4 or integer else 0
+    if integer and not wgmma:
+        per_warp = 2048 if bk == 16 * warps and bk <= 128 else 1024
+        decoded = min(decoded, per_warp * warps)
+        if tma_b and not stream_a:
+            # The synchronous activation can reuse the descriptor weight's decode scratch.
+            a_ring = max(0, a_ring - decoded)
+    # The two warp-group dots exchange the carried accumulator when the
+    # warp layout spans more M rows than the operand.
+    exchange = 4 * min(bm, 64) * min(bk, 2 * warps) if wgmma and bm < 16 * warps else 0
+    ready = ((8 * a_sets,) if tma_a and wgmma else ()) + (8 * sets,) * (tma_b or tma_a and not wgmma)
+    loop = shared_memory_end(a_ring + b_ring + scale_ring + decoded + exchange, ready * subtiles)
+    width = 4 if "STORE" in args or meta.get("SPLIT_K", 1) > 1 else args["C"].element_size()
+    store = (
+        wgmma_store_smem(bm, bk, warps, width)
+        if wgmma else mma_v2_store_smem(bm, bk, bk, warps, width, chained=True)
+    )
+    return max(loop, store)
+
+
 def hopper_quantized_dgrad_smem(c, args, wgmma):
     """Operand staging for Hopper's register-decoded weight dot."""
     meta = c.kwargs

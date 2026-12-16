@@ -115,13 +115,26 @@ def dgrad_subtile_pruner(min_rows: int = 16):
                 if bn <= 64 and bk <= 128 and bn * max(1, bk // args["SCALE_GROUP_K"]) > 64:
                     return False
         if (
-            meta.get("WARP_SPEC") and c.num_warps == 16 and sub == 1 and "STORE" not in args
-            and tma_b and is_sm90() and is_triton_greater_or_equal("3.8")
-            and getattr(args.get("Bs"), "dtype", None) == torch.uint8 and args.get("SCALE_GROUP_K") == 32
+            meta.get("WARP_SPEC") and c.num_warps == 16 and "STORE" not in args
+            and is_sm90() and is_triton_greater_or_equal("3.8") and args.get("Bs") is not None
             and (meta["BLOCK_SIZE_M"], meta["BLOCK_SIZE_N"], meta["BLOCK_SIZE_K"]) == (128, 64, 512)
         ):
-            # H100, Triton 3.8/3.9: this MXFP4/MXFP8 tile exceeded PTXAS's 128-register budget.
-            return False
+            scale_dtype, scale_group = args["Bs"].dtype, args["SCALE_GROUP_K"]
+            if sub == 1 and tma_b and scale_dtype == torch.uint8 and scale_group == 32:
+                # H100, Triton 3.8/3.9: this MXFP4/MXFP8 tile exceeded PTXAS's 128-register budget.
+                return False
+            if (
+                sub == 2 and args["A"].dtype == args["C"].dtype == torch.bfloat16
+                and all(args.get(name) is None for name in ("Bz", "Perm", "BsGlobal"))
+                and not args.get("SWIZZLED_SCALES")
+                and (
+                    args.get("INT_BITS") == 4 and scale_group == 128
+                    or args.get("WEIGHT_VALUES_PER_BYTE") == 2 and scale_dtype == torch.uint8 and scale_group == 32
+                    or scale_dtype == torch.float32 and scale_group == 32 and args["Bs"].stride()[-2:] == (0, 0)
+                )
+            ):
+                # H100, Triton 3.8/3.9: 82 two-subtile probes needed 154 registers with a 128-register budget.
+                return False
         if sub == 1:
             return True
         bn = config_dim(c, args, "BLOCK_SIZE_N")

@@ -24,6 +24,7 @@ from ..compat import is_nvidia, is_sm10x, is_triton_greater_or_equal
 from .dgrad_quantized import (
     blackwell_quantized_warp_mma_smem,
     dgrad_mma_v2_quantized_smem,
+    hopper_quantized_subtile_smem,
     hopper_quantized_dgrad_smem,
     quantized_dgrad_smem,
     integer_weight_descriptor_subtiles,
@@ -558,6 +559,23 @@ def dgrad_mma_smem(c, args):
                     scales = bn * max(1, bk // args["SCALE_GROUP_K"])
                     if integer and bk <= 128 and scales <= 64 or fp8 and (bn, bk) == (32, 64):
                         return _hopper_specialized_wgmma_smem(c, args)
+                if major == 9 and c.num_warps >= 8 and meta.get("N_SUBTILES") == 2:
+                    indices = args.get("ScatterIdx")
+                    fp4 = not integer and args["WEIGHT_VALUES_PER_BYTE"] == 2 and args["Bs"].dtype == torch.uint8
+                    fp8_tensor = (
+                        not integer and args["WEIGHT_VALUES_PER_BYTE"] == 1 and args["Bs"].dtype == torch.float32
+                        and args["Bs"].stride()[-2:] == (0, 0)
+                    )
+                    if (
+                        a.dtype == torch.bfloat16 and (args["C"].dtype == torch.bfloat16 or "STORE" in args)
+                        and vectorizable_rows(a, alignment=32) and vectorizable_rows(b, alignment=32)
+                        and symmetric and not args["SWIZZLED_SCALES"] and args["SCALE_ROW_DIV"] == 1
+                        and ((fp4 or fp8_tensor) and args["SCALE_GROUP_K"] == 32
+                             or integer == 4 and args["SCALE_GROUP_K"] == 128)
+                        and not meta.get("SWAP_AB") and meta.get("K_SLICES", 1) == 1
+                        and not meta.get("PACKED_SCHEDULE") and (indices is None or indices.dtype == torch.int32)
+                    ):
+                        return hopper_quantized_subtile_smem(c, args, dgrad_wgmma(c))
                 # Hopper's eight- and sixteen-warp single-tile loops have no warp partitions in Triton 3.8/3.9 TTGIR.
                 if not (major == 9 and c.num_warps >= 8 and one_tile):
                     return None
