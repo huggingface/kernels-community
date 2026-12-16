@@ -916,15 +916,17 @@ def dgrad_grouped_warps_pruner():
     }
 
     def ok(c, args):
-        if (
-            c.kwargs.get("WARP_SPEC") and args.get("Bs") is None
-            and is_triton_greater_or_equal("3.8")
-        ):
+        if c.kwargs.get("WARP_SPEC") and is_triton_greater_or_equal("3.8"):
+            full_precision = args.get("Bs") is None
+            sm8x = is_nvidia() and torch.cuda.get_device_capability()[0] == 8
             # A100 and RTX 4090, Triton 3.8 and 3.9: all 118 full-precision WS probes failed in the pipeliner.
-            if is_nvidia() and torch.cuda.get_device_capability()[0] == 8:
+            if full_precision and sm8x:
                 return False
             # H100, Triton 3.8 and 3.9: all 294 four-warp full-precision WS probes failed in NVGPUWarpSpecialization.
-            if c.num_warps == 4 and is_sm90():
+            if full_precision and c.num_warps == 4 and is_sm90():
+                return False
+            # Triton 3.8/3.9: four-warp INT2/4/8 task ID propagation failed for 635 A100 and 634 RTX 4090 probes.
+            if sm8x and c.num_warps == 4 and args.get("INT_BITS"):
                 return False
         # B200, Triton 3.8 and 3.9: descriptor gathers failed relayout outside 128-row, four-warp tiles.
         if (

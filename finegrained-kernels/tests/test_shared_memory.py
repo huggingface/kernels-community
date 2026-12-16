@@ -1092,8 +1092,11 @@ def _assert_quantized_dgrad_shared(
             int_bits=bits, gather_idx=order, scatter_idx=order, w_global_scale=global_scale, w_zero=zeros, perm=order_k,
         )
     dgrad = internals.pruning.dgrad
+    candidates = configs_without_shared_memory_pruning(kernel, launch)
+    if bits and cuda_arch in (80, 89) and layout != "dense":
+        assert not any(c.num_warps == 4 and c.kwargs.get("WARP_SPEC") for c in candidates)
     configs = [
-        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        c for c in candidates
         if bool(c.kwargs.get("WARP_SPEC")) == warp_specialized and c.kwargs.get("N_SUBTILES", 1) == 1
         and (cuda_arch >= 90 or bits or weights == "mxfp4" or c.kwargs.get("SPLIT_K", 1) == 1)
         and (not warp_specialized or cuda_arch != 90 or c.num_warps >= 8 and not dgrad.dgrad_wgmma(c))
