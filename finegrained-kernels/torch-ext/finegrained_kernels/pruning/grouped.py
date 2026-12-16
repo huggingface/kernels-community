@@ -527,8 +527,6 @@ def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
     a_sets = int(not cast) if offset_a else sets
     b_sets = 1 if offset_b else sets
     ws = c.kwargs.get("WARP_SPEC")
-    if ws and emulated and (offset_b or offset_a and (dynamic or c.num_warps == 4)):
-        return None
     if ws and not emulated:
         if major != 12:
             return None
@@ -567,6 +565,9 @@ def _block_fp8_grouped_mma_v2_smem(c, args, bm, rows, bk, *, dynamic):
         if scaled:
             # The exponent-scaled dot can reuse the activation slot for its decoded BF16 weight.
             decoded = 2 * b
+            if offset_b and not synchronous:
+                # The synchronous weight feeds the BF16 conversion directly without a packed FP8 stage.
+                return max(a_live, decoded)
             return max(a_live + b_live, decoded) if synchronous or tma_b else b_live + max(a_live, decoded)
         # The per-block reduction can reuse a synchronous operand exchange.
         reduction = 0 if synchronous or tma_a or tma_b or offset_a or offset_b else scale_reduction

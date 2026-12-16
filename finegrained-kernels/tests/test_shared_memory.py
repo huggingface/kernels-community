@@ -1598,15 +1598,22 @@ def test_block_fp8_static_2d_narrow_activation_shared(path):
 @pytest.mark.parametrize("per_expert_scale", (False, True))
 @pytest.mark.parametrize("gathered", (False, True))
 @pytest.mark.parametrize("gate", (False, True))
-@pytest.mark.parametrize("cuda_arch", (89, 90, 100, 120, sm121))
-def test_block_fp8_static_grouped_shared_matches_compiled_limit(per_expert_scale, gathered, gate, cuda_arch):
+@pytest.mark.parametrize(
+    "cuda_arch,offset",
+    [(arch, "") for arch in (89, 90, 100, 120, sm121)] + [(89, "A"), (89, "B"), (89, "AB")],
+)
+def test_block_fp8_static_grouped_shared_matches_compiled_limit(per_expert_scale, gathered, gate, cuda_arch, offset):
     weights = "fp8_128x128"
     problem = Problem(weights=weights, static=True, gate=gate, S=256, N=2048, K=2048)
     a, ids = _routed(problem)
     b, scales, _ = _make_weights(problem, WEIGHTS[weights], problem.E)
+    if "B" in offset:
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b).copy_(b)
     expert_start, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
     if not gathered:
         a, gather, scatter = a[gather].contiguous(), None, None
+    if "A" in offset:
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a).copy_(a)
     a_scale = torch.full((problem.E if per_expert_scale else 1,), 0.01, device=a.device)
     kernel = internals.grouped.w8a8_block_static_fp8_matmul_grouped_kernel
     launch = capture_launch(
@@ -1637,7 +1644,7 @@ def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, 
     launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
     model = internals.pruning.grouped.block_dynamic_grouped_smem
     configs = configs_without_shared_memory_pruning(kernel, launch)
-    if cuda_arch == 90 or cuda_arch == 89 and offset:
+    if cuda_arch == 90:
         configs = [c for c in configs if not c.kwargs["WARP_SPEC"]]
     assert_compiled_shared_limit(kernel, launch, model, configs=configs)
 
@@ -1661,6 +1668,29 @@ def test_ada_sorted_block_exponent_grouped_shared_matches_compiled_limit(cuda_ar
         if c.kwargs["WARP_SPEC"] and shared.tma_operands(c)[0]
     ]
     assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.block_dynamic_grouped_smem, configs=configs)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (89,))
+@pytest.mark.parametrize("gate", (False, True))
+@pytest.mark.parametrize("offset_b", (False, True))
+def test_ada_block_fp8_grouped_offset_fp8_activation(cuda_arch, gate, offset_b):
+    weights = "fp8_128x128_ue8m0"
+    problem = Problem(weights=weights, gate=gate, S=256, N=2048, K=2048)
+    a, ids = _routed(problem)
+    b, scales, _ = _make_weights(problem, WEIGHTS[weights], problem.E)
+    starts, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+    a = b.new_empty(a.numel() + 1)[1:].view_as(a)
+    a_scale = torch.full((a.shape[0], problem.K // 128), 127, dtype=torch.uint8, device=a.device)
+    if offset_b:
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b).copy_(b)
+    kernel = internals.grouped.w8a8_block_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, finegrained_kernels.matmul_grouped, a, b, a_scale, scales,
+        expert_start=starts, gather_idx=gather, scatter_idx=scatter, gate=gate, output_dtype=problem.dtype,
+    )
+    assert launch["A"].data_ptr() % 16
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.block_dynamic_grouped_smem)
 
 
 @requires_triton_38
