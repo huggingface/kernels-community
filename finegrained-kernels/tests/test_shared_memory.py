@@ -1131,7 +1131,7 @@ def _assert_quantized_dgrad_shared(
         )
     dgrad = internals.pruning.dgrad
     candidates = configs_without_shared_memory_pruning(kernel, launch)
-    if bits and cuda_arch in (80, 89) and layout != "dense":
+    if layout != "dense" and (cuda_arch == 90 or bits and cuda_arch in (80, 89)):
         assert not any(c.num_warps == 4 and c.kwargs.get("WARP_SPEC") for c in candidates)
     configs = [
         c for c in candidates

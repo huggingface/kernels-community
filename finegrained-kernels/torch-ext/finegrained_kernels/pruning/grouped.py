@@ -922,8 +922,8 @@ def dgrad_grouped_warps_pruner():
             # A100 and RTX 4090, Triton 3.8 and 3.9: all 118 full-precision WS probes failed in the pipeliner.
             if full_precision and sm8x:
                 return False
-            # H100, Triton 3.8 and 3.9: all 294 four-warp full-precision WS probes failed in NVGPUWarpSpecialization.
-            if full_precision and c.num_warps == 4 and is_sm90():
+            # H100, Triton 3.8/3.9: warp specialization failed 294 full-precision and 1,231 quantized four-warp probes.
+            if c.num_warps == 4 and is_sm90():
                 return False
             # Triton 3.8/3.9: four-warp INT2/4/8 task ID propagation failed for 635 A100 and 634 RTX 4090 probes.
             if sm8x and c.num_warps == 4 and args.get("INT_BITS"):
