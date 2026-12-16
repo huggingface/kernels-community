@@ -218,7 +218,7 @@ def build_grouped_operand_descriptors(a_operand, b_operand, b_owner=None):
     ``[1, 128, 64]`` over the ``(E, 2N|N, K_bytes)`` weight view. Placeholder boxes, re-bound to
     the tuned tile per config by ``rebind_grouped_descriptors``."""
     return (
-        TensorDescriptor.from_tensor(a_operand, block_shape=[16, 64]),
+        maybe_descriptor(a_operand, [16, 64]),
         weight_descriptor(b_operand, [1, 128, 64], b_owner),
     )
 
