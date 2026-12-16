@@ -1669,15 +1669,22 @@ def test_block_fp8_static_2d_narrow_activation_shared(path):
 
 
 @requires_triton_38
-@pytest.mark.parametrize("per_expert_scale", (False, True))
-@pytest.mark.parametrize("gathered", (False, True))
-@pytest.mark.parametrize("gate", (False, True))
+@pytest.mark.parametrize(
+    "per_expert_scale,gathered,gate,quantize_output",
+    [(scale, gather, gate, False) for scale, gather, gate in product((False, True), repeat=3)]
+    + [
+        pytest.param(False, False, False, True, id="requantized-ordered"),
+        pytest.param(True, True, True, True, id="requantized-gathered-gate"),
+    ],
+)
 @pytest.mark.parametrize(
     "cuda_arch,offset",
     [(arch, "") for arch in (89, 90, 100, 120)] + [pytest.param(121, "", marks=requires_triton_39, id="sm121")]
     + [(89, "A"), (89, "B"), (89, "AB")],
 )
-def test_block_fp8_static_grouped_shared_matches_compiled_limit(per_expert_scale, gathered, gate, cuda_arch, offset):
+def test_block_fp8_static_grouped_shared_matches_compiled_limit(
+    per_expert_scale, gathered, gate, quantize_output, cuda_arch, offset,
+):
     weights = "fp8_128x128"
     problem = Problem(weights=weights, static=True, gate=gate, S=256, N=2048, K=2048)
     a, ids = _routed(problem)
@@ -1694,7 +1701,9 @@ def test_block_fp8_static_grouped_shared_matches_compiled_limit(per_expert_scale
     launch = capture_launch(
         kernel, finegrained_kernels.matmul_grouped, a, b, a_scale, scales,
         expert_start=expert_start, gather_idx=gather, scatter_idx=scatter, gate=gate, output_dtype=problem.dtype,
+        activation_format="fp8" if quantize_output else None, quantize_output=quantize_output,
     )
+    assert (launch["OUTPUT_FORMAT"] == "fp8") == quantize_output
     model = internals.pruning.grouped.block_static_grouped_smem
     configs = configs_without_shared_memory_pruning(kernel, launch)
     if cuda_arch == 89:
@@ -1704,10 +1713,19 @@ def test_block_fp8_static_grouped_shared_matches_compiled_limit(per_expert_scale
 
 @requires_triton_38
 @pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
-@pytest.mark.parametrize("gate,offset", ((False, False), (True, False), (False, True), (True, True)))
+@pytest.mark.parametrize(
+    "gate,offset,quantize_output",
+    (
+        (False, False, False), (True, False, False), (False, True, False), (True, True, False),
+        pytest.param(True, False, True, id="requantized-gate"),
+    ),
+)
 @pytest.mark.parametrize("cuda_arch", (89, 90, 100, 120, sm121))
-def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, offset, cuda_arch):
-    problem = Problem(weights=weights, gate=gate, S=256, N=2048, K=2048)
+def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, offset, quantize_output, cuda_arch):
+    problem = Problem(
+        weights=weights, gate=gate, S=256, N=2048, K=2048,
+        activation_format="fp8" if quantize_output else None, quantize_output=quantize_output,
+    )
     a, ids = _routed(problem)
     b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
     if offset:
@@ -1715,6 +1733,7 @@ def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, 
         b = view.copy_(b)
     kernel = internals.grouped.w8a8_block_dynamic_fp8_matmul_grouped_kernel
     launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    assert (launch["OUTPUT_FORMAT"] == "fp8") == quantize_output
     model = internals.pruning.grouped.block_dynamic_grouped_smem
     configs = configs_without_shared_memory_pruning(kernel, launch)
     assert_compiled_shared_limit(kernel, launch, model, configs=configs)
