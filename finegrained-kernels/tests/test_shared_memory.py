@@ -1134,22 +1134,23 @@ def test_sm12x_dgrad_integer_decode_shared_matches_compiled_limit(cuda_arch, wei
 @pytest.mark.parametrize("offset", (False, True))
 @pytest.mark.parametrize("rows,group", ((8, 32), (16, 128)))
 @pytest.mark.parametrize("weight", ("int2", "int4", "int8"))
-def test_hopper_swapped_integer_dgrad_shared_matches_compiled_limit(cuda_arch, offset, rows, group, weight):
+@pytest.mark.parametrize("wgmma", (False, True))
+def test_hopper_swapped_integer_dgrad_shared_matches_compiled_limit(cuda_arch, offset, rows, group, weight, wgmma):
     n, k = 1024, 2048
     w, scales, _ = WEIGHTS[weight]["make"](n, k, 1, group=group)
-    dy = torch.zeros((rows, n), dtype=torch.bfloat16)
+    dy = torch.zeros((rows, n), dtype=torch.float16 if offset else torch.bfloat16)
     if offset:
         dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
     backward = internals.backward
     kernel = backward.dgrad_matmul_2d_kernel
     launch = capture_launch(
         kernel, backward.dgrad_matmul_2d, dy, w[0], scales[0], group, 1,
-        int_bits=int(weight.removeprefix("int")),
+        int_bits=int(weight.removeprefix("int")), output_dtype=torch.float32 if offset else torch.bfloat16,
     )
     dgrad = internals.pruning.dgrad
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)
-        if not c.kwargs.get("WARP_SPEC") and c.kwargs.get("SWAP_AB") and dgrad.dgrad_wgmma(c)
+        if not c.kwargs.get("WARP_SPEC") and c.kwargs.get("SWAP_AB") and dgrad.dgrad_wgmma(c) == wgmma
     ]
     assert_compiled_shared_limit(kernel, launch, dgrad.dgrad_mma_smem, configs=configs, mma_path=dgrad.dgrad_wgmma)
 

@@ -542,10 +542,13 @@ def dgrad_mma_smem(c, args):
             )
             if major == 9:
                 wgmma = dgrad_wgmma(c)
-                if meta.get("SWAP_AB") and not (integer and symmetric and wgmma):
-                    return None
                 if meta.get("K_SLICES", 1) > 1 or args["SWIZZLED_SCALES"] or integer and not direct_int:
                     return None
+                if meta.get("SWAP_AB"):
+                    if not (integer and symmetric):
+                        return None
+                    if not wgmma:
+                        return quantized_dgrad_smem(c, args, False)
                 return hopper_quantized_dgrad_smem(c, args, wgmma)
             exponent_fp8 = (
                 not integer and args["WEIGHT_VALUES_PER_BYTE"] == 1

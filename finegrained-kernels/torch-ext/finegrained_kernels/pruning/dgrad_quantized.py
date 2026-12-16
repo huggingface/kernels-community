@@ -708,7 +708,7 @@ def quantized_dgrad_smem(c, args, tcgen):
                 activation = min(a_tile, 512 * warps)
         elif offset_a and tma_b and fp32_scales:
             activation = min(a_tile, 512 * warps)
-        if sm12x and integer:
+        if integer and (sm12x or torch.cuda.get_device_capability()[0] == 9):
             store = _integer_output_smem(bm, bk, warps, args, split=split, transpose=True)
         else:
             store = 4 * min(bm * bk, 512 * warps) if split else 2 * bm * min(bk, 256 if warps == 2 else bk)
