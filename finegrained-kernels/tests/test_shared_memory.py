@@ -1087,6 +1087,16 @@ def test_hopper_quantized_warp_specialized_shared_matches_compiled_limit(cuda_ar
 
 
 @requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (100,))
+@pytest.mark.parametrize("weights", ("int2", "int4", "int8", "fp8_tensor", "mxfp4"))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+def test_sm10x_quantized_warp_mma_shared_matches_compiled_limit(cuda_arch, weights, layout):
+    _assert_quantized_dgrad_shared(
+        cuda_arch, weights, False, layout, warp_specialized=True, input_dtype=torch.bfloat16,
+    )
+
+
+@requires_triton_38
 @pytest.mark.parametrize("cuda_arch", (90,))
 @pytest.mark.parametrize(
     "weight,group",
@@ -1189,6 +1199,8 @@ def _assert_quantized_dgrad_shared(
             or not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1
         )
     ]
+    if warp_specialized and cuda_arch == 100:
+        configs = [c for c in configs if not dgrad.dgrad_tcgen05(c) and any(shared.tma_operands(c))]
     mma_path = dgrad.dgrad_wgmma if cuda_arch == 90 else dgrad.dgrad_tcgen05
     assert_compiled_shared_limit(
         kernel, launch, dgrad.dgrad_mma_smem, configs=configs,

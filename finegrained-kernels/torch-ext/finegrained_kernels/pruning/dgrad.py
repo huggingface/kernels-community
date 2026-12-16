@@ -22,11 +22,11 @@ import triton
 
 from ..compat import is_nvidia, is_sm10x, is_triton_greater_or_equal
 from .dgrad_quantized import (
+    blackwell_quantized_warp_mma_smem,
     dgrad_mma_v2_quantized_smem,
     hopper_quantized_dgrad_smem,
     quantized_dgrad_smem,
     integer_weight_descriptor_subtiles,
-    sm12_quantized_mma_smem,
 )
 from .shared import (
     allocated_tmem_columns,
@@ -546,7 +546,7 @@ def dgrad_mma_smem(c, args):
             if meta.get("WARP_SPEC"):
                 one_tile = meta.get("N_SUBTILES", 1) == 1
                 if major == 12 and integer == 8 and symmetric and one_tile:
-                    return sm12_quantized_mma_smem(c, args)
+                    return blackwell_quantized_warp_mma_smem(c, args)
                 if (
                     major == 9 and c.num_warps == 4 and one_tile and symmetric and "STORE" not in args
                     and meta["BLOCK_SIZE_M"] == 64 and all(tma_operands(c)) and not args["SWIZZLED_SCALES"]
@@ -584,7 +584,7 @@ def dgrad_mma_smem(c, args):
                 and args["Bs"].dtype == torch.uint8 and not args["SWIZZLED_SCALES"]
             )
             if (exponent_fp8 or direct_int) and not meta.get("SWAP_AB") and meta.get("K_SLICES", 1) == 1:
-                return sm12_quantized_mma_smem(c, args)
+                return blackwell_quantized_warp_mma_smem(c, args)
             # The symmetric decode needs only the weight and activation rings.
             if integer and symmetric:
                 return quantized_dgrad_smem(c, args, False)
@@ -597,6 +597,15 @@ def dgrad_mma_smem(c, args):
         meta = c.kwargs
         subtiles = meta.get("N_SUBTILES", 1)
         descriptors = tma_operands(c)
+        if (
+            not tcgen and subtiles == 1 and meta.get("WARP_SPEC") and any(descriptors)
+            and a.dtype == torch.bfloat16 and a.data_ptr() % 16 == 0 and b.data_ptr() % 16 == 0
+            and all(args.get(name) is None for name in ("Bz", "Perm", "BsGlobal"))
+            and not args["SWIZZLED_SCALES"] and (
+                integer or args["Bs"].dtype == torch.float32 or args["WEIGHT_VALUES_PER_BYTE"] > 1
+            )
+        ):
+            return blackwell_quantized_warp_mma_smem(c, args)
         affine_subtiles = subtiles > 1 and all(descriptors) and not integer and not args["SWIZZLED_SCALES"]
         fp4_subtiles = affine_subtiles and args["WEIGHT_VALUES_PER_BYTE"] > 1
         exponent_subtiles = affine_subtiles and args["Bs"].dtype == torch.uint8 and (

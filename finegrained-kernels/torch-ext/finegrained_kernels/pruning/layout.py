@@ -212,6 +212,19 @@ def mma_v2_fp8_weight_scratch(bm, rows, bk, warps, vector):
 
 
 @lru_cache(maxsize=2048)
+def mma_v2_integer_decode_scratch(bm, reduction, cols, warps):
+    """BF16 exchange from two decoded values per thread to the warp-MMA weight operand."""
+    row_warps, col_warps = _mma_v2_warps(bm, cols, warps)
+    source = _blocked_layout((reduction, cols), warps, vector=2)
+    registers = (cols,) + tuple(bit * cols for bit in _axis_bits(8, reduction))
+    registers += _axis_bits(8 * col_warps, cols)
+    lanes = (2 * cols, 4 * cols, 1, 2, 4)
+    warp_bases = tuple(bit if bit < cols else 0 for bit in _axis_bits(8, 8 * col_warps))
+    warp_bases += (0,) * (row_warps.bit_length() - 1)
+    return _exchange_bytes(reduction * cols, 2, source, (registers, lanes, warp_bases), True)
+
+
+@lru_cache(maxsize=2048)
 def wgmma_output_scratch(rows, cols, warps, width, *, vector):
     """Bytes of a Hopper warp-group MMA to blocked output exchange."""
     row_warps = min(warps, rows // 16)

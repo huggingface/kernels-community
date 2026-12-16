@@ -123,6 +123,11 @@ sliced reduction, the activation exchange converts from a scalar blocked layout 
 warp bits select reduction slices. `mma_v2_sliced_a_scratch` builds those two layouts and uses the same
 swizzle calculation as the indexed output exchange.
 
+Blackwell's warp-MMA INT2 and INT4 dgrad paths use that swizzle calculation for the weight decode too.
+The source gives each thread two adjacent BF16 values after unpacking. The destination's warp bits
+come from the MMA tile. A change in the warp split can halve the shared exchange even when the
+encoded weight rings stay the same.
+
 For concurrent warp partitions, check whether the allocator initially overlays their scratch slots.
 Hopper's WGMMA specialization can place two consumer exchanges at the same initial offset, then move
 the second exchange and any conflicting rings. The final extent follows from the ring and exchange

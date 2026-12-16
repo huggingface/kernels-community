@@ -4,7 +4,7 @@ import torch
 import triton
 
 from ..compat import is_triton_greater_or_equal
-from .layout import mma_v2_output_scratch, mma_v2_sliced_a_scratch, wgmma_output_scratch
+from .layout import mma_v2_integer_decode_scratch, mma_v2_output_scratch, mma_v2_sliced_a_scratch, wgmma_output_scratch
 from .shared import (
     mma_v2_store_smem,
     persistent_store_smem,
@@ -596,8 +596,8 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
     return max(loop, store)
 
 
-def sm12_quantized_mma_smem(c, args):
-    """Operand rings and weight conversion of an ordinary SM12x warp-MMA loop."""
+def blackwell_quantized_warp_mma_smem(c, args):
+    """Operand rings and weight conversion for Blackwell warp MMA."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     stages, warps = c.num_stages, c.num_warps
     sets = stages - 1
@@ -605,6 +605,8 @@ def sm12_quantized_mma_smem(c, args):
     specialized = c.kwargs.get("WARP_SPEC") and (tma_a or tma_b)
     offset = _synchronous_dgrad_rows(args["A"], tma_a)
     integer = args["INT_BITS"]
+    fp4 = not integer and args["WEIGHT_VALUES_PER_BYTE"] > 1
+    fp32_scales = not integer and args["Bs"].dtype == torch.float32
     cast = not integer and args["A"].dtype == torch.float16
     newer = is_triton_greater_or_equal("3.9")
     a_tile = 2 * bm * bn
@@ -617,7 +619,8 @@ def sm12_quantized_mma_smem(c, args):
     split = c.kwargs.get("SPLIT_K", 1) > 1
     rounded = integer == 4 and args.get("BsGlobal") is not None
     b_sets = stages if specialized and tma_b else sets
-    weights = b_sets * values * (integer or 8) // 8 if integer or tma_b else 0
+    bits = integer or (4 if fp4 else 8)
+    weights = b_sets * values * bits // 8 if integer or fp4 or tma_b else 0
     if integer:
         zeros = args.get("Bz")
         if zeros is not None and zeros.element_size() == 4:
@@ -625,20 +628,25 @@ def sm12_quantized_mma_smem(c, args):
             weights += 4 * sets * bn * groups
         exchange = 2 * values
         if integer < 8 and not rounded:
-            # With a single scale group, a warp that retains one decoded
-            # register repetition exchanges a half panel.
-            half_panel = bk <= group and (warps == 16 or bk == 8 * warps or warps == 2 and bk == 64 and bm >= 128)
-            if integer == 4 and zeros is not None and zeros.element_size() == 4 and warps == 16 and bk <= 8 * warps:
-                # The packed zero-point decode retains half the K panel across its layout conversion.
-                half_panel = True
-            if zeros is not None and zeros.element_size() == 1 and warps == 16 and bk == group == 128:
-                half_panel = False
-            exchange = min(exchange, (512 if half_panel else 1024) * warps)
+            if specialized:
+                exchange = mma_v2_integer_decode_scratch(bm, bn, bk, warps)
+            else:
+                # A single scale group can retain one decoded register repetition.
+                half_panel = bk <= group and (warps == 16 or bk == 8 * warps or warps == 2 and bk == 64 and bm >= 128)
+                if integer == 4 and zeros is not None and zeros.element_size() == 4 and warps == 16 and bk <= 8 * warps:
+                    half_panel = True
+                if zeros is not None and zeros.element_size() == 1 and warps == 16 and bk == group == 128:
+                    half_panel = False
+                exchange = min(exchange, (512 if half_panel else 1024) * warps)
             if newer and tma_b and not tma_a:
                 if offset:
                     activation, exchange = max(activation, exchange), 0
                 elif synchronous:
                     activation = 0
+    elif fp4 or fp32_scales:
+        exchange = 2 * values if fp4 or not tma_b else 0
+        if fp32_scales:
+            weights += 4 * sets * bn * groups
     elif tma_b:
         exchange = 0
         # With a shared exponent the loader can exchange the row panel even
@@ -654,7 +662,7 @@ def sm12_quantized_mma_smem(c, args):
         # reusing that space for the scale exchange.
         exchange = min(bn * bk, (1024 if warps == 16 and bk == 64 else 512) * warps)
 
-    if not integer and synchronous and (cast or tma_b and newer):
+    if not (integer or fp4 or fp32_scales) and synchronous and (cast or tma_b and newer):
         activation, exchange = max(activation, exchange), 0
     loop = activation + weights + exchange
     width = 4 if "STORE" in args or split else args["C"].element_size()
