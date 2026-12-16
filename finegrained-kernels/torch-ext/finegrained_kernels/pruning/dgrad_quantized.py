@@ -26,16 +26,18 @@ def _synchronous_dgrad_rows(a, descriptor):
     return a.data_ptr() % 16 != 0 or not descriptor and _scalar_activation_rows(a)
 
 
-def dgrad_mma_v2_quantized_smem(c, args):
+def dgrad_mma_v2_quantized_smem(c, args, *, mxfp4):
     """Decoded-weight exchange and store for SM8x with emulated descriptors."""
     bm, bn, bk = (c.kwargs[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
     warps, sets = c.num_warps, c.num_stages - 1
     values = bn * bk
     activation = 2 * bm * bn
     descriptor_a, descriptor_b = tma_operands(c)
-    if not descriptor_a and not _synchronous_dgrad_rows(args["A"], descriptor_a) and activation >= 128 * warps:
+    synchronous_a = _synchronous_dgrad_rows(args["A"], descriptor_a) or activation < 128 * warps
+    if not descriptor_a and not synchronous_a:
         activation *= sets
     bits = args["INT_BITS"]
+    fp4 = not bits and args["WEIGHT_VALUES_PER_BYTE"] > 1
     decoded = 2 * values
     if bits:
         packed = sets * values * bits // 8
@@ -49,7 +51,6 @@ def dgrad_mma_v2_quantized_smem(c, args):
             k_span = 8 if byte_zeros else 16
             decoded = min(decoded, (2048 if bk == k_span * warps else 1024) * warps)
     else:
-        fp4 = args["WEIGHT_VALUES_PER_BYTE"] > 1
         packed = 0
         if not fp4 and args["Bs"].dtype == torch.float32:
             # The affine scale tile is pipelined beside the FP32-scale decode.
@@ -66,13 +67,13 @@ def dgrad_mma_v2_quantized_smem(c, args):
                 elif not descriptor_a and bm >= 128 and bk >= 128:
                     lane_exchange = 4096 * warps
             decoded = min(values, lane_exchange)
-        if descriptor_a and args["A"].dtype == torch.float16:
-            # Emulated A descriptor exchange and decoded B reuse the same slot.
+        if args["A"].dtype == torch.float16 and (descriptor_a or mxfp4 and synchronous_a):
+            # The descriptor or synchronous A exchange ends before decoded B.
             activation, decoded = max(activation, decoded), 0
     width = args["C"].element_size()
     split = c.kwargs.get("SPLIT_K", 1) > 1
-    if bits and (split or zeros is not None or rounded or args.get("Perm") is not None):
-        store = _integer_output_smem(bm, bk, warps, args, split=split, matrix_store=False)
+    if mxfp4 or split or bits and (zeros is not None or rounded or args.get("Perm") is not None):
+        store = _dgrad_output_smem(bm, bk, warps, args, split=split, matrix_store=False)
         return max(activation + packed + decoded, store)
     if width == 2 and (warps == 16 or not bits and warps == 8 and bk >= 128 and bm >= 256):
         store = 2 * bm * min(bk, 256)
@@ -457,7 +458,7 @@ def _warp_mma_scale_panel(rows, bk, group, warps):
     return min(rows, panel_rows) * max(1, bk // group)
 
 
-def _integer_output_smem(bm, bk, warps, args, *, split, wgmma=False, matrix_store=True, transpose=False):
+def _dgrad_output_smem(bm, bk, warps, args, *, split, wgmma=False, matrix_store=True, transpose=False):
     permuted = args.get("Perm") is not None
     width = args["C"].element_size()
     vector = 1 if permuted else max(1, min(16 // width, bm * bk // (32 * warps)))
@@ -565,7 +566,7 @@ def hopper_quantized_dgrad_smem(c, args, wgmma):
 
     width = 4 if "STORE" in args or split else args["C"].element_size()
     if integer and (rounded or args.get("Bz") is not None or args.get("Perm") is not None):
-        return max(loop, _integer_output_smem(bm, bk, warps, args, split=split, wgmma=wgmma))
+        return max(loop, _dgrad_output_smem(bm, bk, warps, args, split=split, wgmma=wgmma))
     store = wgmma_store_smem(bm, bk, warps, width) if wgmma else mma_v2_store_smem(bm, bk, bk, warps, width)
     return max(loop, store)
 
@@ -633,7 +634,7 @@ def sm12_quantized_mma_smem(c, args):
     loop = activation + weights + exchange
     width = 4 if "STORE" in args or split else args["C"].element_size()
     if integer and (rounded or args.get("Perm") is not None):
-        store = _integer_output_smem(bm, bk, warps, args, split=split)
+        store = _dgrad_output_smem(bm, bk, warps, args, split=split)
     else:
         store = mma_v2_store_smem(bm, bk, bk, warps, width)
     if specialized:
@@ -752,7 +753,7 @@ def quantized_dgrad_smem(c, args, tcgen):
         elif offset_a and tma_b and fp32_scales:
             activation = min(a_tile, 512 * warps)
         if integer and (sm12x or torch.cuda.get_device_capability()[0] == 9):
-            store = _integer_output_smem(bm, bk, warps, args, split=split, transpose=True)
+            store = _dgrad_output_smem(bm, bk, warps, args, split=split, transpose=True)
         else:
             store = 4 * min(bm * bk, 512 * warps) if split else 2 * bm * min(bk, 256 if warps == 2 else bk)
         if offset_a and exponent_scales and not (tma_b or split):

@@ -511,13 +511,17 @@ def dgrad_mma_smem(c, args):
             raise UnsupportedSharedMemoryTarget
         weight_row_major = b.is_contiguous() or padded_rows and vectorizable_rows(b)
         integer = args["INT_BITS"]
-        if major == 8 and (integer or minor == 9) and weight_row_major:
+        mxfp4 = (
+            major == 8 and not integer and args["WEIGHT_VALUES_PER_BYTE"] > 1
+            and args["Bs"].dtype == torch.uint8 and not args["SWIZZLED_SCALES"]
+        )
+        if major == 8 and (integer or minor == 9 or mxfp4) and weight_row_major:
             meta = c.kwargs
             if meta.get("WARP_SPEC") or meta.get("SWAP_AB"):
                 return None
             if any(meta.get(axis, 1) > 1 for axis in ("K_SLICES", "N_SUBTILES")):
                 return None
-            if not integer and meta.get("SPLIT_K", 1) > 1:
+            if not (integer or mxfp4) and meta.get("SPLIT_K", 1) > 1:
                 return None
             if integer:
                 zeros = args.get("Bz")
@@ -525,7 +529,7 @@ def dgrad_mma_smem(c, args):
                     return None
                 if args.get("BsGlobal") is not None and minor != 9:
                     return None
-            return dgrad_mma_v2_quantized_smem(c, args)
+            return dgrad_mma_v2_quantized_smem(c, args, mxfp4=mxfp4)
         if major in (9, 12) and weight_row_major:
             meta = c.kwargs
             zeros = args.get("Bz")

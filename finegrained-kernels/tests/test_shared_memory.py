@@ -955,6 +955,7 @@ def test_quantized_dgrad_matches_compiled_memory(layout, weights, swizzled, use_
 @pytest.mark.parametrize(
     "cuda_arch,weights,offset,zero_group,act_order",
     tuple((arch, weights, False, None, False) for arch in (80, 89) for weights in ("int2", "int4", "int8"))
+    + tuple((80, "mxfp4", offset, None, False) for offset in (False, True))
     + tuple((89, weights, False, None, False) for weights in (
         "fp8_tensor", "fp8_128x128", "fp8_128x128_ue8m0", "mxfp4", "mxfp8", "nvfp4",
     ))
@@ -985,6 +986,14 @@ def test_cross_target_quantized_dgrad_shared_matches_compiled_limit(
     cuda_arch, weights, offset, zero_group, act_order, layout,
 ):
     _assert_quantized_dgrad_shared(cuda_arch, weights, offset, layout, zero_group=zero_group, act_order=act_order)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (80, 89))
+@pytest.mark.parametrize("layout", ("dense", "sorted", "scattered"))
+@pytest.mark.parametrize("offset", (False, True))
+def test_mxfp4_dgrad_bf16_shared_matches_compiled_limit(cuda_arch, layout, offset):
+    _assert_quantized_dgrad_shared(cuda_arch, "mxfp4", offset, layout, input_dtype=torch.bfloat16)
 
 
 @requires_triton_38
@@ -1044,7 +1053,7 @@ def test_dgrad_quantized_row_padding_shared_matches_compiled_limit(cuda_arch, we
 def _assert_quantized_dgrad_shared(
     cuda_arch, weights, offset, layout, *,
     zero_group=None, zero_dtype=torch.int32, act_order=False, round_to_fp8=False, warp_specialized=False,
-    pad_operands="",
+    pad_operands="", input_dtype=torch.float16,
 ):
     n, k = 1024, 2048
     experts = 1 if layout == "dense" else 4
@@ -1054,7 +1063,7 @@ def _assert_quantized_dgrad_shared(
     order_k = torch.arange(k, dtype=torch.int32).repeat(experts, 1) if act_order else None
     if round_to_fp8:
         global_scale = torch.ones(experts, dtype=torch.float32)
-    dy = torch.zeros((16 if layout == "dense" else 256, n), dtype=torch.float16)
+    dy = torch.zeros((16 if layout == "dense" else 256, n), dtype=input_dtype)
     if offset:
         dy = dy.new_empty(dy.numel() + 1)[1:].view_as(dy)
     backward = internals.backward
@@ -1086,7 +1095,7 @@ def _assert_quantized_dgrad_shared(
     configs = [
         c for c in configs_without_shared_memory_pruning(kernel, launch)
         if bool(c.kwargs.get("WARP_SPEC")) == warp_specialized and c.kwargs.get("N_SUBTILES", 1) == 1
-        and (cuda_arch >= 90 or bits or c.kwargs.get("SPLIT_K", 1) == 1)
+        and (cuda_arch >= 90 or bits or weights == "mxfp4" or c.kwargs.get("SPLIT_K", 1) == 1)
         and (not warp_specialized or cuda_arch != 90 or c.num_warps >= 8 and not dgrad.dgrad_wgmma(c))
         and (
             cuda_arch >= 120 and weights in ("fp8_tensor", "fp8_128x128", "mxfp4", "nvfp4")
