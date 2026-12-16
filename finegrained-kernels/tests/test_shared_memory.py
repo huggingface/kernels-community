@@ -1624,7 +1624,8 @@ def test_block_fp8_static_2d_narrow_activation_shared(path):
 @pytest.mark.parametrize("gate", (False, True))
 @pytest.mark.parametrize(
     "cuda_arch,offset",
-    [(arch, "") for arch in (89, 90, 100, 120, sm121)] + [(89, "A"), (89, "B"), (89, "AB")],
+    [(arch, "") for arch in (89, 90, 100, 120)] + [pytest.param(121, "", marks=requires_triton_39, id="sm121")]
+    + [(89, "A"), (89, "B"), (89, "AB")],
 )
 def test_block_fp8_static_grouped_shared_matches_compiled_limit(per_expert_scale, gathered, gate, cuda_arch, offset):
     weights = "fp8_128x128"
