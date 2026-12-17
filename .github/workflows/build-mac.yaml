@@ -347,106 +347,24 @@ jobs:
           path: ${{ runner.temp }}/upload*.json
           retention-days: 1
 
-  # Build the test closure independently of the kernel bundle, as on Linux.
-  build-ci-test:
+  # Metal tests, see test-kernel.yaml.
+  # `stage` uploads like `release` but tests too.
+  tests:
     permissions:
       contents: read
     needs: setup
     if: needs.setup.outputs.skip == 'false' && inputs.skip_build != true && (inputs.mode == 'pr' || inputs.mode == 'stage')
-    runs-on: macos-26
-    outputs:
-      ci-test-path: ${{ steps.export-closure.outputs.ci-test-path }}
-    steps:
-      - name: Checkout PR branch
-        if: inputs.pr_number != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/pull/${{ inputs.pr_number }}/head
-          fetch-depth: 0
-      - name: Checkout default branch
-        if: inputs.pr_number == ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-        with:
-          extra-conf: |
-            max-jobs = 1
-            cores = 3
-            sandbox = relaxed
-      - name: Nix info
-        run: nix-shell -p nix-info --run "nix-info -m"
-      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
-        with:
-          name: huggingface
-        env:
-          USER: runner
-
-      - name: Install Metal toolchain
-        run: xcodebuild -downloadComponent MetalToolchain
-
-      # On aarch64-darwin, ci-test selects Metal ahead of CPU.
-      - name: Build and export Metal ci-test
-        id: export-closure
-        shell: bash
-        env:
-          KERNEL: ${{ needs.setup.outputs.kernel }}
-        run: |
-          CI_TEST_PATH=$(cd "$KERNEL" && nix build -L .#ci-test --no-link --print-out-paths)
-          echo "ci-test-path=$CI_TEST_PATH" >> "$GITHUB_OUTPUT"
-          mkdir -p "$RUNNER_TEMP/metal-ci"
-          nix-store --export $(nix-store -qR "$CI_TEST_PATH") | nix run nixpkgs#zstd -- -T0 > "$RUNNER_TEMP/metal-ci/ci-test-closure.nar.zst"
-          cp .github/scripts/require_mps.py "$RUNNER_TEMP/metal-ci/"
-
-      - name: Upload Metal ci-test closure
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: metal-ci-test-closure
-          path: ${{ runner.temp }}/metal-ci/
-          retention-days: 1
-          if-no-files-found: error
-
-  # Execute the prebuilt test environment on a Mac with access to the Metal GPU.
-  # Wait for both builds so staging tests run after the kernel upload.
-  test-kernel-metal:
-    permissions: {}
-    needs: [setup, build-kernel, build-ci-test]
-    if: needs.setup.outputs.skip == 'false' && inputs.skip_build != true && (inputs.mode == 'pr' || inputs.mode == 'stage')
-    runs-on:
-      group: hfc-mac-mini-m1-16
-    timeout-minutes: 60
-    steps:
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-        with:
-          extra-conf: |
-            max-jobs = 1
-            cores = 2
-
-      - name: Download Metal ci-test closure
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: metal-ci-test-closure
-          path: ${{ runner.temp }}/metal-ci
-
-      - name: Import Metal ci-test closure
-        working-directory: ${{ runner.temp }}/metal-ci
-        shell: bash
-        run: |
-          nix run nixpkgs#zstd -- -d ci-test-closure.nar.zst -c | nix-store --import
-
-      - name: Run Metal tests
-        # ci-test invokes python -m pytest, which puts this directory on sys.path.
-        # The plugin checks MPS in the exact Torch environment used by the tests.
-        working-directory: ${{ runner.temp }}/metal-ci
-        env:
-          CI_TEST_PATH: ${{ needs.build-ci-test.outputs.ci-test-path }}
-          PYTEST_ADDOPTS: "-p require_mps"
-          PYTORCH_ENABLE_MPS_FALLBACK: "0"
-        run: '"$CI_TEST_PATH/bin/ci-test"'
+    uses: ./.github/workflows/test-kernel.yaml
+    with:
+      kernel: ${{ needs.setup.outputs.kernel }}
+      ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
+      system: aarch64-darwin
+      backends: '["metal"]'
 
   # Report the final build/test outcome as a commit status on the PR head SHA.
   report-status:
     if: always() && inputs.head_sha != ''
-    needs: [setup, build-kernel, build-ci-test, test-kernel-metal]
+    needs: [setup, build-kernel, tests]
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -515,7 +433,7 @@ jobs:
   # flake.lock), never executed, because this job holds a Hub write token.
   emit-status-event:
     if: always() && inputs.skip_build != true && needs.setup.outputs.skip != 'true'
-    needs: [setup, build-kernel, build-ci-test, test-kernel-metal]
+    needs: [setup, build-kernel, tests]
     continue-on-error: true
     runs-on: ubuntu-latest
     permissions:

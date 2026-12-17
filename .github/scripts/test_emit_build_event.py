@@ -75,6 +75,17 @@ def test_build_event_drops_own_job_and_records_trigger():
     assert event["run_url"].endswith("/actions/runs/42")
 
 
+def test_build_event_records_tests_per_backend():
+    jobs = [
+        _job("tests / build-ci-test (xpu)"),
+        _job("tests / test-kernel (cuda)"),
+        _job("tests / test-kernel (xpu)", "failure", "Run tests"),
+        _job("test-kernel-minimum-torch"),
+    ]
+    event = emit_build_event.build_event("linux", _env(), jobs, SOURCES, [])
+    assert event["result"]["tests"] == {"cuda": "success", "xpu": "failure"}
+
+
 def test_read_sources_tolerates_broken_config(tmp_path, monkeypatch):
     kernel = tmp_path / "relu"
     kernel.mkdir()

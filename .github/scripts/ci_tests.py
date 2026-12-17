@@ -1,6 +1,6 @@
 """
-Plan the hardware tests of a kernel: one ci-test per backend, each run on a
-runner with that backend's hardware.
+Plan the hardware tests of a kernel: one ci-test per backend, built on
+`build` and run on `runner`, a machine with that backend's hardware.
 """
 
 import argparse
@@ -12,15 +12,25 @@ import subprocess
 import sys
 import tomllib
 
-SYSTEM = "x86_64-linux"
+LINUX_BUILDER = {"group": "aws-highmemory-32-plus-nix"}
+LINUX_NIX = "max-jobs = 2\ncores = 12\nsandbox-fallback = false"
 
-# The runner that tests each backend. Backends that are not listed (e.g. tpu)
-# are build-only. A container passes the GPU device nodes through; the GPU
+# How each backend is tested. Backends that are not listed (e.g. tpu) are
+# build-only. A container passes the GPU device nodes through; the GPU
 # userspace comes from the ci-test closure, only the host's kernel driver is used.
 RUNNERS = {
-    "cuda": {"runner": "aws-g6-12xlarge-plus", "container": ""},
+    "cuda": {
+        "system": "x86_64-linux",
+        "build": LINUX_BUILDER,
+        "build_nix": LINUX_NIX,
+        "runner": {"group": "aws-g6-12xlarge-plus"},
+        "container": "",
+    },
     "rocm": {
-        "runner": "hfc-amd-mi300-1gpu",
+        "system": "x86_64-linux",
+        "build": LINUX_BUILDER,
+        "build_nix": LINUX_NIX,
+        "runner": {"group": "hfc-amd-mi300-1gpu"},
         "container": {
             "image": "ubuntu:24.04",
             "options": "--device /dev/kfd --device /dev/dri --shm-size 16gb --ipc host"
@@ -28,11 +38,30 @@ RUNNERS = {
         },
     },
     "xpu": {
-        "runner": "hfc-intel-b60-1gpu",
+        "system": "x86_64-linux",
+        "build": LINUX_BUILDER,
+        "build_nix": LINUX_NIX,
+        "runner": {"group": "hfc-intel-b60-1gpu"},
         "container": {"image": "ubuntu:24.04", "options": "--device /dev/dri --shm-size 16gb"},
     },
-    "cpu": {"runner": "aws-highmemory-32-plus-nix", "container": ""},
+    "cpu": {
+        "system": "x86_64-linux",
+        "build": LINUX_BUILDER,
+        "build_nix": LINUX_NIX,
+        "runner": LINUX_BUILDER,
+        "container": "",
+    },
+    "metal": {
+        "system": "aarch64-darwin",
+        "build": "macos-26",
+        "build_nix": "max-jobs = 1\ncores = 3\nsandbox = relaxed",
+        "runner": {"group": "hfc-mac-mini-m1-16"},
+        "container": "",
+    },
 }
+
+# kernel-builder's `ci-test` is the test of the first backend in this order.
+BACKEND_ORDER = ["cuda", "rocm", "xpu", "metal", "cpu"]
 
 # GPU architecture of the ROCm runner (MI300X).
 ROCM_RUNNER_ARCH = "gfx942"
@@ -77,66 +106,74 @@ def test_attr(backend, probe):
     """The flake attr of the backend's ci-test, or None.
 
     `backendCiTests.<backend>` is the test of the variant `backendCi.<backend>`
-    builds. Older kernel-builder pins only have `ci-test`, which prefers CUDA,
-    and the per-variant `ciTests`.
+    builds. Older kernel-builder pins only have `ci-test` (the first backend in
+    BACKEND_ORDER) and the per-variant `ciTests`. They never fall back for xpu:
+    its ci-test needs a kernel-builder that ships the Level Zero runtime.
     TODO: drop the fallbacks once every flake.lock has `backendCiTests`.
     """
     if backend in probe["backendCiTests"]:
         return f"backendCiTests.{backend}"
-    if backend == "cuda" and probe["ci-test"]:
+    built = [b for b in BACKEND_ORDER if b in probe["backendCi"]]
+    if probe["ci-test"] and built and built[0] == backend and backend != "xpu":
         return "ci-test"
     if backend == "rocm" and (variant := select_rocm_variant(probe["ciTests"])):
         return f"ciTests.{variant}"
     return None
 
 
-def plan_tests(config, probe, backends):
-    """Return (matrix entries, messages) for the backends built on x86_64-linux."""
+def plan_tests(config, probe, system, backends):
+    """Return (matrix entries, messages) for the backends built for the system."""
     tests, messages = [], []
     for backend in sorted(backends):
-        if backend not in RUNNERS:
-            messages.append(f"{backend}: build-only, there is no {backend} test runner.")
+        if RUNNERS.get(backend, {}).get("system") != system:
+            messages.append(f"{backend}: build-only, there is no {backend} test runner for {system}.")
         elif backend == "rocm" and not rocm_runs_on_runner(config):
             messages.append(f"rocm: skipped, no ROCm kernel is built for the runner's {ROCM_RUNNER_ARCH}.")
         elif attr := test_attr(backend, probe):
             tests.append({"backend": backend, "attr": attr, **RUNNERS[backend]})
-            messages.append(f"{backend}: `{attr}` on `{RUNNERS[backend]['runner']}`.")
+            messages.append(f"{backend}: `{attr}`.")
         else:
             messages.append(
-                f"{backend}: skipped, kernel-builder in flake.lock has no `backendCiTests`, "
+                f"{backend}: skipped, kernel-builder in flake.lock is too old, "
                 "run `python3 scripts/update_flakes.py <kernel>`."
             )
     return tests, messages
 
 
-def attr_names(kernel, attr):
+def attr_names(kernel, attr, system):
     return json.loads(
         subprocess.check_output(
-            ["nix", "eval", f".#{attr}", "--apply", "builtins.attrNames", "--json", "--system", SYSTEM],
+            ["nix", "eval", f".#{attr}", "--apply", "builtins.attrNames", "--json", "--system", system],
             cwd=kernel,
             text=True,
         )
     )
 
 
-def probe_flake(kernel):
+def probe_flake(kernel, system):
     # Check which outputs exist instead of treating any eval failure as
     # "missing", so a broken flake fails the plan loudly.
-    outputs = set(attr_names(kernel, f"packages.{SYSTEM}"))
+    outputs = set(attr_names(kernel, f"packages.{system}", system))
+
+    def names(attr):
+        return attr_names(kernel, attr, system) if attr in outputs else []
+
     return {
-        "backendCiTests": set(attr_names(kernel, "backendCiTests")) if "backendCiTests" in outputs else set(),
+        "backendCi": set(names("backendCi")),
+        "backendCiTests": set(names("backendCiTests")),
         "ci-test": "ci-test" in outputs,
-        "ciTests": attr_names(kernel, "ciTests") if "ciTests" in outputs else [],
+        "ciTests": names("ciTests"),
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path)
-    parser.add_argument("build_matrix", help="the build matrix JSON from generate-build-matrix.py")
+    parser.add_argument("--system", required=True)
+    parser.add_argument("--backends", required=True, help="JSON list of the backends built for the system")
     args = parser.parse_args()
-    backends = {e["backend"] for e in json.loads(args.build_matrix)["include"] if e["arch"] == SYSTEM}
-    tests, messages = plan_tests(read_config(args.kernel), probe_flake(args.kernel), backends)
+    backends = set(json.loads(args.backends))
+    tests, messages = plan_tests(read_config(args.kernel), probe_flake(args.kernel, args.system), args.system, backends)
     summary = "\n".join(f"- {m}" for m in messages)
     print(summary, file=sys.stderr)
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):

@@ -27,6 +27,7 @@ DATASET_REPO = os.getenv("KERNEL_STATUS_REPO") or "kernels-community/kernel-stat
 KERNEL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 BACKEND_RE = re.compile(r"\b(cuda|cpu|rocm|metal|xpu|tpu)\b")
 ARCH_RE = re.compile(r"\b(x86_64|aarch64)")
+TEST_JOB_RE = re.compile(r"\btest-kernel \((\w+)\)$")
 DEFAULT_JOB = {"mac": ("metal", "aarch64"), "windows": (None, "x86_64"), "linux": (None, None)}
 OWN_JOB = "emit-status-event"
 
@@ -122,7 +123,6 @@ def load_uploads(directory: Path) -> list[dict]:
 
 def build_event(platform: str, env: dict, jobs: list[dict], sources: dict, uploads: list[dict]) -> dict:
     needs = json.loads(env.get("NEEDS_JSON") or "{}")
-    gpu_test_job = "test-kernel-metal" if platform == "mac" else "test-kernel"
     jobs = [j for j in jobs if not j["name"].startswith(OWN_JOB)]
     started = min((j["started_at"] for j in jobs if j.get("started_at")), default=None)
     repository, run_id = env["GITHUB_REPOSITORY"], env["GITHUB_RUN_ID"]
@@ -148,7 +148,7 @@ def build_event(platform: str, env: dict, jobs: list[dict], sources: dict, uploa
         "result": {
             "overall": overall_result(needs),
             "needs": {name: n["result"] for name, n in needs.items()},
-            "gpu_tests": needs.get(gpu_test_job, {}).get("result"),
+            "tests": {m[1]: j.get("conclusion") for j in jobs if (m := TEST_JOB_RE.search(j["name"]))},
             "jobs": [summarize_job(j, platform) for j in jobs],
         },
         "uploads": uploads,

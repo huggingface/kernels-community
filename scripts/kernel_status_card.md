@@ -38,9 +38,8 @@ One row per build run.
 The full event at `path` also has the run url, per job durations and the Hub
 uploads of the run.
 
-`result` only looks at the build and test jobs (`setup`, `build-kernel`,
-`plan-tests`, `build-ci-test` and `test-kernel` on linux, `build-kernel` on mac
-and windows), while `failed` lists any failed job. So a `success` row can still
+`result` only looks at the build and test jobs (`setup`, `build-kernel` and
+`tests` on linux and mac, `build-kernel` on windows), while `failed` lists any failed job. So a `success` row can still
 have entries in `failed`, e.g. when `report-status` could not update the PR
 comment after a good build.
 

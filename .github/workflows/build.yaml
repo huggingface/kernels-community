@@ -96,6 +96,7 @@ jobs:
       config: ${{ steps.validate.outputs.config }}
       matrix: ${{ steps.matrix.outputs.matrix }}
       tpu-kernel: ${{ steps.matrix.outputs.tpu-kernel }}
+      test-backends: ${{ steps.matrix.outputs.test-backends }}
     steps:
       # Reject kernel names outside the safe charset before any step uses them.
       # Accepts e.g.: flash-attn3, rejects: $(myevilcommand).
@@ -244,6 +245,7 @@ jobs:
           fi
           MATRIX=$(python3 .github/workflows/generate-build-matrix.py "$X86_BACKENDS" "$ARM_BACKENDS")
           echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
+          echo "test-backends=$(jq -c '[.include[] | select(.arch == "x86_64-linux") | .backend] | unique' <<< "$MATRIX")" >> "$GITHUB_OUTPUT"
           TPU_KERNEL=$(python3 -c 'import json, sys; print(str("tpu" in json.loads(sys.argv[1])).lower())' "$X86_BACKENDS")
           echo "tpu-kernel=$TPU_KERNEL" >> "$GITHUB_OUTPUT"
 
@@ -444,155 +446,19 @@ jobs:
           path: ${{ runner.temp }}/upload*.json
           retention-days: 1
 
-  # Hardware tests: one ci-test per backend the kernel builds, each run on a
-  # runner with that backend's hardware. ci_tests.py maps backends to runners.
-  # They have their own plan/build/test jobs, like the Stable-ABI tests below,
-  # so their failures cannot prevent the normal builds. The ci-test builds the
-  # kernel itself, so the tests do not wait for build-kernel.
-  plan-tests:
+  # Hardware tests, see test-kernel.yaml.
+  # `stage` uploads like `release` but tests too.
+  tests:
     permissions:
       contents: read
     needs: setup
     if: needs.setup.outputs.skip == 'false' && (inputs.mode == 'pr' || inputs.mode == 'stage')
-    runs-on: ubuntu-latest
-    outputs:
-      enabled: ${{ steps.plan.outputs.enabled }}
-      matrix: ${{ steps.plan.outputs.matrix }}
-    steps:
-      - name: Checkout kernel
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
-
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-        with:
-          extra-conf: |
-            max-jobs = 2
-            cores = 4
-            sandbox-fallback = false
-      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
-        with:
-          name: huggingface
-        env:
-          USER: runner
-
-      - name: Plan tests
-        id: plan
-        env:
-          KERNEL: ${{ needs.setup.outputs.kernel }}
-          BUILD_MATRIX: ${{ needs.setup.outputs.matrix }}
-        run: |
-          python3 .github/scripts/ci_tests.py "$KERNEL" "$BUILD_MATRIX"
-
-  # Build each planned ci-test and export its Nix closure for the test runner.
-  build-ci-test:
-    name: build-ci-test (${{ matrix.backend }})
-    permissions:
-      contents: read
-    needs: [setup, plan-tests]
-    if: needs.plan-tests.outputs.enabled == 'true'
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan-tests.outputs.matrix) }}
-    runs-on:
-      group: aws-highmemory-32-plus-nix
-    timeout-minutes: 600 # 10h
-    steps:
-      - name: Checkout kernel
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
-
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-        with:
-          extra-conf: |
-            max-jobs = 2
-            cores = 12
-            sandbox-fallback = false
-      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
-        with:
-          name: huggingface
-        env:
-          USER: runner
-
-      - name: Build ci-test
-        env:
-          KERNEL: ${{ needs.setup.outputs.kernel }}
-          ATTR: ${{ matrix.attr }}
-        run: |
-          mkdir ci-test
-          (cd "$KERNEL" && nix build -L --no-link --print-out-paths ".#$ATTR") > ci-test/path
-          nix-store --export $(nix-store -qR "$(cat ci-test/path)") | nix run nixpkgs#zstd -- -T0 > ci-test/closure.nar.zst
-
-      - name: Upload ci-test closure
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ci-test-${{ matrix.backend }}
-          path: ci-test
-          if-no-files-found: error
-          retention-days: 1
-
-  # Import the ci-test closure on the backend's runner and run it. In a
-  # container (ARC scale-set pods), the GPU device nodes are passed through.
-  test-kernel:
-    name: test-kernel (${{ matrix.backend }})
-    permissions: {}
-    needs: [plan-tests, build-ci-test]
-    if: ${{ !cancelled() && needs.plan-tests.outputs.enabled == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan-tests.outputs.matrix) }}
-    runs-on:
-      group: ${{ matrix.runner }}
-    container: ${{ matrix.container }}
-    timeout-minutes: 120
-    steps:
-      # The Nix installer and cachix need these; the base image is minimal.
-      # Triton needs a C compiler to build its launcher at test time.
-      - name: Install base packages
-        if: matrix.container
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl xz-utils sudo gcc libc6-dev
-
-      # Containers have no systemd, so install Nix without an init system there.
-      # The action's cached nix-installer is saved by non-root runners (uid
-      # 1001); restore it as root-owned so the action can run it as root.
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-        env:
-          TAR_OPTIONS: --no-same-owner
-        with:
-          planner: ${{ matrix.container && 'linux' || '' }}
-          init: ${{ matrix.container && 'none' || '' }}
-          extra-conf: |
-            max-jobs = 2
-            cores = 12
-            sandbox = false
-      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
-        with:
-          name: huggingface
-        env:
-          USER: ${{ matrix.container && 'root' || 'runner' }}
-
-      # Nix CUDA libraries look for the host driver in /run/opengl-driver/lib.
-      - name: Link CUDA driver
-        if: matrix.backend == 'cuda'
-        run: |
-          sudo mkdir -p /run/opengl-driver/lib
-          sudo find /usr/lib64 -name 'libcuda.so*' -exec ln -s {} /run/opengl-driver/lib/ \;
-
-      - name: Download ci-test closure
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ci-test-${{ matrix.backend }}
-
-      - name: Import ci-test closure
-        run: |
-          nix run nixpkgs#zstd -- -d closure.nar.zst -c | nix-store --import
-
-      - name: Run tests
-        run: |
-          "$(cat path)/bin/ci-test"
+    uses: ./.github/workflows/test-kernel.yaml
+    with:
+      kernel: ${{ needs.setup.outputs.kernel }}
+      ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
+      system: x86_64-linux
+      backends: ${{ needs.setup.outputs.test-backends }}
 
   # Stable-ABI planning and builds have their own jobs so their failures cannot
   # prevent the normal build matrix or current-Torch tests from running.
@@ -764,9 +630,7 @@ jobs:
     needs:
       - setup
       - build-kernel
-      - plan-tests
-      - build-ci-test
-      - test-kernel
+      - tests
       - plan-minimum-torch-test-stable-abi
       - build-minimum-torch-test
       - test-kernel-minimum-torch
@@ -839,7 +703,7 @@ jobs:
   # flake.lock), never executed, because this job holds a Hub write token.
   emit-status-event:
     if: always() && inputs.skip_build != true && needs.setup.outputs.skip != 'true'
-    needs: [setup, build-kernel, plan-tests, build-ci-test, test-kernel]
+    needs: [setup, build-kernel, tests]
     continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
