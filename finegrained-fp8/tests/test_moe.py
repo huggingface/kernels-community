@@ -135,6 +135,16 @@ PROBLEMS = [
         scale_layout="per_tensor_111",
         block_size=None,
     ),
+    Problem(
+        S=64,
+        E=8,
+        N=512,
+        K=1024,
+        TOP_K=4,
+        scale_layout="per_tensor_111",
+        block_size=None,
+        weight_scale_dtype=torch.float8_e8m0fnu,
+    ),
     # Non-contig indexing tensors — exercises stride-aware loads for
     # expert_ids (batched) and offsets / tokens_per_expert (grouped).
     Problem(
