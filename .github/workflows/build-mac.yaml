@@ -241,6 +241,14 @@ jobs:
       - name: Install Metal toolchain
         run: xcodebuild -downloadComponent MetalToolchain
 
+      # Get the store paths for kernel-builder. If the build takes longer than 24h,
+      # GITHUB_TOKEN is invalidated and using `github:huggingface/kernels#kernel-builder`
+      # will fail.
+      - name: Fetch kernel-builder
+        if: inputs.mode != 'pr' && inputs.upload != false
+        run: |
+          echo "KERNEL_BUILDER=$(nix build -L --no-link --print-out-paths github:huggingface/kernels#kernel-builder)/bin/kernel-builder" >> "$GITHUB_ENV"
+
       # PR mode builds the CI target (.#ci); release builds the full bundle.
       - name: Build kernel
         env:
@@ -303,7 +311,7 @@ jobs:
           fi
           TARGET_FLAG=$(python3 .github/scripts/hub_pr_upload_args.py upload-args "$KERNEL" "$REPO_PREFIX")
           cd "$KERNEL"
-          nix run -L github:huggingface/kernels#kernel-builder -- upload \
+          "$KERNEL_BUILDER" upload \
             --repo-type kernel $TARGET_FLAG $BRANCH_FLAG \
             --output-json "$RUNNER_TEMP/upload.json"
 
@@ -325,7 +333,7 @@ jobs:
             VERSION=$(grep -E '^\s*version\s*=\s*1\s*$' "$BUILD_TOML" || true)
             BRANCH=$(grep -E '^\s*branch\s*=' "$BUILD_TOML" || true)
             if [ -n "$VERSION" ] && [ -z "$BRANCH" ]; then
-              nix run -L github:huggingface/kernels#kernel-builder -- upload \
+              "$KERNEL_BUILDER" upload \
                 --repo-type kernel $TARGET_FLAG --branch main \
                 --output-json "$RUNNER_TEMP/upload-main.json"
             fi

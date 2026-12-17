@@ -323,6 +323,15 @@ jobs:
         env:
           USER: runner
 
+      # Get the store paths for kernel-builder and kernel-tool. If the build takes longer
+      # than 24h, GITHUB_TOKEN is invalidated and using `github:huggingface/kernels#kernel-builder`
+      # will fail.
+      - name: Fetch kernel-builder
+        if: inputs.mode != 'pr'
+        run: |
+          echo "KERNEL_BUILDER=$(nix build -L --no-link --print-out-paths github:huggingface/kernels#kernel-builder)/bin/kernel-builder" >> "$GITHUB_ENV"
+          echo "KERNEL_TOOL=$(nix build -L --no-link --print-out-paths github:huggingface/kernels#kernel-tool)/bin/kernel-tool" >> "$GITHUB_ENV"
+
       # PR mode builds backendCi (single representative variant);
       # release mode builds backendBundle (full set of variants).
       - name: Build kernel
@@ -357,7 +366,7 @@ jobs:
           KERNEL: ${{ needs.setup.outputs.kernel }}
         run: |
           if [ -f "$KERNEL/CARD.md" ]; then
-            nix run -L github:huggingface/kernels#kernel-tool -- fill-card "$KERNEL" "$KERNEL/build/CARD.md"
+            "$KERNEL_TOOL" fill-card "$KERNEL" "$KERNEL/build/CARD.md"
           fi
 
       - name: Set up Python for signing
@@ -401,7 +410,7 @@ jobs:
           fi
           TARGET_FLAG=$(python3 .github/scripts/hub_pr_upload_args.py upload-args "$KERNEL" "$REPO_PREFIX")
           cd "$KERNEL"
-          nix run -L github:huggingface/kernels#kernel-builder -- upload \
+          "$KERNEL_BUILDER" upload \
             --repo-type kernel $TARGET_FLAG $BRANCH_FLAG \
             --output-json "$RUNNER_TEMP/upload.json"
 
@@ -424,7 +433,7 @@ jobs:
             VERSION=$(grep -E '^\s*version\s*=\s*1\s*$' "$BUILD_TOML" || true)
             BRANCH=$(grep -E '^\s*branch\s*=' "$BUILD_TOML" || true)
             if [ -n "$VERSION" ] && [ -z "$BRANCH" ]; then
-              nix run -L github:huggingface/kernels#kernel-builder -- upload \
+              "$KERNEL_BUILDER" upload \
                 --repo-type kernel $TARGET_FLAG --branch main \
                 --output-json "$RUNNER_TEMP/upload-main.json"
             fi
@@ -950,7 +959,8 @@ jobs:
   # flake.lock), never executed, because this job holds a Hub write token.
   emit-status-event:
     if: always() && inputs.skip_build != true && needs.setup.outputs.skip != 'true'
-    needs: [setup, build-kernel, build-ci-test, test-kernel-gpu, test-kernel-rocm]
+    needs:
+      [setup, build-kernel, build-ci-test, test-kernel-gpu, test-kernel-rocm]
     continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
