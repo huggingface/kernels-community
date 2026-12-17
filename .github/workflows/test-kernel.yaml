@@ -187,6 +187,14 @@ jobs:
           mkdir -p /run/opengl-driver/lib
           ln -s "$(cat driver)"/lib/* /run/opengl-driver/lib/
 
+      # TEMP: SYCL init without pyzes loading Level Zero first.
+      - name: XPU tensor op
+        if: matrix.backend == 'xpu'
+        shell: bash
+        run: |
+          py=$(grep -o '/nix/store/[^ ]*/bin/python3' "$(cat path)/bin/ci-test" | head -1)
+          UR_LOG_LOADER='level:info;output:stderr' "$py" -c 'import torch; print(torch.zeros(1, device="xpu") + 1, torch.xpu.get_device_name())' 2>&1 | grep -v "failed to load adapter"
+
       # ci-test runs python -m pytest, which puts this directory on sys.path.
       # On Metal, require_mps checks MPS in the Torch environment of the tests.
       - name: Run tests
