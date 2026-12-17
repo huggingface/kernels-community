@@ -246,9 +246,6 @@ jobs:
           echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
           TPU_KERNEL=$(python3 -c 'import json, sys; print(str("tpu" in json.loads(sys.argv[1])).lower())' "$X86_BACKENDS")
           echo "tpu-kernel=$TPU_KERNEL" >> "$GITHUB_OUTPUT"
-          if [ "$TPU_KERNEL" = "true" ]; then
-            echo "TPU support is build-only: hardware tests are not run and test closures are not uploaded." >> "$GITHUB_STEP_SUMMARY"
-          fi
 
   # Compile the kernel for each (backend, arch) pair; release mode also uploads to the Hub.
   build-kernel:
@@ -447,130 +444,20 @@ jobs:
           path: ${{ runner.temp }}/upload*.json
           retention-days: 1
 
-  # Build the ci-test derivation and export its Nix closure as an artifact
-  # so the GPU test job can import it on a GPU-enabled runner.
-  # `stage` uploads like `release` but tests too, so the tests run post-upload.
-  build-ci-test:
+  # Hardware tests: one ci-test per backend the kernel builds, each run on a
+  # runner with that backend's hardware. ci_tests.py maps backends to runners.
+  # They have their own plan/build/test jobs, like the Stable-ABI tests below,
+  # so their failures cannot prevent the normal builds. The ci-test builds the
+  # kernel itself, so the tests do not wait for build-kernel.
+  plan-tests:
     permissions:
       contents: read
     needs: setup
-    if: needs.setup.outputs.skip == 'false' && needs.setup.outputs.tpu-kernel != 'true' && (inputs.mode == 'pr' || inputs.mode == 'stage')
-    runs-on:
-      group: aws-highmemory-32-plus-nix
-    timeout-minutes: 600 # 10h
-    outputs:
-      ci-test-path: ${{ steps.export-closure.outputs.ci-test-path }}
-    steps:
-      # When building for a PR, check out the PR head; otherwise use default branch.
-      - name: Checkout PR branch
-        if: inputs.pr_number != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/pull/${{ inputs.pr_number }}/head
-          fetch-depth: 0
-      - name: Checkout default branch
-        if: inputs.pr_number == ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # Nix toolchain + binary cache setup.
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-        with:
-          extra-conf: |
-            max-jobs = 2
-            cores = 12
-            sandbox-fallback = false
-      - name: Nix info
-        run: nix-shell -p nix-info --run "nix-info -m"
-      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
-        with:
-          name: huggingface
-        env:
-          USER: runner
-
-      # Build the test binary that will run on the GPU runner.
-      - name: Build ci-test
-        env:
-          KERNEL: ${{ needs.setup.outputs.kernel }}
-        run: |
-          ( cd "$KERNEL" && nix build -L .#ci-test )
-
-      # Serialize the full Nix closure so the GPU runner can import it
-      # without needing to rebuild or have access to the Nix store.
-      - name: Export ci-test closure
-        id: export-closure
-        env:
-          KERNEL: ${{ needs.setup.outputs.kernel }}
-        run: |
-          CI_TEST_PATH=$(readlink -f "$KERNEL/result")
-          echo "ci-test-path=$CI_TEST_PATH" >> $GITHUB_OUTPUT
-          nix-store --export $(nix-store -qR "$CI_TEST_PATH") | nix run nixpkgs#zstd -- -T0 > ci-test-closure.nar.zst
-
-      # Upload the closure as a short-lived artifact for the GPU test job.
-      - name: Upload ci-test closure
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ci-test-closure
-          path: ci-test-closure.nar.zst
-          retention-days: 1
-
-  # Import the ci-test closure onto a GPU runner and execute the test suite.
-  # Runs after both build-kernel and build-ci-test complete.
-  test-kernel-gpu:
-    permissions: {}
-    needs: [setup, build-kernel, build-ci-test]
-    if: needs.setup.outputs.skip == 'false' && needs.setup.outputs.tpu-kernel != 'true' && (inputs.mode == 'pr' || inputs.mode == 'stage')
-    runs-on:
-      group: aws-g6-12xlarge-plus
-    steps:
-      # Nix toolchain + binary cache setup (needed to import the closure).
-      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
-        with:
-          extra-conf: |
-            max-jobs = 2
-            cores = 12
-      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
-        with:
-          name: huggingface
-        env:
-          USER: runner
-
-      # Symlink host CUDA driver into the Nix-expected location.
-      - name: Setup Nix driver location
-        run: |
-          sudo mkdir -p /run/opengl-driver/lib
-          sudo find /usr/lib64 \
-            -name 'libcuda.so*' \
-            -exec ln -s {} /run/opengl-driver/lib/ \;
-          find /run/opengl-driver
-
-      # Retrieve the ci-test closure built in the previous job.
-      - name: Download ci-test closure
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ci-test-closure
-
-      # Decompress and import the closure into the local Nix store.
-      - name: Import ci-test closure
-        run: |
-          nix run nixpkgs#zstd -- -d ci-test-closure.nar.zst -c | nix-store --import
-
-      # Run the kernel's test suite on a real GPU.
-      - name: Run GPU tests
-        run: |
-          CI_TEST_PATH="${{ needs.build-ci-test.outputs.ci-test-path }}"
-          "$CI_TEST_PATH/bin/ci-test"
-
-  # ROCm tests have their own plan/build/test jobs, like the Stable-ABI tests
-  # below, so their failures cannot prevent the normal builds or CUDA tests.
-  plan-rocm-test:
-    permissions:
-      contents: read
-    needs: setup
-    if: needs.setup.outputs.skip == 'false' && needs.setup.outputs.tpu-kernel != 'true' && (inputs.mode == 'pr' || inputs.mode == 'stage')
+    if: needs.setup.outputs.skip == 'false' && (inputs.mode == 'pr' || inputs.mode == 'stage')
     runs-on: ubuntu-latest
     outputs:
-      enabled: ${{ steps.rocm.outputs.enabled }}
-      attr: ${{ steps.rocm.outputs.attr }}
+      enabled: ${{ steps.plan.outputs.enabled }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - name: Checkout kernel
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -589,25 +476,27 @@ jobs:
         env:
           USER: runner
 
-      - name: Plan ROCm test
-        id: rocm
+      - name: Plan tests
+        id: plan
         env:
           KERNEL: ${{ needs.setup.outputs.kernel }}
-          BACKENDS_FILTER: ${{ inputs.backends }}
+          BUILD_MATRIX: ${{ needs.setup.outputs.matrix }}
         run: |
-          python3 .github/scripts/rocm_ci.py plan "$KERNEL" --backends "$BACKENDS_FILTER"
+          python3 .github/scripts/ci_tests.py "$KERNEL" "$BUILD_MATRIX"
 
-  # Build the planned ROCm ci-test and export its Nix closure for the AMD runner.
-  build-rocm-ci-test:
+  # Build each planned ci-test and export its Nix closure for the test runner.
+  build-ci-test:
+    name: build-ci-test (${{ matrix.backend }})
     permissions:
       contents: read
-    needs: [setup, plan-rocm-test]
-    if: needs.plan-rocm-test.outputs.enabled == 'true'
+    needs: [setup, plan-tests]
+    if: needs.plan-tests.outputs.enabled == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-tests.outputs.matrix) }}
     runs-on:
       group: aws-highmemory-32-plus-nix
     timeout-minutes: 600 # 10h
-    outputs:
-      ci-test-path: ${{ steps.export-closure.outputs.ci-test-path }}
     steps:
       - name: Checkout kernel
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -626,61 +515,55 @@ jobs:
         env:
           USER: runner
 
-      - name: Build ROCm ci-test
-        id: export-closure
+      - name: Build ci-test
         env:
           KERNEL: ${{ needs.setup.outputs.kernel }}
-          ATTR: ${{ needs.plan-rocm-test.outputs.attr }}
+          ATTR: ${{ matrix.attr }}
         run: |
-          CI_TEST_PATH=$(cd "$KERNEL" && nix build -L --no-link --print-out-paths ".#$ATTR")
-          echo "ci-test-path=$CI_TEST_PATH" >> "$GITHUB_OUTPUT"
-          nix-store --export $(nix-store -qR "$CI_TEST_PATH") | nix run nixpkgs#zstd -- -T0 > rocm-ci-test-closure.nar.zst
+          mkdir ci-test
+          (cd "$KERNEL" && nix build -L --no-link --print-out-paths ".#$ATTR") > ci-test/path
+          nix-store --export $(nix-store -qR "$(cat ci-test/path)") | nix run nixpkgs#zstd -- -T0 > ci-test/closure.nar.zst
 
-      - name: Upload ROCm ci-test closure
+      - name: Upload ci-test closure
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rocm-ci-test-closure
-          path: rocm-ci-test-closure.nar.zst
+          name: ci-test-${{ matrix.backend }}
+          path: ci-test
           if-no-files-found: error
           retention-days: 1
 
-  # Run the ROCm ci-test on the AMD MI300 runners used by the Transformers AMD
-  # CI (huggingface/hf-workflows transformers_amd_ci_*.yaml). They are ARC
-  # scale-set pods, so the job runs in a container with the ROCm device nodes
-  # passed through; the env file pins the pod's GPU via ROCR/HIP_VISIBLE_DEVICES.
-  # ROCm userspace comes from the Nix closure, only the host amdgpu driver is used.
-  test-kernel-rocm:
+  # Import the ci-test closure on the backend's runner and run it. In a
+  # container (ARC scale-set pods), the GPU device nodes are passed through.
+  test-kernel:
+    name: test-kernel (${{ matrix.backend }})
     permissions: {}
-    needs: [setup, plan-rocm-test, build-rocm-ci-test]
-    if: needs.plan-rocm-test.outputs.enabled == 'true'
+    needs: [plan-tests, build-ci-test]
+    if: ${{ !cancelled() && needs.plan-tests.outputs.enabled == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-tests.outputs.matrix) }}
     runs-on:
-      group: hfc-amd-mi300-1gpu
-    container:
-      image: ubuntu:24.04
-      options: >-
-        --device /dev/kfd
-        --device /dev/dri
-        --shm-size "16gb"
-        --ipc host
-        --env-file /etc/podinfo/gha-gpu-isolation-settings
+      group: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
     timeout-minutes: 120
     steps:
       # The Nix installer and cachix need these; the base image is minimal.
       # Triton needs a C compiler to build its launcher at test time.
       - name: Install base packages
+        if: matrix.container
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl xz-utils sudo gcc libc6-dev
 
-      # Containers have no systemd, so install Nix without an init system.
+      # Containers have no systemd, so install Nix without an init system there.
       # The action's cached nix-installer is saved by non-root runners (uid
-      # 1001); restore it as root-owned so the action can run it as root here.
+      # 1001); restore it as root-owned so the action can run it as root.
       - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
         env:
           TAR_OPTIONS: --no-same-owner
         with:
-          planner: linux
-          init: none
+          planner: ${{ matrix.container && 'linux' || '' }}
+          init: ${{ matrix.container && 'none' || '' }}
           extra-conf: |
             max-jobs = 2
             cores = 12
@@ -689,28 +572,27 @@ jobs:
         with:
           name: huggingface
         env:
-          USER: root
+          USER: ${{ matrix.container && 'root' || 'runner' }}
 
-      - name: Show ROCm devices
+      # Nix CUDA libraries look for the host driver in /run/opengl-driver/lib.
+      - name: Link CUDA driver
+        if: matrix.backend == 'cuda'
         run: |
-          echo "ROCR: ${ROCR_VISIBLE_DEVICES:-<unset>}"
-          echo "HIP:  ${HIP_VISIBLE_DEVICES:-<unset>}"
-          ls -l /dev/kfd /dev/dri
+          sudo mkdir -p /run/opengl-driver/lib
+          sudo find /usr/lib64 -name 'libcuda.so*' -exec ln -s {} /run/opengl-driver/lib/ \;
 
-      - name: Download ROCm ci-test closure
+      - name: Download ci-test closure
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: rocm-ci-test-closure
+          name: ci-test-${{ matrix.backend }}
 
-      - name: Import ROCm ci-test closure
+      - name: Import ci-test closure
         run: |
-          nix run nixpkgs#zstd -- -d rocm-ci-test-closure.nar.zst -c | nix-store --import
+          nix run nixpkgs#zstd -- -d closure.nar.zst -c | nix-store --import
 
-      - name: Run ROCm GPU tests
-        env:
-          CI_TEST_PATH: ${{ needs.build-rocm-ci-test.outputs.ci-test-path }}
+      - name: Run tests
         run: |
-          "$CI_TEST_PATH/bin/ci-test"
+          "$(cat path)/bin/ci-test"
 
   # Stable-ABI planning and builds have their own jobs so their failures cannot
   # prevent the normal build matrix or current-Torch tests from running.
@@ -882,14 +764,12 @@ jobs:
     needs:
       - setup
       - build-kernel
+      - plan-tests
       - build-ci-test
-      - test-kernel-gpu
+      - test-kernel
       - plan-minimum-torch-test-stable-abi
       - build-minimum-torch-test
       - test-kernel-minimum-torch
-      - plan-rocm-test
-      - build-rocm-ci-test
-      - test-kernel-rocm
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -959,8 +839,7 @@ jobs:
   # flake.lock), never executed, because this job holds a Hub write token.
   emit-status-event:
     if: always() && inputs.skip_build != true && needs.setup.outputs.skip != 'true'
-    needs:
-      [setup, build-kernel, build-ci-test, test-kernel-gpu, test-kernel-rocm]
+    needs: [setup, build-kernel, plan-tests, build-ci-test, test-kernel]
     continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
