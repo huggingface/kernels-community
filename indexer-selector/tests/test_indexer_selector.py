@@ -1,6 +1,7 @@
 """Every selector layer against transformers' default implementation, copied below.
 
-The indices must match exactly, with one query per chunk and with all of them in a single chunk.
+The indices must match exactly, with one query per chunk and with all of them in a single chunk. With thousands of
+candidates, they can only differ between scores that are equal up to float32 rounding.
 """
 
 import copy
@@ -147,10 +148,12 @@ class Qwen4Selector(nn.Module):
         super().__init__()
         self.index_head_dim, self.token_budget, self.compress_ratio = HEAD_DIM, 12, GROUP_SIZE
 
-    def forward(self, q, k, attention_mask, **kwargs):
+    def score(self, q, k):
         scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())
-        scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
-        return select_complete_groups(scores, attention_mask, self.token_budget, self.compress_ratio)
+        return scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
+
+    def forward(self, q, k, attention_mask, **kwargs):
+        return select_complete_groups(self.score(q, k), attention_mask, self.token_budget, self.compress_ratio)
 
 
 class DeepseekV4Selector(nn.Module):
@@ -160,10 +163,13 @@ class DeepseekV4Selector(nn.Module):
         self.softmax_scale, self.weights_scaling = HEAD_DIM**-0.5, HEADS**-0.5
         self.weights_proj = nn.Linear(HIDDEN, HEADS, bias=False)
 
-    def forward(self, q, compressed_kv, hidden_states, attention_mask, **kwargs):
+    def score(self, q, compressed_kv, hidden_states):
         scores = F.relu(torch.einsum("bshd,btd->bsht", q.float(), compressed_kv.float())) * self.softmax_scale
         weights = self.weights_proj(hidden_states).float() * self.weights_scaling
-        scores = (scores * weights.unsqueeze(-1)).sum(dim=2)
+        return (scores * weights.unsqueeze(-1)).sum(dim=2)
+
+    def forward(self, q, compressed_kv, hidden_states, attention_mask, **kwargs):
+        scores = self.score(q, compressed_kv, hidden_states)
         query_counts, _ = query_rows(scores, attention_mask)
         candidates = torch.arange(scores.shape[-1], device=scores.device)
         scores = scores.masked_fill(candidates >= query_counts // self.compress_rate, float("-inf"))
@@ -385,8 +391,6 @@ def test_budget_larger_than_sequence(monkeypatch):
     ],
 )
 def test_matches_reference_at_real_sizes(name, monkeypatch):
-    # With thousands of candidates, scores that round differently in a chunk change the selection
-    monkeypatch.setattr(layers, "MAX_SCORES_BYTES", 32 * 1024**2)
     torch.manual_seed(0)
     seq_len, hidden, heads, head_dim, budget = 2048, 7168, 64, 128, 1024
     module = REFERENCES[name]().to("cuda", torch.bfloat16)
@@ -401,13 +405,24 @@ def test_matches_reference_at_real_sizes(name, monkeypatch):
     k_len = (
         seq_len if isinstance(module, DSASelector) and name != "Glm5NextTextIndexerSelector" else seq_len // GROUP_SIZE
     )
+    monkeypatch.setattr(layers, "MAX_SCORES_BYTES", 7 * 4 * heads * k_len)  # 7 queries per chunk
     q = torch.randn(1, seq_len, heads, head_dim, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(1, k_len, head_dim, device="cuda", dtype=torch.bfloat16)
     hidden_states = torch.randn(1, seq_len, hidden, device="cuda", dtype=torch.bfloat16)
     mask = torch.arange(seq_len + 1, device="cuda")[None]
-    inputs = (q, k, mask) if isinstance(module, Qwen4Selector) else (q, k, hidden_states, mask)
+    inputs = (q, k) if isinstance(module, Qwen4Selector) else (q, k, hidden_states)
     with torch.no_grad():
-        assert_same(with_kernel_forward(name, module)(*inputs), module(*inputs))
+        actual, expected = with_kernel_forward(name, module)(*inputs, mask), module(*inputs, mask)
+        scores = module.score(*inputs)
+
+    # float32 scores round differently in a chunk, so nearly equal ones can swap: compare the selected scores
+    tokens_per_score = 1 if isinstance(module, DeepseekV4Selector) else seq_len // k_len
+
+    def selected_scores(indices):
+        return scores.gather(-1, indices.long().clamp_min(0) // tokens_per_score)
+
+    assert_same(actual < 0, expected < 0)
+    torch.testing.assert_close(selected_scores(actual), selected_scores(expected), rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.kernels_ci
