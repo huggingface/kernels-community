@@ -18,7 +18,6 @@ WORKFLOWS = {
     "build": [
         "build.yaml",
         "build-mac.yaml",
-        "build-windows.yaml",
     ],
     "security": [
         "security-audit.yml",
@@ -31,31 +30,20 @@ KERNEL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 WORKFLOW_DISPLAY_NAMES = {
     "build.yaml": "Build",
     "build-mac.yaml": "Build (macOS)",
-    "build-windows.yaml": "Build (Windows)",
 }
 
 BACKEND_TO_WORKFLOWS = {
-    "cuda": {"build.yaml", "build-windows.yaml"},
+    "cuda": {"build.yaml"},
     "cpu": {"build.yaml"},
     "rocm": {"build.yaml"},
     "metal": {"build-mac.yaml"},
-    "xpu": {"build.yaml", "build-windows.yaml"},
+    "xpu": {"build.yaml"},
     "tpu": {"build.yaml"},
 }
 
 WORKFLOW_TO_BACKENDS = {
     workflow: {b for b, wfs in BACKEND_TO_WORKFLOWS.items() if workflow in wfs}
     for workflow in WORKFLOWS["build"]
-}
-
-WINDOWS_KERNELS = {
-    "relu",
-    "activation",
-    # "flash-attn2",
-}
-
-WINDOWS_SKIP_BACKENDS: dict[str, set[str]] = {
-    "flash-attn2": {"xpu"},  # CUTLASS XPU headers fail on Windows (ushort undefined)
 }
 
 
@@ -166,12 +154,6 @@ def select_workflows(
         )
         return set(WORKFLOWS["build"])
 
-    if "build-windows.yaml" in workflows and kernel_name not in WINDOWS_KERNELS:
-        workflows.discard("build-windows.yaml")
-        notes.append(
-            f"Skipping Windows build for {kernel_name} (not in WINDOWS_KERNELS allowlist)"
-        )
-
     return workflows
 
 
@@ -251,22 +233,6 @@ def _plan_security_actions(
         )
 
 
-def _windows_scoped_backends(
-    scoped: list[str], kernel_name: str, plan: DispatchPlan
-) -> list[str] | None:
-    skip = WINDOWS_SKIP_BACKENDS.get(kernel_name, set())
-    kept = [b for b in scoped if b not in skip]
-    if dropped := set(scoped) - set(kept):
-        plan.notes.append(f"Skipping backends {dropped} on Windows for {kernel_name}")
-    if not kept:
-        plan.skipped.append("build-windows.yaml")
-        plan.notes.append(
-            f"Skipping build-windows.yaml for {kernel_name} (no backends remaining after filtering)"
-        )
-        return None
-    return kept
-
-
 def _plan_build_actions(
     plan: DispatchPlan,
     kernel_name: str,
@@ -298,9 +264,6 @@ def _plan_build_actions(
             return
 
     workflows = select_workflows(kernel_name, backends, notes=plan.notes)
-    if torch_version and "build-windows.yaml" in workflows:
-        plan.notes.append(f"Skipping Windows build for {kernel_name} (it pins its own Torch versions)")
-        workflows.discard("build-windows.yaml")
     plan.skipped = sorted(set(WORKFLOWS["build"]) - workflows)
     backends = backends or []
 
@@ -308,11 +271,6 @@ def _plan_build_actions(
         scoped = sorted(
             b for b in backends if b in WORKFLOW_TO_BACKENDS.get(workflow, set())
         )
-        if workflow == "build-windows.yaml":
-            scoped = _windows_scoped_backends(scoped, kernel_name, plan)
-            if scoped is None:
-                continue
-
         dispatch_key = (
             f"{dispatch_key_prefix}{kernel_name}-{workflow}-{uuid.uuid4().hex[:12]}"
         )

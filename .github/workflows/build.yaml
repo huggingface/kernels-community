@@ -194,12 +194,28 @@ jobs:
             exit 1
           fi
 
+      # Experimental: pr builds are incremental when the kernel's kernel-builder pin supports it.
+      - name: Check incremental build support
+        if: steps.validate.outputs.skip == 'false' && inputs.mode == 'pr' && inputs.torch == ''
+        id: incremental
+        env:
+          KERNEL: ${{ steps.validate.outputs.kernel }}
+        run: |
+          if (cd "$KERNEL" && nix eval .#incremental --apply 'x: true' --system x86_64-linux) > /dev/null 2>&1; then
+            KERNEL_BUILDER=$(cd "$KERNEL" && nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.kernel-builder.outPath')
+            echo "kernel-builder=$KERNEL_BUILDER" >> "$GITHUB_OUTPUT"
+            echo "Building incrementally (experimental) for cpu/cuda/rocm/xpu." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       # PR mode uses backendCi (lighter, faster); release uses backendBundle (all variants).
+      # The matrix marks incremental entries and sizes their max_jobs/cores.
       - name: Generate build matrix
         if: steps.validate.outputs.skip == 'false'
         id: matrix
         env:
           KERNEL: ${{ steps.validate.outputs.kernel }}
+          BUILD_TOML: ${{ steps.validate.outputs.config }}/build.toml
+          KERNEL_BUILDER: ${{ steps.incremental.outputs.kernel-builder }}
           MODE: ${{ inputs.mode }}
           BACKENDS_FILTER: ${{ inputs.backends }}
           TORCH: ${{ inputs.torch }}
@@ -243,13 +259,17 @@ jobs:
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
     runs-on:
       group: ${{ matrix.runner }}
-    # PR builds get 10h; release builds get 20h (more variants to compile).
-    timeout-minutes: ${{ inputs.mode == 'pr' && 600 || 1200 }}
+    # PR builds get 10h; release builds get 40h (more variants to compile).
+    # The 40h release timeout is needed for XPU flash-attn2 and is a temporary
+    # workaround until we have a better solution.
+    timeout-minutes: ${{ inputs.mode == 'pr' && 600 || 2400 }}
     # id-token: write is needed for Sigstore signing.
     permissions:
       contents: read
       statuses: write
       id-token: write
+    env:
+      INCREMENTAL: ${{ matrix.incremental == true }}
     steps:
       # When building for a PR, check out the PR head; otherwise use default branch.
       - name: Checkout PR branch
@@ -264,18 +284,53 @@ jobs:
 
       # Nix toolchain + binary cache setup (uses matrix-specific concurrency limits).
       - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        if: env.INCREMENTAL != 'true'
         with:
           extra-conf: |
             max-jobs = ${{ matrix.max_jobs }}
             cores = ${{ matrix.cores }}
             sandbox-fallback = false
+      # Incremental builds need Nix >= 2.36 for client and daemon, which Determinate Nix does not ship yet.
+      - uses: NixOS/nix-installer-action@525a109640dd0e2661aece85cabc342927c86c4e # v1.1.0
+        if: env.INCREMENTAL == 'true'
+        with:
+          installer-version: 2.36.0
+          extra-conf: |
+            experimental-features = nix-command flakes ca-derivations dynamic-derivations recursive-nix
+            max-jobs = ${{ matrix.max_jobs }}
+            cores = ${{ matrix.cores }}
+            sandbox-fallback = false
       - name: Nix info
+        if: env.INCREMENTAL != 'true'
         run: nix-shell -p nix-info --run "nix-info -m"
+      - name: Nix info (incremental)
+        if: env.INCREMENTAL == 'true'
+        run: |
+          nix --version | grep -F "nix (Nix) 2.36."
+          nix config show experimental-features
       - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        if: env.INCREMENTAL != 'true'
         with:
           name: huggingface
         env:
           USER: runner
+      # Push incremental compilation units so later builds can reuse them.
+      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        if: env.INCREMENTAL == 'true'
+        with:
+          name: huggingface
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        env:
+          USER: runner
+
+      # Get the store paths for kernel-builder and kernel-tool. If the build takes longer
+      # than 24h, GITHUB_TOKEN is invalidated and using `github:huggingface/kernels#kernel-builder`
+      # will fail.
+      - name: Fetch kernel-builder
+        if: inputs.mode != 'pr'
+        run: |
+          echo "KERNEL_BUILDER=$(nix build -L --no-link --print-out-paths github:huggingface/kernels#kernel-builder)/bin/kernel-builder" >> "$GITHUB_ENV"
+          echo "KERNEL_TOOL=$(nix build -L --no-link --print-out-paths github:huggingface/kernels#kernel-tool)/bin/kernel-tool" >> "$GITHUB_ENV"
 
       # PR mode builds backendCi (single representative variant);
       # release mode builds backendBundle (full set of variants).
@@ -287,6 +342,10 @@ jobs:
           ARCH: ${{ matrix.arch }}
           TORCH: ${{ inputs.torch }}
         run: |
+          PREFIX=""
+          if [ "$INCREMENTAL" = "true" ]; then
+            PREFIX="incremental."
+          fi
           if [ "$BACKEND" = "tpu" ]; then
             ( cd "$KERNEL" && nix build -L .#redistributable.torch-tpu && ls -l result/ )
           elif [ -n "$TORCH" ]; then
@@ -294,9 +353,9 @@ jobs:
               --apply "f: (f (c: c.torchVersion == \"$TORCH\" && c.backend == \"$BACKEND\")).drvPath")
             ( cd "$KERNEL" && nix build -L "$DRV^*" && ls -l result/ )
           elif [ "$MODE" = "pr" ]; then
-            ( cd "$KERNEL" && nix build -L ".#backendCi.$BACKEND" && ls -l result/ )
+            ( cd "$KERNEL" && nix build -L ".#${PREFIX}backendCi.$BACKEND" && ls -l result/ )
           else
-            ( cd "$KERNEL" && nix build -L ".#backendBundle.$BACKEND" && ls -l result/ )
+            ( cd "$KERNEL" && nix build -L ".#${PREFIX}backendBundle.$BACKEND" && ls -l result/ )
           fi
           ( cd "$KERNEL" && cp -rL result build && rm result && chmod -R u+w build )
 
@@ -307,7 +366,7 @@ jobs:
           KERNEL: ${{ needs.setup.outputs.kernel }}
         run: |
           if [ -f "$KERNEL/CARD.md" ]; then
-            nix run -L github:huggingface/kernels#kernel-tool -- fill-card "$KERNEL" "$KERNEL/build/CARD.md"
+            "$KERNEL_TOOL" fill-card "$KERNEL" "$KERNEL/build/CARD.md"
           fi
 
       - name: Set up Python for signing
@@ -351,7 +410,7 @@ jobs:
           fi
           TARGET_FLAG=$(python3 .github/scripts/hub_pr_upload_args.py upload-args "$KERNEL" "$REPO_PREFIX")
           cd "$KERNEL"
-          nix run -L github:huggingface/kernels#kernel-builder -- upload \
+          "$KERNEL_BUILDER" upload \
             --repo-type kernel $TARGET_FLAG $BRANCH_FLAG \
             --output-json "$RUNNER_TEMP/upload.json"
 
@@ -374,7 +433,7 @@ jobs:
             VERSION=$(grep -E '^\s*version\s*=\s*1\s*$' "$BUILD_TOML" || true)
             BRANCH=$(grep -E '^\s*branch\s*=' "$BUILD_TOML" || true)
             if [ -n "$VERSION" ] && [ -z "$BRANCH" ]; then
-              nix run -L github:huggingface/kernels#kernel-builder -- upload \
+              "$KERNEL_BUILDER" upload \
                 --repo-type kernel $TARGET_FLAG --branch main \
                 --output-json "$RUNNER_TEMP/upload-main.json"
             fi
@@ -900,7 +959,8 @@ jobs:
   # flake.lock), never executed, because this job holds a Hub write token.
   emit-status-event:
     if: always() && inputs.skip_build != true && needs.setup.outputs.skip != 'true'
-    needs: [setup, build-kernel, build-ci-test, test-kernel-gpu, test-kernel-rocm]
+    needs:
+      [setup, build-kernel, build-ci-test, test-kernel-gpu, test-kernel-rocm]
     continue-on-error: true
     runs-on: ubuntu-latest
     permissions:

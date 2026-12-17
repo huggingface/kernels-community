@@ -22,20 +22,25 @@ the matrix to those backends; empty or unset builds every backend nix exposes.
 import json
 import os
 import sys
+import tomllib
 from pathlib import Path
 
 VALID_BACKENDS = frozenset({"cuda", "cpu", "rocm", "metal", "xpu", "tpu"})
 
+# (arch, runner, max parallel compiler threads for incremental builds)
 ARCHES = [
-    ("x86_64-linux", "aws-highmemory-32-plus-nix"),
-    ("aarch64-linux", "aws-r8g-8xl-plus-nix"),
+    ("x86_64-linux", "aws-highmemory-32-plus-nix", 24),
+    ("aarch64-linux", "aws-r8g-8xl-plus-nix", 24),
 ]
 
-VALID_ARCHES = frozenset(arch for arch, _ in ARCHES)
+VALID_ARCHES = frozenset(arch for arch, _, _ in ARCHES)
 CONCURRENCY_KEYS = frozenset({"max-jobs", "cores"})
 
 DEFAULT_MAX_JOBS = 2
 DEFAULT_CORES = 12
+
+INCREMENTAL_BACKENDS = frozenset({"cpu", "cuda", "rocm", "xpu"})
+GPU_ARCH_KEYS = {"cuda": "cuda-capabilities", "rocm": "rocm-archs"}
 
 
 def load_concurrency_overrides() -> dict:
@@ -110,6 +115,28 @@ def resolve_concurrency(kernel_overrides: dict, backend: str, arch: str) -> dict
     }
 
 
+def count_gpu_archs(kernels: list, kernel_builder: str, backend: str) -> int:
+    key = GPU_ARCH_KEYS[backend]
+    kernels = [k for k in kernels if k.get("language", "").endswith(f"-{backend}")]
+    counts = [len(k[key]) for k in kernels if key in k]
+    if len(counts) < len(kernels):
+        defaults = Path(
+            kernel_builder, "kernel-builder", "src", f"{backend}_supported_archs.json"
+        )
+        counts.append(len(json.loads(defaults.read_text())))
+    return max([1, *counts])
+
+
+def resolve_incremental_concurrency(parallelism: int, gpu_archs: int) -> dict:
+    # One job per compilation unit; cuda/rocm units use one thread per GPU arch.
+    return {
+        "max_jobs": max(1, parallelism // gpu_archs),
+        "cores": gpu_archs,
+        "parallelism": parallelism,
+        "gpu_archs": gpu_archs,
+    }
+
+
 def main():
     if len(sys.argv) != 3:
         print(
@@ -136,17 +163,41 @@ def main():
         kernel, load_concurrency_overrides().get(kernel, {})
     )
 
-    include = [
-        {
-            "backend": validate_backend(backend),
-            "arch": arch,
-            "runner": runner,
-            **resolve_concurrency(kernel_overrides, backend, arch),
+    kernel_builder = os.environ.get("KERNEL_BUILDER")
+    build_toml = os.environ.get("BUILD_TOML")
+    if kernel_builder and not build_toml:
+        print("BUILD_TOML must be set when KERNEL_BUILDER is set", file=sys.stderr)
+        sys.exit(1)
+
+    gpu_archs = {}
+    if kernel_builder:
+        with open(build_toml, "rb") as f:
+            kernels = list(tomllib.load(f).get("kernel", {}).values())
+        gpu_archs = {
+            backend: count_gpu_archs(kernels, kernel_builder, backend)
+            for backend in GPU_ARCH_KEYS
         }
-        for arch, runner in ARCHES
-        for backend in backends_by_arch[arch]
-        if not backends_filter or backend in backends_filter
-    ]
+
+    include = []
+    for arch, runner, parallelism in ARCHES:
+        for backend in backends_by_arch[arch]:
+            if backends_filter and backend not in backends_filter:
+                continue
+            entry = {
+                "backend": validate_backend(backend),
+                "arch": arch,
+                "runner": runner,
+                **resolve_concurrency(kernel_overrides, backend, arch),
+            }
+            if kernel_builder:
+                entry["incremental"] = backend in INCREMENTAL_BACKENDS
+                if entry["incremental"]:
+                    entry.update(
+                        resolve_incremental_concurrency(
+                            parallelism, gpu_archs.get(backend, 1)
+                        )
+                    )
+            include.append(entry)
 
     print(json.dumps({"include": include}))
 

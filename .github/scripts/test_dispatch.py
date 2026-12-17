@@ -191,7 +191,6 @@ def test_requested_backends_filter_narrows_workflows_and_scope():
         backends=["cpu", "cuda", "xpu"], requested_backends=["xpu", "cpu"]
     )
     build = _build_actions(plan)
-    # cuda dropped -> Windows gated off for the non-allowlisted kernel -> Linux only.
     assert _workflows(build) == ["build.yaml"]
     assert _backends_csv(build[0]) == ["cpu", "xpu"]
 
@@ -247,31 +246,25 @@ def test_requested_by_threads_to_build_inputs_only_when_set():
     assert all(a.body["inputs"]["requested_by"] == "someone" for a in with_user)
 
 
-def test_torch_dispatches_linux_and_mac_but_not_windows():
-    with mock.patch.object(dispatch, "WINDOWS_KERNELS", {"somekernel"}):
-        actions = _build_actions(_plan(backends=["cuda", "metal"], torch_version="2.16"))
+def test_torch_dispatches_linux_and_mac():
+    actions = _build_actions(_plan(backends=["cuda", "metal"], torch_version="2.16"))
     assert [(a.workflow, a.body["inputs"]["torch"]) for a in actions] == [
         ("build-mac.yaml", "2.16"),
         ("build.yaml", "2.16"),
     ]
 
 
-# select_workflows: backend-union and Windows-gate cases (single-backend rows omitted).
+# select_workflows: backend-union cases (single-backend rows omitted).
 ROUTING_TRUTH_TABLE = [
-    (["cuda"], False, {"build.yaml"}),
-    (["cuda"], True, {"build.yaml", "build-windows.yaml"}),
-    (["metal"], False, {"build-mac.yaml"}),
-    (["cuda", "metal"], False, {"build.yaml", "build-mac.yaml"}),
-    (["cuda", "metal"], True, {"build.yaml", "build-mac.yaml", "build-windows.yaml"}),
+    (["cuda"], {"build.yaml"}),
+    (["metal"], {"build-mac.yaml"}),
+    (["cuda", "metal"], {"build.yaml", "build-mac.yaml"}),
 ]
 
 
-@pytest.mark.parametrize("backends, windows_allowed, expected", ROUTING_TRUTH_TABLE)
-def test_truth_table(backends, windows_allowed, expected):
-    kernel = "k"
-    allowlist = {kernel} if windows_allowed else set()
-    with mock.patch.object(dispatch, "WINDOWS_KERNELS", allowlist):
-        assert dispatch.select_workflows(kernel, backends, notes=[]) == expected
+@pytest.mark.parametrize("backends, expected", ROUTING_TRUTH_TABLE)
+def test_truth_table(backends, expected):
+    assert dispatch.select_workflows("k", backends, notes=[]) == expected
 
 
 # Invariants over every real kernel: assert properties, not exact per-kernel output.
