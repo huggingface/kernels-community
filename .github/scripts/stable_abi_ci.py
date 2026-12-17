@@ -118,6 +118,8 @@ def run_tests(kernel, build, expected_torch):
     source, config = read_config(kernel)
     build = build.resolve()
     repo_id = config["general"]["hub"]["repo-id"]
+    os.environ["LOCAL_KERNELS"] = f"{repo_id}={build}"
+
     import torch
 
     if torch.__version__ != expected_torch:
@@ -125,16 +127,8 @@ def run_tests(kernel, build, expected_torch):
     if torch.version.cuda is None or not torch.cuda.is_available():
         raise RuntimeError("Minimum-Torch CUDA test requires a working CUDA device")
 
-    import huggingface_hub.constants
     import kernels
     import pytest
-
-    # Fetch kernel dependencies while online, then test offline.
-    for dep in config["general"].get("kernel-depends", []):
-        kernels.get_kernel(dep["repo-id"], version=dep["version"])
-    os.environ["LOCAL_KERNELS"] = f"{repo_id}={build}"
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    huggingface_hub.constants.HF_HUB_OFFLINE = True
 
     # Verify the loader uses the local CI artifact before running tests.
     module = kernels.get_kernel(repo_id, version=config["general"]["version"])
