@@ -123,7 +123,7 @@ def load_uploads(directory: Path) -> list[dict]:
 
 def build_event(platform: str, env: dict, jobs: list[dict], sources: dict, uploads: list[dict]) -> dict:
     needs = json.loads(env.get("NEEDS_JSON") or "{}")
-    jobs = [j for j in jobs if not j["name"].startswith(OWN_JOB)]
+    jobs = [j for j in jobs if not j["name"].split(" / ")[-1].startswith(OWN_JOB)]
     started = min((j["started_at"] for j in jobs if j.get("started_at")), default=None)
     repository, run_id = env["GITHUB_REPOSITORY"], env["GITHUB_RUN_ID"]
     return {

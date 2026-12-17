@@ -62,7 +62,7 @@ def test_overall_prefers_failure_over_cancelled():
 
 
 def test_build_event_drops_own_job_and_records_trigger():
-    jobs = [_job("build-kernel (cuda, x86_64-linux, r, 2, 12)"), _job("emit-status-event")]
+    jobs = [_job("build-kernel (cuda, x86_64-linux, r, 2, 12)"), _job("report / emit-status-event")]
     event = emit_build_event.build_event(
         "linux", _env(PR_NUMBER="1092", REQUESTED_BY="someone", UPLOAD="false"), jobs, SOURCES, []
     )
