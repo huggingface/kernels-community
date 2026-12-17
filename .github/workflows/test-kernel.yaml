@@ -99,8 +99,21 @@ jobs:
         run: |
           mkdir ci-test
           (cd "$KERNEL" && nix build -L --no-link --print-out-paths ".#$ATTR") > ci-test/path
-          nix-store --export $(nix-store -qR "$(cat ci-test/path)") | nix run nixpkgs#zstd -- -T0 > ci-test/closure.nar.zst
           cp .github/scripts/require_mps.py ci-test/
+
+      # The Intel GPU driver from the kernel's nixpkgs, installed on the runner
+      # like NixOS does (see test-kernel). Only the kernel driver is the host's.
+      - name: Build Intel GPU driver
+        if: matrix.backend == 'xpu'
+        env:
+          KERNEL: ${{ inputs.kernel }}
+        run: |
+          rev=$(jq -r '.nodes[.nodes["kernel-builder"].inputs.nixpkgs].locked.rev' "$KERNEL/flake.lock")
+          nix build --no-link --print-out-paths "github:NixOS/nixpkgs/$rev#intel-compute-runtime" > ci-test/driver
+
+      - name: Export ci-test closure
+        run: |
+          nix-store --export $(nix-store -qR $(cat ci-test/path ci-test/driver 2>/dev/null)) | nix run nixpkgs#zstd -- -T0 > ci-test/closure.nar.zst
 
       - name: Upload ci-test closure
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -166,6 +179,13 @@ jobs:
         shell: bash
         run: |
           nix run nixpkgs#zstd -- -d closure.nar.zst -c | nix-store --import
+
+      # Nix's Level Zero loader looks for the driver in /run/opengl-driver/lib.
+      - name: Link Intel GPU driver
+        if: matrix.backend == 'xpu'
+        run: |
+          mkdir -p /run/opengl-driver/lib
+          ln -s "$(cat driver)"/lib/* /run/opengl-driver/lib/
 
       # ci-test runs python -m pytest, which puts this directory on sys.path.
       # On Metal, require_mps checks MPS in the Torch environment of the tests.
