@@ -136,7 +136,7 @@ from .pruning.shared import (
     block_within_dim_pruner,
     compose_pruners,
     descriptor_support_pruner,
-    exact_memory_pruner,
+    legacy_memory_pruner as exact_memory_pruner,
     fp8_dot_smem,
     fp8_dot_warp_pruner,
     gate_stacked_tmem_trap_pruner,

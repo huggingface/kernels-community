@@ -866,6 +866,7 @@ def load_weight_block_fp8(
         expert_id,
         offs_n,
         offs_k,
+        k_off,
         stride_bs_e,
         stride_bs_n,
         stride_bs_k,

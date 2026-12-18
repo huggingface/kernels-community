@@ -1,7 +1,11 @@
 """Capture public GEMM launches and verify their compiled shared-memory allocations."""
 
-from collections import defaultdict
+import math
+import re
+from collections import Counter, defaultdict
 from contextlib import contextmanager
+from functools import cache
+from itertools import product
 from typing import NamedTuple
 from unittest.mock import patch
 
@@ -16,11 +20,13 @@ from triton.language import constexpr
 from triton.runtime.driver import driver
 from triton.runtime.jit import JITFunction, create_function_from_signature
 
-from utils import internals, sweep_configs
+from utils import finegrained_kernels, internals, sweep_configs
 
 
+dense = internals.pruning.dense
 shared = internals.pruning.shared
-tuner_type = type(internals.batched.full_precision_matmul_batched_kernel)
+tensor_kernel = internals.matmul.w8a8_tensor_dynamic_fp8_matmul_kernel
+EPILOGUES = tuple(product((False, True), (False, True), (torch.bfloat16, torch.float32)))
 
 
 class CaptureLaunch(Exception):
@@ -71,6 +77,23 @@ def grouped_indices(expert_ids, num_experts, num_top_k):
     return scatter // num_top_k, scatter, expert_starts(expert_ids, num_experts)
 
 
+@cache
+def grouped_grids(arch):
+    """Cache the production grouped grids built under each offline target."""
+    kernels = internals.grouped
+    configs = internals.pruning.grouped
+    return {
+        kernels.w8a8_block_dynamic_fp8_matmul_grouped_kernel: configs.block_dynamic_fp8_grouped_configs(),
+        kernels.w8a8_block_static_fp8_matmul_grouped_kernel: configs.block_fp8_grouped_configs(),
+        kernels.w8a8_tensor_dynamic_fp8_matmul_grouped_kernel: configs.tensor_grouped_configs(),
+        kernels.mx_dynamic_matmul_grouped_kernel: configs.mx_grouped_configs(),
+        kernels.mx_weight_only_matmul_grouped_kernel: configs.mx_weight_only_grouped_configs(),
+        kernels.int_weight_only_matmul_grouped_kernel: configs.int_grouped_configs(),
+        kernels.block_fp8_weight_only_matmul_grouped_kernel: configs.block_fp8_weight_only_grouped_configs(),
+        kernels.full_precision_matmul_grouped_kernel: configs.full_precision_grouped_configs(),
+    }
+
+
 @contextmanager
 def offline_cuda(arch, monkeypatch):
     import test_ops
@@ -116,10 +139,13 @@ def offline_cuda(arch, monkeypatch):
         # and alignment reach the compiler. The routing maps above also supply counts.
         patch.setattr(JITFunction, "run", lambda *args, **kwargs: None)
         patch.setattr(JITFunction, "get_capture_scope", target_scope)
-        patch.setattr(tuner_type, "run", lambda *args, **kwargs: None)
+        patch.setattr(type(tensor_kernel), "run", lambda *args, **kwargs: None)
         for query in cached:
             query.cache_clear()
         try:
+            # The grouped decorators build target-dependent grids at import time.
+            for kernel, configs in grouped_grids(arch).items():
+                patch.setattr(kernel, "configs", configs)
             yield
         finally:
             for query in cached:
@@ -144,6 +170,34 @@ def capture_launch(kernel, op, *args, **kwargs):
     launch.pop("grid")
     launch.pop("warmup")
     return launch
+
+
+def tensor_launch(
+    gate, with_bias, dtype, *, m=256, n=1024, k=2048, weight_layout="row_major", row_padding=0,
+    act_fn="silu", save_pre_activation=False,
+):
+    rows = n * (2 if gate else 1)
+    a = torch.empty((math.ceil(m / 128) * 128, k + row_padding), device="cpu", dtype=torch.float8_e4m3fn)[:m, :k]
+    if weight_layout == "transposed":
+        b = torch.empty((k, rows), device="cpu", dtype=torch.float8_e4m3fn).T
+    elif weight_layout == "offset":
+        b = torch.empty(rows * k + 1, device="cpu", dtype=torch.float8_e4m3fn)[1:].view(rows, k)
+    else:
+        b = torch.empty((rows, k), device="cpu", dtype=torch.float8_e4m3fn)
+    a_scale = torch.ones(m, device="cpu")
+    b_scale = torch.ones((rows, 1), device="cpu")
+    bias = torch.zeros(rows, device="cpu", dtype=torch.bfloat16) if with_bias else None
+    wrapper = internals.matmul.w8a8_tensor_dynamic_fp8_matmul
+    with patch.object(wrapper.paths, "forced", "triton"):
+        if save_pre_activation:
+            return capture_launch(
+                tensor_kernel, wrapper, a, b, b_scale, a_scale, gate=gate, bias=bias, output_dtype=dtype,
+                act_fn=act_fn, save_pre_activation=True,
+            )
+        return capture_launch(
+            tensor_kernel, finegrained_kernels.matmul_2d, a, b, a_scale, b_scale,
+            gate=gate, bias=bias, output_dtype=dtype, act_fn=act_fn,
+        )
 
 
 def configs_without_shared_memory_pruning(kernel, launch):
@@ -276,3 +330,23 @@ def assert_compiled_shared_limit(kernel, launch, model, *, configs=None, tensor_
             assert predicted_columns == actual.tmem, (str(config), predicted_columns, actual.tmem)
         fits_tensor_memory = tensor_memory is None or actual.tmem <= shared.TMEM_COLUMNS
         assert (repr(config) in kept) == (actual.shared <= limit and fits_tensor_memory), str(config)
+
+
+def measure_tensor_shared(config, launch):
+    compiled = allocate_config(tensor_kernel, config, launch)
+    rings, barriers = dense.tensor_2d_buffers(config, launch)
+    assert_shared_allocations(compiled, config, rings, barriers)
+    return compiled.shared
+
+
+def assert_shared_allocations(compiled, config, rings, barriers):
+    expected = Counter([("operand", size) for size in rings] + [("barrier", size) for size in barriers])
+    actual = Counter()
+    for op in re.findall(r"ttg\.local_alloc[^\n]*", compiled.ttgir):
+        match = re.search(r"-> !ttg\.memdesc<((?:\d+x)+)(\w+),", op)
+        assert match is not None, op
+        shape, dtype = match.groups()
+        width = {"i8": 1, "f8E4M3FN": 1, "f16": 2, "bf16": 2, "i32": 4, "f32": 4, "i64": 8}[dtype]
+        kind = "barrier" if dtype == "i64" else "operand"
+        actual[kind, math.prod(map(int, shape.rstrip("x").split("x"))) * width] += 1
+    assert actual == expected, f"{config}: TTGIR {actual} != modeled {expected}"
