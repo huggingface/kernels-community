@@ -1,0 +1,13 @@
+[general]
+name = "sampling"
+version = 1
+edition = 6
+license = "Apache-2.0"
+backends = [
+    "cuda",
+]
+
+[general.hub]
+repo-id = "kernels-community/sampling"
+
+[torch-noarch]
