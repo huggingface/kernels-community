@@ -19,6 +19,7 @@ import sys
 import torch
 
 from common import DEVICE, _activation_format, _dequant_weight, _interleave_rows, _mark_static, _static_act_kwargs
+from utils import INT_BITS
 from arms.vllm import _vllm_swigluoai
 
 __all__ = ["_humming", "_humming_linear_arm", "humming_moe_arm"]
@@ -58,7 +59,10 @@ def _humming_configs(cfg):
     """The row's recipe in humming's own schema, ``(weight_config, input_config)``; None where it
     has no path on SM100 (NVFP4 and MXFP4 W4A4 need FP4 activations, SM120+ only)."""
     w, act = cfg["weights"], _activation_format(cfg)
-    if w in ("fp8_128x128", "fp8_128x128_ue8m0"):
+    if w in INT_BITS:
+        sign = "uint" if cfg["asymmetric"] else "int"
+        wc = {"dtype": f"{sign}{INT_BITS[w]}", "group_size": cfg["group"], "has_zero_point": cfg["asymmetric"]}
+    elif w in ("fp8_128x128", "fp8_128x128_ue8m0"):
         wc = {"dtype": _HUMMING_F8, "group_size": 128, "group_size_n": 128}
     elif w == "fp8_tensor":
         wc = {"dtype": _HUMMING_F8, "scale_type": "tensor"}
@@ -116,7 +120,7 @@ def _humming_layer(cfg, dtype, n, k, slabs, experts=None, interleave=False, act_
 _HUMMING_MOE = {}  # one problem's prepared stack, shared by every routing bank and both regimes
 
 
-def humming_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, logits):
+def humming_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, logits, guz=None, dnz=None):
     """vLLM's Humming MoE (HummingIndexedExperts) on humming's own quantization of the dequantized
     experts: moe_align_block_size + gate|up indexed GEMM + vLLM activation + down indexed GEMM +
     moe_fused_mul_sum, routing metadata built inside the timed call like every arm's own routing.
@@ -132,15 +136,15 @@ def humming_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, 
         _HUMMING_MOE.clear()
         chunk = 16
 
-        def slabs(W, Ws, W_g):
+        def slabs(W, Ws, W_g, Wz):
             for e in range(0, E, chunk):
                 s = slice(e, e + chunk)
-                yield _dequant_weight(cfg, W[s], Ws[s], None if W_g is None else W_g[s])
+                yield _dequant_weight(cfg, W[s], Ws[s], None if W_g is None else W_g[s], None if Wz is None else Wz[s])
 
         l1 = _humming_layer(
-            cfg, hidden.dtype, 2 * inter, H, slabs(gu, gus, gu_g), E, interleave=swiglu, act_scale=act_scale
+            cfg, hidden.dtype, 2 * inter, H, slabs(gu, gus, gu_g, guz), E, interleave=swiglu, act_scale=act_scale
         )
-        l2 = _humming_layer(cfg, hidden.dtype, H, inter, slabs(dn, dns, dn_g), E, act_scale=act_scale)
+        l2 = _humming_layer(cfg, hidden.dtype, H, inter, slabs(dn, dns, dn_g, dnz), E, act_scale=act_scale)
         _HUMMING_MOE[key] = (l1, l2)
     l1, l2 = _HUMMING_MOE[key]
     T = hidden.shape[0]
@@ -172,7 +176,7 @@ def humming_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, 
     return run
 
 
-def _humming_linear_arm(cfg, x, W, Ws, W_g, act_scale):
+def _humming_linear_arm(cfg, x, W, Ws, W_g, Wz, act_scale):
     """Humming's dense GEMM on its own quantization of the dequantized weight; activation quant
     (dynamic, or against the row's calibrated scale) runs inside its forward."""
     N, K = cfg["N"], cfg["K"]
@@ -181,7 +185,7 @@ def _humming_linear_arm(cfg, x, W, Ws, W_g, act_scale):
         x.dtype,
         N,
         K,
-        [_dequant_weight(cfg, W, Ws, W_g).reshape(N, K)],
+        [_dequant_weight(cfg, W, Ws, W_g, Wz).reshape(N, K)],
         act_scale=None if act_scale is None else act_scale.item(),
     )
     return lambda: layer(x)

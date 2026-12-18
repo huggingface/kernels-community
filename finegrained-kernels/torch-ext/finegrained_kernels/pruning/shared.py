@@ -20,6 +20,7 @@ import triton
 from ..compat import (
     FP8_DTYPE,
     get_active_device_type,
+    is_nvidia,
     is_sm10x,
     is_sm90,
     is_triton_greater_or_equal,
@@ -117,6 +118,58 @@ def block_within_dim_pruner(dim_arg: str, block_key: str = "BLOCK_SIZE_K", when=
         )
 
     return config_filter(ok, when=when, on_empty=raise_no_dividing_block)
+
+
+def activation_dtype(args):
+    """The activation dtype a kernel multiplies: ``A``'s, or the quantized form of a raw ``A`` it quantizes on load
+    (``ACT_QUANT``)."""
+    act_quant = args.get("ACT_QUANT")
+    if act_quant is None:
+        return args["A"].dtype
+    return torch.int8 if act_quant == "int8" else FP8_DTYPE
+
+
+def int_scale_group_tile_pruner(divides_k: bool = True):
+    """``early_config_prune`` for the integer weight-only kernels' K tile: whole scale groups (each group's scale
+    broadcasts over its columns of the dequantized tile) or a whole number of tiles per group (a group wider than the
+    tile, per-channel included), and a tile that divides K wherever the K-loop has no tail (``divides_k``: the 2D and
+    grouped kernels) or a group spans tiles (a slid-back tail tile would straddle two groups). The batched loop slides
+    its last tile back in bounds otherwise. ``SCALE_MODE="acc"``
+    (``int_weight_only_compute``) needs one group over the tile and a bf16/fp16 MMA without a second-level scale."""
+
+    def ok(c, args):
+        # The packed scalar decode helpers support bf16/fp16 and INT8; FP8 operands only against INT4 weights
+        # (int4_e4m3_scalar, the table lookup), on NVIDIA.
+        if (
+            activation_dtype(args) == torch.float8_e4m3fn
+            and c.kwargs.get("COMPUTE_MODE") == "scalar"
+            and not (args.get("INT_BITS") == 4 and is_nvidia())
+        ):
+            return False
+        # INT32 partials must stay integral through the final K sum; the split-K workspace is FP32.
+        if activation_dtype(args) == torch.int8 and c.kwargs.get("SPLIT_K", 1) != 1:
+            return False
+        bk, group = c.kwargs["BLOCK_SIZE_K"], args["SCALE_GROUP_K"]
+        if c.kwargs.get("SCALE_MODE", "tile") == "acc" and not (
+            # the scale on the step's fp32 partial: one group over the tile, a float MMA, no second-level scale
+            bk <= group
+            and activation_dtype(args) in (torch.bfloat16, torch.float16)
+            and c.kwargs.get("COMPUTE_MODE", "dot") == "dot"
+            and args.get("BsGlobal") is None
+        ):
+            return False
+        if group > bk:
+            return group % bk == 0 and args["K"] % bk == 0
+        return bk % group == 0 and (not divides_k or args["K"] % bk == 0)
+
+    def raise_no_tile(configs, args):
+        raise ValueError(
+            f"no K tile fits K={args['K']} with scale group {args['SCALE_GROUP_K']}: every remaining config "
+            f"would skip or straddle part of K"
+        )
+
+    # correctness vetoes raise when they empty the grid (the fallback would drop the K tail)
+    return config_filter(ok, on_empty=raise_no_tile)
 
 
 def block_fits_dim_pruner(dim_arg: str, block_key: str = "BLOCK_SIZE_K"):
