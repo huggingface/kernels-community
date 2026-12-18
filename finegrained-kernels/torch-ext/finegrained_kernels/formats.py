@@ -92,7 +92,7 @@ def is_mxfp4(weight: torch.Tensor, scale: torch.Tensor) -> bool:
 
 def is_nvfp4(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     """NVFP4 weight/scale pair: packed E2M1 weights (``int8``, two codes/byte) with E4M3
-    group-16 block scales. The dtype identifies the scale
+    group-16 block scales, or ModelOpt's group-32 FP4/FP8 recipe. The dtype identifies the scale
     encoding, and the group falls out of the shape. This predicate reads the block scale; the per-tensor
     second-level global is a separate ``b_global_scale`` argument (``nvfp4_quantize_two_level``).
     Layout-agnostic questions ("is this NVFP4, swizzled or not?") go through ``weight_format``,
@@ -100,7 +100,7 @@ def is_nvfp4(weight: torch.Tensor, scale: torch.Tensor) -> bool:
     return (
         weight.dtype == torch.int8
         and scale.dtype == torch.float8_e4m3fn
-        and _shapes_match(weight, scale, NVFP4_SCALE_GROUP_K)
+        and (_shapes_match(weight, scale, NVFP4_SCALE_GROUP_K) or _shapes_match(weight, scale, MX_SCALE_GROUP_K))
     )
 
 
@@ -357,8 +357,8 @@ def check_activation_format(activation_format: str | None, quantize_output: bool
     block-dynamic FP8   None / "fp8" (E4M3 + per-block scales); quantize_output ok
     tensor-wide FP8     None / "fp8" (E4M3 + per-token scales); no quantize_output
     row-wise FP8        None / "fp8" (E4M3 + per-token scales); no quantize_output
-    MXFP8 / MXFP4       None / "mxfp8" / "mxfp4" / "bf16"
-    NVFP4               None / "nvfp4" (group-16) / "bf16"
+    MXFP8 / MXFP4       None / "mxfp8" / "mxfp4" / "bf16"; MXFP4 also calibrated "fp8"
+    NVFP4               None / "nvfp4" (group-16) / "bf16"; group-32 requires calibrated "fp8"
     integer words       None / "bf16" (weight-only), calibrated "fp8" (INT4) or "int8" (INT8)
     full-precision      None (nothing to quantize)
     ==================  ===============================================================
@@ -498,11 +498,18 @@ def resolve_activation_format(activation_format: str | None, B: torch.Tensor, Bs
     own format (``weight_format``): group-16 NVFP4 weights pin ``"nvfp4"`` (the MMA kind needs matching
     scale formats on both operands), packed E2M1 -> ``"mxfp4"`` (the all-fp4 W4A4 chain), else
     ``"mxfp8"``. An explicit name overrides (e.g. ``"mxfp8"`` on MXFP4 weights = the W4A8 chain)
-    and is validated against the family. ``"bf16"`` never reaches here — a weight-only chain is
+    and is validated against the family. Packed group-32 weights also support calibrated ordinary
+    ``"fp8"`` activations. ``"bf16"`` never reaches here — a weight-only chain is
     routed to its own kernel by the dispatcher."""
+    if activation_format == "fp8":
+        assert B.dtype == torch.int8, "ordinary FP8 activations on MX weights require packed FP4 weights"
+        assert mx_scale_family(Bs, B.shape[-1] * NIBBLES_PER_BYTE) == MX_SCALE_GROUP_K, (
+            "ModelOpt FP4/FP8 recipes use group-32 weight scales"
+        )
+        return "fp8"
     if Bs.dtype == torch.float8_e4m3fn:
         assert mx_scale_family(Bs, B.shape[-1] * NIBBLES_PER_BYTE) == NVFP4_SCALE_GROUP_K, (
-            "NVFP4 weights use group-16 E4M3 scales"
+            "E4M3 group-32 FP4 weights require activation_format='fp8'"
         )
         assert activation_format in (None, "nvfp4"), (
             f"NVFP4 activations are packed E2M1 + E4M3 scales, got {activation_format!r}"
