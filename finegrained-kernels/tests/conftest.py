@@ -11,15 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Auto-loaded by pytest before any test module imports — pins each xdist worker to its
-own GPU, then gates the whole suite on FP8 hardware support. The tests load the kernel with
-``get_kernel`` (see ``utils.py``)."""
+"""Configure CPU compiler tests and GPU execution tests before collection."""
 
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 # Under test, a config the tuner cannot compile or run is a PRUNER GAP, not something to
 # tolerate: forgiving it leaves the suite green while the arm silently drops out of the search
@@ -90,26 +90,31 @@ def _pin_worker_gpu() -> None:
     os.environ["TRITON_CACHE_DIR"] = str(Path(base) / f"xdist-{worker}")
 
 
-_pin_worker_gpu()
-
-import pytest  # noqa: E402
-
-from utils import SUPPORTS_FP8  # type: ignore  # noqa: E402
+def pytest_configure(config):
+    shared_memory_only = config.args and all(
+        Path(arg.split("::", 1)[0]).name == "test_shared_memory.py" for arg in config.args
+    )
+    if shared_memory_only or config.option.markexpr == "cpu_only":
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
+    else:
+        _pin_worker_gpu()
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_cmdline_main(config):
-    """Under ``-n``, a free worker (a free GPU) takes the next pending test. xdist's default
-    ``load`` scheduler splits the tail evenly, leaving GPUs idle behind one slow tune. Set here,
-    not in ``pytest.ini``, as ``--dist`` only parses with xdist installed."""
+    """Let idle xdist workers take pending tests from busy workers."""
     if getattr(config.option, "numprocesses", None) and config.option.dist == "no":
         config.option.dist = "worksteal"
 
 
-def pytest_collection_modifyitems(config, items):
-    """Skip every test when FP8 is unsupported. The kernels need SM89+ on CUDA, or XPU."""
-    if SUPPORTS_FP8:
-        return
-    skip = pytest.mark.skip(reason="FP8 kernels require SM89+ on CUDA or XPU")
-    for item in items:
-        item.add_marker(skip)
+def pytest_collection_modifyitems(items):
+    """Skip GPU execution tests when no suitable accelerator is available."""
+    gpu_tests = [test for test in items if test.get_closest_marker("cpu_only") is None]
+    if gpu_tests:
+        from utils import SUPPORTS_FP8
+
+        if not SUPPORTS_FP8:
+            skip = pytest.mark.skip(reason="FP8 kernels require SM89+ on CUDA or XPU")
+            for test in gpu_tests:
+                test.add_marker(skip)

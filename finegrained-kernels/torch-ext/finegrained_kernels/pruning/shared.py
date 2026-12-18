@@ -1017,6 +1017,18 @@ def k_bytes(t, bk: int) -> int:
     return bk // 2 if t.dtype in FP4_STORAGE else bk * t.element_size()
 
 
+def token_row_stages(row_bytes: int, num_warps: int, stages: int) -> int:
+    """The contiguous token row can be copied asynchronously at four bytes per thread."""
+    return stages - 1 if row_bytes >= 4 * 32 * num_warps else 0
+
+
+def shared_memory_end(size, buffers, *, alignment=16):
+    """End of consecutive, simultaneously live buffers with the same alignment."""
+    for buffer in buffers:
+        size = triton.cdiv(size, alignment) * alignment + buffer
+    return size
+
+
 def weight_rows(args, bn: int) -> int:
     """Weight rows one tile reads: ``bn``, or the stacked gate|up ``2 * bn`` under GATE."""
     return (2 if args.get("GATE") else 1) * bn
