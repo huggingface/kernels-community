@@ -39,7 +39,7 @@ The full event at `path` also has the run url, per job durations and the Hub
 uploads of the run.
 
 `result` only looks at the build and test jobs (`setup`, `build-kernel`,
-`build-ci-test` and `test-kernel-gpu` on linux, `build-kernel` on mac and
+`build-cuda-ci-test`, `test-kernel-cuda` and `test-kernel-cpu` on linux, `build-kernel` on mac and
 windows), while `failed` lists any failed job. So a `success` row can still
 have entries in `failed`, e.g. when `report-status` could not update the PR
 comment after a good build.
