@@ -1602,19 +1602,3 @@ def int_split_k_pruner(
         return args[m_arg] <= max_m and k_tiles % split == 0 and k_tiles >= split
 
     return config_filter(ok)
-
-
-def legacy_memory_pruner(smem, tmem=None, fallback=None):
-    """Keep the original SM10x-only filter for forward kernels awaiting their model update."""
-
-    def ok(c, args):
-        return smem(c, args) <= sm_shared_memory_limit() and (tmem is None or tmem(c, args) <= TMEM_COLUMNS)
-
-    exact = config_filter(ok, when=lambda args: is_sm10x())
-
-    def prune(configs, named_args, **kwargs):
-        if fallback is None or is_sm10x():
-            return exact(configs, named_args, **kwargs)
-        return fallback(configs, named_args, **kwargs)
-
-    return prune

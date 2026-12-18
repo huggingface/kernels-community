@@ -1,5 +1,6 @@
 """Check the shared-memory models against compiled GEMMs."""
 
+from itertools import product
 from unittest.mock import patch
 
 import pytest
@@ -26,8 +27,10 @@ from test_ops import (
     _make_weights,
     _op,
     _routed,
+    block_fp8_weight_only_matmul_grouped_kernel,
+    int_weight_only_matmul_2d_kernel,
 )
-from utils import WEIGHTS, internals
+from utils import WEIGHTS, finegrained_kernels, internals
 
 
 pytestmark = pytest.mark.cpu_only
@@ -228,6 +231,107 @@ def test_tensor_batched_shared_matches_compiled_kernel(dtype, gate, cuda_arch, o
 
 
 @requires_triton_38
+@pytest.mark.parametrize("static", (False, True))
+def test_tensor_grouped_swapped_shared_matches_compiled_kernel(static):
+    problem = Problem(weights="fp8_tensor", static=static, S=64, N=1024, K=1024)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["SWAP_AB"] and c.kwargs["BLOCK_SIZE_M"] == 32 and c.kwargs["BLOCK_SIZE_N"] == 128
+    ]
+    assert configs
+    for config in configs:
+        compiled = allocate_config(kernel, config, launch)
+        predicted = shared.fp8_dot_smem(config, launch)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+
+
+@pytest.mark.slow
+@requires_triton_38
+def test_tensor_grouped_tma_shared_matches_compiled_kernel():
+    problem = Problem(weights="fp8_rowwise", gate=True, bias=True, S=64, N=1024, K=2048)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["WARP_SPEC"] and c.kwargs["BLOCK_SIZE_M"] == 128
+        and c.kwargs["BLOCK_SIZE_N"] == c.kwargs["BLOCK_SIZE_K"] == 128
+        and "host_descriptor" in (c.kwargs["A_MEMORY_MODE"], c.kwargs["B_MEMORY_MODE"])
+        and c.num_stages in (3, 4)
+    ]
+    assert {c.kwargs["PIPELINE"] for c in configs} == {"k_loop", "tile_loop", "flattened"}
+    for config in configs:
+        compiled = allocate_config(kernel, config, launch)
+        predicted = shared.fp8_dot_smem(config, launch)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+
+
+@requires_triton_39
+def test_tensor_grouped_synchronous_mma_shared_matches_compiled_kernel():
+    problem = Problem(weights="fp8_rowwise", gate=True, S=64, N=1024, K=2048)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["WARP_SPEC"] and not c.kwargs["SWAP_AB"]
+        and c.kwargs["BLOCK_SIZE_M"] == 16 and c.kwargs["BLOCK_SIZE_N"] == 32
+        and c.kwargs["BLOCK_SIZE_K"] == 64 and c.num_stages in (2, 4)
+        and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "pointer"
+    ]
+    assert {c.num_warps for c in configs} >= {4, 16}
+    for config in configs:
+        compiled = allocate_config(kernel, config, launch)
+        predicted = shared.fp8_dot_smem(config, launch)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+
+
+@requires_triton_38
+@pytest.mark.parametrize(
+    "cuda_arch,offset,tokens",
+    (
+        (89, "", 64), (89, "A", 64), (89, "B", 64), (89, "", 4096),
+        (90, "", 64), (120, "", 64), (120, "A", 64), (120, "B", 64),
+        pytest.param(121, "", 64, marks=requires_triton_39),
+        pytest.param(121, "A", 64, marks=requires_triton_39),
+        pytest.param(121, "B", 64, marks=requires_triton_39),
+    ),
+)
+@pytest.mark.parametrize("act_fn", ("silu", None))
+@pytest.mark.parametrize("static, gathered", ((False, False), (False, True), (True, False), (True, True)))
+def test_tensor_grouped_shared_matches_compiled_limit(static, gathered, act_fn, cuda_arch, offset, tokens):
+    problem = Problem(weights="fp8_rowwise", gate=True, S=tokens, N=1024, K=2048)
+    a, ids = _routed(problem)
+    b, scales, _ = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    start, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+    if not gathered:
+        a = a.index_select(0, gather.long())
+        gather = scatter = None
+    if static:
+        a_scales = torch.ones(problem.E, device=a.device)
+    else:
+        a = a.to(torch.float8_e4m3fn)
+        a_scales = torch.ones(a.shape[0], device=a.device)
+    if offset == "A":
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a)
+    if offset == "B":
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b)
+    kernel = internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, internals.grouped.w8a8_tensor_dynamic_fp8_matmul_grouped, a, b, a_scales, scales, start,
+        gate=True, act_fn=act_fn, gather_idx=gather, scatter_idx=scatter,
+        output_dtype=torch.float32 if act_fn is None else torch.bfloat16,
+    )
+    assert_compiled_shared_limit(kernel, launch, shared.fp8_dot_smem)
+
+
+@requires_triton_38
 @pytest.mark.parametrize("cuda_arch", (90,))
 @pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))
 @pytest.mark.parametrize("gate", (False, True))
@@ -245,6 +349,38 @@ def test_hopper_dense_mx_warpgroup_shared_matches_compiled_limit(cuda_arch, weig
     assert_compiled_shared_limit(
         kernel, launch, dense.mx_dynamic_2d_smem, configs=configs,
         mma_path=lambda c: (c.num_warps, c.kwargs["BLOCK_SIZE_M"], c.num_stages == 2),
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))
+@pytest.mark.parametrize(("gate", "requant"), ((False, False), (True, False), (True, True)))
+@pytest.mark.parametrize("gathered", (False, True))
+def test_hopper_grouped_mx_warpgroup_shared_matches_compiled_limit(cuda_arch, weights, gate, requant, gathered):
+    problem = Problem(
+        weights=weights, activation_format=weights, gate=gate, bias=gate, quantize_output=requant,
+        N=1024, K=2048, S=128,
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    if gathered:
+        launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    else:
+        expert_start, gather, _ = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+        launch = capture_launch(
+            kernel, finegrained_kernels.matmul_grouped, a.index_select(0, gather.long()), b, None, scales,
+            expert_start=expert_start, gate=gate, activation_format=weights, quantize_output=requant,
+        )
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["COMPUTE_MODE"] == "dot_scaled" and c.kwargs["BLOCK_SIZE_M"] >= 64
+        and c.num_warps >= 4 and not c.kwargs.get("WARP_SPEC")
+    ]
+    assert_compiled_shared_limit(
+        kernel, launch, internals.pruning.grouped.mx_grouped_smem, configs=configs,
+        mma_path=lambda c: (c.num_warps, c.kwargs["BLOCK_SIZE_M"], c.kwargs["BLOCK_SIZE_K"]),
     )
 
 
@@ -307,6 +443,185 @@ def test_mx_batched_scalar_shared_matches_compiled_limit(weights, swizzled, gate
         c for c in configs_without_shared_memory_pruning(kernel, launch) if c.kwargs["COMPUTE_MODE"] == "scalar"
     ]
     assert_compiled_shared_limit(kernel, launch, internals.pruning.batched.mx_batched_smem, configs=configs)
+
+
+@pytest.mark.slow
+@requires_triton_38
+@pytest.mark.parametrize(
+    ("weights", "activation_format"),
+    (("mxfp4", "mxfp4"), ("mxfp8", "mxfp8"), ("nvfp4", "nvfp4"), ("mxfp4", "mxfp8"), ("mxfp8", "mxfp4")),
+)
+def test_mx_grouped_affine_shared_matches_compiled_kernel(weights, activation_format):
+    problem = Problem(weights=weights, activation_format=activation_format, S=128, E=4, N=1024, K=2048)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    candidates = configs_without_shared_memory_pruning(kernel, launch)
+    if weights == "mxfp8" and activation_format == "mxfp4":
+        assert launch["GatherIdx"] is not None
+        assert all(
+            not (c.kwargs["COMPUTE_MODE"] == "dot_scaled" and c.kwargs["A_MEMORY_MODE"] == "host_descriptor"
+                 and c.kwargs["BLOCK_SIZE_M"] >= 128 and c.num_warps in (4, 8))
+            for c in candidates if not c.kwargs["SWAP_AB"]
+        )
+    configs = [
+        c for c in candidates
+        if c.kwargs["COMPUTE_MODE"] == "dot_scaled" and not c.kwargs["SWAP_AB"]
+        and not c.kwargs["WARP_SPEC"] and not c.kwargs["PACKED_SCHEDULE"]
+        and c.kwargs["BLOCK_SIZE_M"] in (16, 64, 128)
+        and c.kwargs["BLOCK_SIZE_N"] in (32, 64, 128) and c.kwargs["BLOCK_SIZE_K"] in (128, 512)
+        and c.num_warps in (2, 4, 8, 16) and c.num_stages == 3
+    ]
+    assert configs
+    for config in configs:
+        compiled = allocate_config(kernel, config, launch)
+        predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+        assert internals.pruning.grouped.mx_grouped_tmem(config, launch) == compiled.tmem, str(config)
+
+
+@pytest.mark.slow
+@requires_triton_38
+@pytest.mark.parametrize(("weights", "swizzled"), (("mxfp4", False), ("mxfp8", False), ("mxfp8", True)))
+def test_mx_grouped_swapped_shared_matches_compiled_kernel(weights, swizzled):
+    problem = Problem(weights=weights, S=64, E=4, N=1024, K=2048, swizzled=swizzled)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    configs = [
+        config for config in configs_without_shared_memory_pruning(kernel, launch)
+        if config.kwargs["SWAP_AB"] and not config.kwargs["WARP_SPEC"]
+        and config.kwargs["BLOCK_SIZE_N"] == 128 and config.num_warps == 4
+        and (config.kwargs["BLOCK_SIZE_M"], config.kwargs["BLOCK_SIZE_K"], config.num_stages)
+        in ((16, 128, 2), (32, 256, 4))
+    ]
+    assert configs
+    for config in configs:
+        compiled = allocate_config(kernel, config, launch)
+        predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+        assert internals.pruning.grouped.mx_grouped_tmem(config, launch) == compiled.tmem, str(config)
+
+
+@pytest.mark.slow
+@requires_triton_38
+@pytest.mark.parametrize("weights, gate, quantize, raw_gate", (
+    ("mxfp8", False, False, False),
+    ("mxfp8", True, False, False),
+    ("mxfp8", True, False, True),
+    ("mxfp8", True, True, False),
+    ("mxfp4", True, True, False),
+    ("nvfp4", True, True, False),
+))
+def test_mx_grouped_swizzled_shared_matches_compiled_kernel(weights, gate, quantize, raw_gate):
+    problem = Problem(
+        weights=weights, activation_format=weights, swizzled=True, gate=gate, quantize_output=quantize,
+        act_fn=None if raw_gate else "silu",
+        S=64, E=4, N=1024, K=2048,
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, _op, problem, "grouped", a, ids, b, scales, global_scale,
+        output_dtype=torch.float32 if raw_gate else None,
+    )
+    configs = [
+        config for config in configs_without_shared_memory_pruning(kernel, launch)
+        if not config.kwargs["SWAP_AB"] and config.kwargs["BLOCK_SIZE_M"] == 128
+        and config.kwargs["BLOCK_SIZE_N"] in ((128,) if gate else (128, 256))
+        and config.kwargs["BLOCK_SIZE_K"] == 128
+        and (config.num_warps, config.num_stages) in ((2, 2), (4, 4 if raw_gate else 5), (16, 2))
+    ]
+    assert {config.kwargs["PIPELINE"] for config in configs} == {"k_loop", "tile_loop", "flattened"}
+    for config in configs:
+        compiled = allocate_config(kernel, config, launch)
+        meta = config.kwargs
+        if meta["PIPELINE"] != "k_loop" and meta["PACKED_SCHEDULE"]:
+            bm, bn, bk = (meta[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+            rows = shared.weight_rows(launch, bn)
+            stages = config.num_stages
+            scale_cols = bk // launch["SCALE_GROUP_K"]
+            completion = 8 if internals.scheduling.single_buffered_acc(meta["PIPELINE"], rows) else 16
+            assert_shared_allocations(
+                compiled, config,
+                (
+                    stages * bm * shared.k_bytes(launch["A"], bk),
+                    stages * rows * shared.k_bytes(launch["B"], bk),
+                    stages * bm * scale_cols,
+                    stages * rows * scale_cols,
+                ),
+                (8 * stages, 8 * stages, completion, completion),
+            )
+        predicted = internals.pruning.grouped.mx_grouped_smem(config, launch)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+        assert internals.pruning.grouped.mx_grouped_tmem(config, launch) == compiled.tmem, str(config)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("weights,k", (("mxfp4", 64), ("mxfp8", 96), ("nvfp4", 96)))
+def test_mx_grouped_software_dot_tensor_memory(weights, k):
+    problem = Problem(weights=weights, activation_format=weights, gate=True, S=128, E=4, N=1024, K=k)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    with patch.object(shared, "TMEM_COLUMNS", float("inf")):
+        candidates = configs_without_shared_memory_pruning(kernel, launch)
+    configs = [
+        c for c in candidates if c.kwargs["COMPUTE_MODE"] == "dot"
+        and c.kwargs.get("GROUP_SIZE_M") in (None, 1) and c.num_stages == 2
+        and c.kwargs["BLOCK_SIZE_M"] in (64, 128) and c.kwargs["BLOCK_SIZE_N"] in (32, 256)
+        and c.num_warps in (2, 4, 8)
+    ]
+    assert configs
+    kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    for c in configs:
+        actual = allocate_config(kernel, c, launch)
+        predicted = internals.pruning.grouped.mx_grouped_tmem(c, launch)
+        assert predicted == actual.tmem, (str(c), predicted, actual.tmem)
+        assert (repr(c) in kept) == (actual.tmem <= shared.TMEM_COLUMNS), str(c)
+
+
+@pytest.mark.slow
+@requires_triton_38
+@pytest.mark.parametrize("gate", (False, True))
+@pytest.mark.parametrize("weights,dtype", (
+    ("mxfp8", torch.bfloat16), ("mxfp8", torch.float32), ("mxfp8", torch.float8_e4m3fn),
+    ("mxfp4", torch.bfloat16), ("mxfp4", torch.float32), ("nvfp4", torch.bfloat16), ("nvfp4", torch.float32),
+))
+@pytest.mark.parametrize("sorted_rows", (False, True))
+def test_mx_grouped_software_dot_shared_matches_compiled_limit(gate, weights, dtype, sorted_rows):
+    problem = Problem(
+        weights=weights, activation_format=weights, gate=gate, bias=gate, S=128, E=4, N=1024,
+        K=64 if weights == "mxfp4" else 96,
+        quantize_output=dtype == torch.float8_e4m3fn,
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    kernel = internals.grouped.mx_dynamic_matmul_grouped_kernel
+    if sorted_rows:
+        starts, gather, _ = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+        launch = capture_launch(
+            kernel, finegrained_kernels.matmul_grouped, a[gather.long()], b, None, scales,
+            expert_start=starts, b_global_scale=global_scale, activation_format=weights, gate=gate,
+            quantize_output=problem.quantize_output, output_dtype=None if problem.quantize_output else dtype,
+        )
+    else:
+        launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale, output_dtype=dtype)
+    grouped = internals.pruning.grouped
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["COMPUTE_MODE"] == "dot" and not c.kwargs["PACKED_SCHEDULE"]
+        and (weights == "mxfp8" or shared.tcgen05_dot(c.kwargs["BLOCK_SIZE_M"], c.num_warps))
+        and (weights != "mxfp4" or not shared.tma_operands(c)[0])
+    ]
+    assert_compiled_shared_limit(
+        kernel, launch, grouped.mx_grouped_smem, configs=configs, tensor_memory=grouped.mx_grouped_tmem,
+        mma_path=lambda c: (c.kwargs["BLOCK_SIZE_M"], c.num_warps),
+    )
 
 
 @requires_triton_38
@@ -414,6 +729,65 @@ def test_mx_weight_only_offset_shared_matches_compiled_limit(weight, gate, dtype
     assert_compiled_shared_limit(
         kernel, launch, dense.mx_weight_only_2d_smem, configs=configs, tensor_memory=dense.mx_weight_only_2d_tmem,
     )
+
+
+@pytest.mark.slow
+@requires_triton_38
+@pytest.mark.parametrize("weights", ("mxfp4", "mxfp8"))
+def test_mx_weight_only_grouped_shared_matches_compiled_kernel(weights):
+    problem = Problem(weights=weights, activation_format="bf16", gate=True, S=128, E=4, N=1024, K=1024)
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    kernel = internals.grouped.mx_weight_only_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs["WARP_SPEC"] and c.kwargs["COMPUTE_MODE"] != "scalar"
+        and c.kwargs["BLOCK_SIZE_M"] in (16, 64) and c.kwargs["BLOCK_SIZE_N"] == 32
+        and c.kwargs["BLOCK_SIZE_K"] == 128 and c.num_warps in (4, 8) and c.num_stages in (2, 5)
+    ]
+    assert configs
+    for config in configs:
+        compiled = allocate_config(kernel, config, launch)
+        predicted = internals.pruning.grouped.mx_weight_only_grouped_smem(config, launch)
+        assert predicted == compiled.shared, (str(config), predicted, compiled.shared)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch,weights", [
+    (80, "mxfp4"),
+    *product((89, 90, 100, 120), ("mxfp4", "mxfp8", "nvfp4")),
+    *(pytest.param(121, weights, marks=requires_triton_39) for weights in ("mxfp4", "mxfp8", "nvfp4")),
+])
+@pytest.mark.parametrize("dtype,gathered,gate", [
+    (torch.bfloat16, False, False), (torch.float16, True, True), (torch.float32, False, True),
+])
+def test_mx_weight_only_grouped_scalar_shared(cuda_arch, weights, dtype, gathered, gate):
+    experts, n, k = 8, 1024, 1024
+    a = torch.zeros((1, k), dtype=dtype)
+    b, scales, global_scale = WEIGHTS[weights]["make"](n * (2 if gate else 1), k, experts)
+    starts = torch.ones(experts + 1, dtype=torch.int32)
+    starts[0] = 0
+    index = torch.zeros(1, dtype=torch.int32) if gathered else None
+    kernel = internals.grouped.mx_weight_only_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, internals.grouped.mx_weight_only_matmul_grouped, a, b, scales, starts,
+        gate=gate, gather_idx=index, scatter_idx=index, b_global_scale=global_scale,
+    )
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["COMPUTE_MODE"] == "scalar" and c.num_stages == 2
+    ]
+    grouped = internals.pruning.grouped
+    model = grouped.mx_weight_only_grouped_smem
+    assert_compiled_shared_limit(
+        kernel, launch, model, configs=configs,
+        tensor_memory=grouped.mx_weight_only_grouped_tmem, mma_path=lambda c: c.num_warps,
+    )
+    # Exercise the scalar decision alongside the unmodeled MMA configurations.
+    with patch.object(shared, "sm_shared_memory_limit", return_value=1024):
+        kept = {repr(c) for c in kernel.early_config_prune(kernel.configs, launch)}
+    assert all((repr(c) in kept) == (model(c, launch) <= 1024) for c in configs)
 
 
 @pytest.mark.slow
@@ -551,6 +925,77 @@ def test_full_precision_2d_shared_matches_compiled_limit(weights, dtype, m, gate
             and (cuda_arch == 90 or layout not in ("offset_a", "row_padding") or not c.kwargs["SWAP_AB"])
         ]
     assert_compiled_shared_limit(kernel, launch, dense.full_precision_2d_smem, configs=configs)
+
+
+@requires_triton_38
+@pytest.mark.parametrize(
+    "weights, dtype, layout, gate, act_fn, output_dtype, save_pre_activation",
+    (
+        ("fp16", torch.float16, "offset_b", False, "silu", torch.float16, False),
+        ("bf16", torch.bfloat16, "offset_a", False, "silu", torch.bfloat16, False),
+        ("fp16", torch.float16, "offset_a", True, "silu", torch.float16, False),
+        ("bf16", torch.bfloat16, "gather", True, "silu", torch.float32, True),
+        ("bf16", torch.bfloat16, "scatter", True, None, torch.float32, False),
+        ("bf16", torch.bfloat16, "gather_scatter", False, "silu", torch.bfloat16, False),
+    ),
+)
+def test_full_precision_grouped_shared_matches_compiled_limit(
+    weights, dtype, layout, gate, act_fn, output_dtype, save_pre_activation
+):
+    problem = Problem(
+        weights=weights, dtype=dtype, S=256, E=4, N=1040 if layout in ("gather", "scatter") else 2048,
+        K=2048, gate=gate, act_fn=act_fn,
+    )
+    a, ids = _routed(problem)
+    b, _, _ = _make_weights(problem, WEIGHTS[weights], problem.E)
+    start, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+    if layout in ("offset_a", "offset_b", "scatter"):
+        a = a.index_select(0, gather.long())
+        gather = None
+    if layout in ("offset_a", "offset_b", "gather"):
+        scatter = None
+    if layout == "offset_b":
+        offset = b.new_empty(b.numel() + 1)[1:].view_as(b)
+        b = offset.copy_(b)
+    if layout == "offset_a":
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a).copy_(a)
+    kernel = internals.grouped.full_precision_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, internals.grouped.full_precision_matmul_grouped, a, b, start, gate=gate, act_fn=act_fn,
+        gather_idx=gather, scatter_idx=scatter, output_dtype=output_dtype, save_pre_activation=save_pre_activation,
+    )
+    assert_compiled_shared_limit(
+        kernel, launch, internals.pruning.grouped.full_precision_grouped_smem,
+        tensor_memory=internals.pruning.grouped.full_precision_grouped_tmem,
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (80, 89, 90, 120, sm121))
+@pytest.mark.parametrize("layout", ("sorted", "gather", "offset_a", "offset_b"))
+@pytest.mark.parametrize("gate", (False, True))
+def test_full_precision_grouped_pipeline_memory(cuda_arch, layout, gate):
+    problem = Problem(weights="bf16", S=256, E=4, N=2048, K=2048, gate=gate)
+    a, ids = _routed(problem)
+    b, _, _ = _make_weights(problem, WEIGHTS[problem.weights], problem.E)
+    starts, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+    if layout != "gather":
+        a = a[gather].contiguous()
+        gather = scatter = None
+    if layout == "offset_a":
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a).copy_(a)
+    if layout == "offset_b":
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b).copy_(b)
+    kernel = internals.grouped.full_precision_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, internals.grouped.full_precision_matmul_grouped, a, b, starts,
+        gate=gate, gather_idx=gather, scatter_idx=scatter, output_dtype=problem.dtype,
+    )
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["PIPELINE"] == "k_loop"
+    ]
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.full_precision_grouped_smem, configs=configs)
 
 
 @requires_triton_38
@@ -757,6 +1202,121 @@ def test_block_fp8_static_2d_narrow_activation_shared(path):
 
 
 @requires_triton_38
+@pytest.mark.parametrize(
+    "per_expert_scale,gathered,gate,quantize_output",
+    [(scale, gather, gate, False) for scale, gather, gate in product((False, True), repeat=3)]
+    + [
+        pytest.param(False, False, False, True, id="requantized-ordered"),
+        pytest.param(True, True, True, True, id="requantized-gathered-gate"),
+    ],
+)
+@pytest.mark.parametrize(
+    "cuda_arch,offset",
+    [(arch, "") for arch in (89, 90, 100, 120)] + [pytest.param(121, "", marks=requires_triton_39, id="sm121")]
+    + [(89, "A"), (89, "B"), (89, "AB")],
+)
+def test_block_fp8_static_grouped_shared_matches_compiled_limit(
+    per_expert_scale, gathered, gate, quantize_output, cuda_arch, offset,
+):
+    weights = "fp8_128x128"
+    problem = Problem(weights=weights, static=True, gate=gate, S=256, N=2048, K=2048)
+    a, ids = _routed(problem)
+    b, scales, _ = _make_weights(problem, WEIGHTS[weights], problem.E)
+    if "B" in offset:
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b).copy_(b)
+    expert_start, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+    if not gathered:
+        a, gather, scatter = a[gather].contiguous(), None, None
+    if "A" in offset:
+        a = a.new_empty(a.numel() + 1)[1:].view_as(a).copy_(a)
+    a_scale = torch.full((problem.E if per_expert_scale else 1,), 0.01, device=a.device)
+    kernel = internals.grouped.w8a8_block_static_fp8_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, finegrained_kernels.matmul_grouped, a, b, a_scale, scales,
+        expert_start=expert_start, gather_idx=gather, scatter_idx=scatter, gate=gate, output_dtype=problem.dtype,
+        activation_format="fp8" if quantize_output else None, quantize_output=quantize_output,
+    )
+    assert (launch["OUTPUT_FORMAT"] == "fp8") == quantize_output
+    model = internals.pruning.grouped.block_static_grouped_smem
+    configs = configs_without_shared_memory_pruning(kernel, launch)
+    if cuda_arch == 89:
+        assert any(c.kwargs["WARP_SPEC"] for c in configs)
+    assert_compiled_shared_limit(kernel, launch, model, configs=configs)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
+@pytest.mark.parametrize(
+    "gate,offset,quantize_output",
+    (
+        (False, False, False), (True, False, False), (False, True, False), (True, True, False),
+        pytest.param(True, False, True, id="requantized-gate"),
+    ),
+)
+@pytest.mark.parametrize("cuda_arch", (89, 90, 100, 120, sm121))
+def test_block_fp8_dynamic_grouped_shared_matches_compiled_limit(weights, gate, offset, quantize_output, cuda_arch):
+    problem = Problem(
+        weights=weights, gate=gate, S=256, N=2048, K=2048,
+        activation_format="fp8" if quantize_output else None, quantize_output=quantize_output,
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    if offset:
+        view = torch.empty(b.numel() + 1, dtype=b.dtype, device=b.device)[1:].view_as(b)
+        b = view.copy_(b)
+    kernel = internals.grouped.w8a8_block_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(kernel, _op, problem, "grouped", a, ids, b, scales, global_scale)
+    assert (launch["OUTPUT_FORMAT"] == "fp8") == quantize_output
+    model = internals.pruning.grouped.block_dynamic_grouped_smem
+    configs = configs_without_shared_memory_pruning(kernel, launch)
+    assert_compiled_shared_limit(kernel, launch, model, configs=configs)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (89,))
+@pytest.mark.parametrize("gate", (False, True))
+def test_ada_sorted_block_exponent_grouped_shared_matches_compiled_limit(cuda_arch, gate):
+    weights = "fp8_128x128_ue8m0"
+    problem = Problem(weights=weights, gate=gate, S=256, N=2048, K=2048)
+    a, ids = _routed(problem)
+    b, scales, _ = _make_weights(problem, WEIGHTS[weights], problem.E)
+    starts, gather, _ = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+    kernel = internals.grouped.w8a8_block_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, finegrained_kernels.matmul_grouped, a[gather.long()], b, None, scales,
+        expert_start=starts, gate=gate, output_dtype=problem.dtype,
+    )
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if c.kwargs["WARP_SPEC"] and shared.tma_operands(c)[0]
+    ]
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.block_dynamic_grouped_smem, configs=configs)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (89,))
+@pytest.mark.parametrize("gate", (False, True))
+@pytest.mark.parametrize("offset_b", (False, True))
+def test_ada_block_fp8_grouped_offset_fp8_activation(cuda_arch, gate, offset_b):
+    weights = "fp8_128x128_ue8m0"
+    problem = Problem(weights=weights, gate=gate, S=256, N=2048, K=2048)
+    a, ids = _routed(problem)
+    b, scales, _ = _make_weights(problem, WEIGHTS[weights], problem.E)
+    starts, gather, scatter = internals.scheduling.compute_grouped_scheduling(ids, problem.E, 1)
+    a = b.new_empty(a.numel() + 1)[1:].view_as(a)
+    a_scale = torch.full((a.shape[0], problem.K // 128), 127, dtype=torch.uint8, device=a.device)
+    if offset_b:
+        b = b.new_empty(b.numel() + 1)[1:].view_as(b).copy_(b)
+    kernel = internals.grouped.w8a8_block_dynamic_fp8_matmul_grouped_kernel
+    launch = capture_launch(
+        kernel, finegrained_kernels.matmul_grouped, a, b, a_scale, scales,
+        expert_start=starts, gather_idx=gather, scatter_idx=scatter, gate=gate, output_dtype=problem.dtype,
+    )
+    assert launch["A"].data_ptr() % 16
+    assert_compiled_shared_limit(kernel, launch, internals.pruning.grouped.block_dynamic_grouped_smem)
+
+
+@requires_triton_38
 @pytest.mark.parametrize("cuda_arch", (89, 90, 100, 120, sm121))
 @pytest.mark.parametrize("weights", ("fp8_128x128", "fp8_128x128_ue8m0"))
 @pytest.mark.parametrize(
@@ -778,3 +1338,148 @@ def test_block_fp8_weight_only_batched_shared_matches_compiled_limit(weights, ga
     kernel = internals.batched.block_fp8_weight_only_matmul_batched_kernel
     launch = capture_launch(kernel, _op, problem, "batched", a, ids, b, scales, global_scale)
     assert_compiled_shared_limit(kernel, launch, internals.pruning.batched.block_fp8_weight_only_batched_smem)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("cuda_arch", (90,))
+@pytest.mark.parametrize("op", ("matmul", "grouped"))
+@pytest.mark.parametrize("gate", (False, True))
+@pytest.mark.parametrize("zero_points", (False, True))
+def test_hopper_int4_weight_only_wgmma_shared_matches_compiled_limit(cuda_arch, op, gate, zero_points):
+    problem = Problem(
+        weights="int4", activation_format="bf16", gate=gate, bias=gate, zero_points=zero_points,
+        S=128, N=1024, K=2048,
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS["int4"], problem.E)
+    if op == "matmul":
+        kernel = int_weight_only_matmul_2d_kernel
+        model = dense.weight_only_2d_smem
+    else:
+        kernel = internals.grouped.int_weight_only_matmul_grouped_kernel
+        model = shared.weight_only_grouped_smem
+    launch = capture_launch(kernel, _op, problem, op, a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs.get("WARP_SPEC") and not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1
+        and c.kwargs["BLOCK_SIZE_M"] >= 64 and c.num_warps >= 4
+        and c.kwargs["BLOCK_SIZE_K"] <= 2 * launch["SCALE_GROUP_K"]
+        and shared.weight_rows(launch, c.kwargs["BLOCK_SIZE_N"]) * c.kwargs["BLOCK_SIZE_K"] >= 128 * c.num_warps
+    ]
+    assert_compiled_shared_limit(kernel, launch, model, configs=configs, mma_path=lambda c: c.num_warps)
+
+
+@requires_triton_38
+@pytest.mark.parametrize("weights", ("fp8_tensor", "fp8_128x128"))
+@pytest.mark.parametrize(
+    "cuda_arch,op,gate",
+    ((100, "matmul", False), (100, "grouped", False), (90, "matmul", False), (90, "matmul", True),
+     (90, "grouped", False), (90, "grouped", True), (90, "sorted", False)),
+)
+def test_block_fp8_weight_only_tile_shared_matches_compiled_limit(cuda_arch, weights, op, gate):
+    problem = Problem(
+        weights=weights, activation_format="bf16", gate=gate, bias=gate,
+        S=128 if cuda_arch == 90 else 16, N=2048, K=2048,
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    if op == "matmul":
+        kernel = internals.matmul.block_fp8_weight_only_matmul_2d_kernel
+        model = dense.weight_only_2d_smem
+        operator = internals.matmul.block_fp8_weight_only_matmul_2d
+    else:
+        kernel = block_fp8_weight_only_matmul_grouped_kernel
+        model = shared.weight_only_grouped_smem
+        operator = internals.grouped.block_fp8_weight_only_matmul_grouped
+    with patch.object(operator.paths, "forced", "inline_dequant"):
+        if op == "sorted":
+            starts = torch.arange(problem.E + 1, dtype=torch.int32) * (problem.S // problem.E)
+            launch = capture_launch(
+                kernel, finegrained_kernels.matmul_grouped, a, b, None, scales,
+                expert_start=starts, activation_format="bf16",
+            )
+        else:
+            launch = capture_launch(kernel, _op, problem, op, a, ids, b, scales, global_scale)
+    configs = [
+        c for c in configs_without_shared_memory_pruning(kernel, launch)
+        if not c.kwargs["WARP_SPEC"] and c.kwargs["SCALE_MODE"] == "tile"
+    ]
+    if cuda_arch == 90:
+        configs = [
+            c for c in configs
+            if not c.kwargs.get("SWAP_AB") and c.kwargs.get("K_SLICES", 1) == 1
+            and shared.weight_rows(launch, c.kwargs["BLOCK_SIZE_N"]) * c.kwargs["BLOCK_SIZE_K"] >= 128 * c.num_warps
+        ]
+    def hopper_mma(c):
+        return c.num_warps, c.kwargs["BLOCK_SIZE_M"] >= 64 and c.num_warps >= 4
+
+    assert_compiled_shared_limit(
+        kernel, launch, model, configs=configs, mma_path=hopper_mma if cuda_arch == 90 else None,
+    )
+
+
+@requires_triton_38
+@pytest.mark.parametrize(
+    "weights, gate, op, kernel, model, axes",
+    (
+        (
+            "fp8_tensor", False, "grouped", block_fp8_weight_only_matmul_grouped_kernel,
+            shared.weight_only_grouped_smem,
+            {"SWAP_AB": True, "A_MEMORY_MODE": "pointer", "BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 256},
+        ),
+        (
+            "int4", True, "matmul", int_weight_only_matmul_2d_kernel, dense.weight_only_2d_smem,
+            {"SWAP_AB": True, "A_MEMORY_MODE": "host_descriptor", "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64,
+             "BLOCK_SIZE_K": 512},
+        ),
+        (
+            "int8", False, "matmul", int_weight_only_matmul_2d_kernel, dense.weight_only_2d_smem,
+            {"SWAP_AB": True, "A_MEMORY_MODE": "host_descriptor", "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64,
+             "BLOCK_SIZE_K": 512},
+        ),
+        (
+            "int8", False, "matmul", int_weight_only_matmul_2d_kernel, dense.weight_only_2d_smem,
+            {"SWAP_AB": False, "A_MEMORY_MODE": "pointer", "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128,
+             "BLOCK_SIZE_K": 512},
+        ),
+        (
+            "int2", True, "matmul", int_weight_only_matmul_2d_kernel, dense.weight_only_2d_smem,
+            {"SWAP_AB": False, "A_MEMORY_MODE": "pointer", "BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 256,
+             "BLOCK_SIZE_K": 512},
+        ),
+    ),
+)
+def test_weight_only_shared_matches_compiled_kernel(weights, gate, op, kernel, model, axes):
+    if not axes["SWAP_AB"] and not shared.is_triton_greater_or_equal("3.9"):
+        pytest.skip("small unswapped warp-specialized tiles require Triton 3.9+")
+    problem = Problem(
+        weights=weights, gate=gate, S=64, N=2048, K=2048,
+        activation_format="bf16" if weights == "fp8_tensor" else None,
+        zero_points=weights != "fp8_tensor",
+    )
+    a, ids = _routed(problem)
+    b, scales, global_scale = _make_weights(problem, WEIGHTS[weights], problem.E)
+    operator = (internals.grouped.block_fp8_weight_only_matmul_grouped if op == "grouped"
+                else internals.matmul.int_weight_only_matmul_2d)
+    with patch.object(operator.paths, "forced", "inline_dequant"):
+        launch = capture_launch(kernel, _op, problem, op, a, ids, b, scales, global_scale)
+    # Leave the ordinary lowering and tensor-memory fences in place while collecting both
+    # sides of the shared-memory boundary. The compiler does not dispatch these kernels.
+    configs = configs_without_shared_memory_pruning(kernel, launch)
+    stages = {}
+    for config in configs:
+        meta = config.kwargs
+        if (
+            config.num_warps == 4 and meta.get("WARP_SPEC") and meta.get("B_MEMORY_MODE") == "host_descriptor"
+            and meta.get("PIPELINE", "k_loop") == "k_loop" and meta.get("K_SLICES", 1) == 1
+            and meta.get("SCALE_MODE", "tile") == "tile"
+            and all(meta.get(key, False) == value for key, value in axes.items())
+        ):
+            stages.setdefault(config.num_stages, config)
+    fits = set()
+    for config in stages.values():
+        predicted = model(config, launch)
+        compiled = allocate_config(kernel, config, launch).shared
+        assert predicted == compiled, config
+        fits.add(compiled <= shared.sm_shared_memory_limit())
+    assert fits == {False, True}
