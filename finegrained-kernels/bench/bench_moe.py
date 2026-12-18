@@ -153,7 +153,7 @@ _ROOT = os.path.dirname(_HERE)
 sys.path.insert(0, os.path.join(_ROOT, "torch-ext"))
 sys.path.insert(0, os.path.join(_ROOT, "tests"))
 import finegrained_kernels as fgm  # noqa: E402  local branch
-from finegrained_kernels.bench import active_experts, do_bench, free_device_bytes, rotation_count  # noqa: E402
+from finegrained_kernels.autotune.timing import active_experts, do_bench, free_device_bytes, rotation_count  # noqa: E402
 from kernels import get_kernel  # noqa: E402
 
 # kernels-community IS a trusted publisher, so the check passes whenever it can reach the Hub
