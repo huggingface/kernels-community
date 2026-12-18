@@ -22,6 +22,7 @@ KERNEL_SOURCE_MAPPING = {
     "flydsl": "https://github.com/ROCm/FlyDSL",
     "finegrained-kernels": "",
     "flash-attn-ops": "https://github.com/Dao-AILab/flash-attention",
+    "sampling": "",
     "topk": "",
     "triton-routers": "",
     "flash-attn2": "https://github.com/Dao-AILab/flash-attention",
