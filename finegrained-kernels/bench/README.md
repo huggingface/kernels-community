@@ -6,16 +6,17 @@ kernel), on real model shapes.
 
 ## What it compares
 
-One figure contains every model and quantization recipe. Its five rows are **decode | prefill** subplot pairs:
+One figure contains every model and quantization recipe, including Llama 4 rowwise FP8 and
+FP8 weight-only cases. Its five rows are **decode | prefill** subplot pairs:
 
 - **quantized** — the MoE at every impl's best: `moe_fused_*` against DeepGEMM, vLLM, FlashInfer,
   `transformers@main` and `triton_kernels`. Each impl contributes the shape it has —
   fused where there is one, the two-GEMM shape for `transformers@main`, which has only that. There
   is no fused/unfused split in the figure: it is an internal distinction of ours that most of these
   baselines do not have. The unfused arm is included where a problem requests it.
-- **quantized weight-only** — the weight-only MoE recipes (raw BF16 activations)
+- **quantized weight-only** — the FP8 weight-only MoE recipes (raw BF16 activations)
 - **linear quantized** — one qkv-shaped `matmul_2d` linear per model, in its deployment format
-- **linear weight-only** — the same linear with weight-only weights
+- **linear weight-only** — the same linear with FP8 weight-only weights
 - **unquantized (BF16)** — fused vs transformers `grouped_mm`/`batched_mm`, SonicMoE, vLLM,
   DeepGEMM BF16 and megablocks
 
@@ -25,10 +26,11 @@ Baselines, one module per library under `arms/` (each runs only on the formats i
 | --- | --- | --- |
 | transformers | `arms/hf_transformers.py` | `transformers@main` (quantized experts through the `finegrained-fp8` hub kernel), `grouped_mm` / `batched_mm` (BF16) |
 | DeepGEMM | `arms/deepgemm.py` | FP8, FP4, BF16 (through transformers' DeepGEMM integration) |
-| vLLM | `arms/vllm.py` | `fused_moe`, CUTLASS FP8/FP4 GEMMs, Marlin (MXFP4) |
+| vLLM | `arms/vllm.py` | `fused_moe`, CUTLASS FP8/FP4 GEMMs, Marlin (FP8 W8A16, MXFP4) |
 | humming | `arms/humming.py` | vLLM's Humming linear and MoE backends |
 | FlashInfer | `arms/flashinfer.py` | TRT-LLM routed MoE (block / per-tensor FP8, FP4), CUTLASS fused MoE, `mm_fp4` / `mm_mxfp8` |
-| torch / cuBLAS | `arms/pytorch.py` | `scaled_grouped_mm`, `scaled_mm` (linear rows) |
+| torch / cuBLAS | `arms/pytorch.py` | `scaled_grouped_mm`, `scaled_mm` (linear rows, and per expert for row-wise MoE), runtime dequant + BF16 GEMM (`torch_weight_only`) |
+| FBGEMM / MSLK | `arms/fbgemm.py` | rowwise FP8 grouped GEMM |
 | OpenAI triton_kernels | `arms/triton_kernels.py` | MXFP4 experts (transformers' GPT-OSS path) |
 | SonicMoE / megablocks | `arms/sonicmoe.py`, `arms/megablocks.py` | BF16 MoE (megablocks' dMoE) |
 | nvfp4-gemm | `bench_moe.py` (linear rows) | transformers' `NVFP4Linear` kernel |
@@ -44,7 +46,7 @@ still run. Decode shows CUDA graph latency and prefill shows eager latency, on l
 so slow baselines do not flatten the faster kernels. Missing deployment-mode timings use red ✕
 markers; decode falls back to dotted eager bars when available. In both
 columns, a hatched outline shows compiled latency when it is faster. Every format uses these
-same plotting rules.
+same plotting rules; the ordinary Torch weight-only arm also supplies its compiled measurement.
 
 Each case runs in a fresh process, including single-GPU runs, so an optional baseline's CUDA
 fault cannot invalidate later cases. The legacy finegrained-fp8 MX prefill readers behind

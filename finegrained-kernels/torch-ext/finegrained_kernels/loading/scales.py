@@ -388,6 +388,116 @@ def mx_2d_scale_ptrs(
 
 
 @triton.jit
+def dequant_block_fp8_weight_tile(
+    w,
+    Scales,
+    expert,
+    offs_n,
+    offs_k,
+    stride_scale_e,
+    stride_scale_n,
+    stride_scale_k,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GATE_SCALES: tl.constexpr = False,
+    SWAP_AB: tl.constexpr = False,
+    DTYPE: tl.constexpr = tl.bfloat16,
+):
+    """Rescale an FP8 tile to the raw activation dtype, retaining coarse block scales.
+
+    Gate/up weight rows alternate per value; their scale rows alternate per block.
+    ``offs_k`` is a contiguous K tile starting at a multiple of its width.
+    """
+    scale_n = weight_scale_rows(offs_n, BLOCK_N, GATE_SCALES)
+    tile_k: tl.constexpr = offs_k.shape[0]
+    first_k = tl.min(offs_k, 0)
+    tl.device_assert(first_k % tile_k == 0, "weight K tiles must start on their tile grid")
+    if BLOCK_K % tile_k == 0 or tile_k % BLOCK_K == 0:
+        # Broadcast compact K-group scales rather than staging a full FP32 tile.
+        groups: tl.constexpr = max(tile_k // BLOCK_K, 1)
+        ptrs = (
+            Scales
+            + expert * stride_scale_e
+            + scale_n[:, None] * stride_scale_n
+            + (first_k // BLOCK_K + tl.arange(0, groups)[None, :]) * stride_scale_k
+        )
+        scales = decode_group_scale(tl.load(ptrs))
+        if SWAP_AB:
+            w = (w.to(tl.float32).reshape(offs_n.shape[0], groups, tile_k // groups) * scales[:, :, None]).reshape(
+                offs_n.shape[0], tile_k
+            )
+        else:
+            w = (
+                w.to(tl.float32).reshape(groups, tile_k // groups, offs_n.shape[0]) * tl.trans(scales)[:, None, :]
+            ).reshape(tile_k, offs_n.shape[0])
+    else:
+        ptrs = (
+            Scales
+            + expert * stride_scale_e
+            + scale_n[:, None] * stride_scale_n
+            + (offs_k[None, :] // BLOCK_K) * stride_scale_k
+        )
+        scales = decode_group_scale(tl.load(ptrs))
+        if not SWAP_AB:
+            scales = tl.trans(scales)
+        w = w.to(tl.float32) * scales
+    return w.to(DTYPE)
+
+
+@triton.jit
+def block_fp8_weight_scale_cols(
+    Scales,
+    expert,
+    offs_n,
+    k_off,
+    stride_scale_e,
+    stride_scale_n,
+    stride_scale_k,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GATE_SCALES: tl.constexpr = False,
+):
+    """The coarse FP8 block scale of each weight row at K offset ``k_off``, as a vector over the
+    output columns. Scaling a K step's ``[M, N]`` partial (or the whole accumulator when one block
+    spans K) instead of every weight value leaves the in-loop decode a plain FP8 cast."""
+    scale_n = weight_scale_rows(offs_n, BLOCK_N, GATE_SCALES)
+    return decode_group_scale(
+        tl.load(Scales + expert * stride_scale_e + scale_n * stride_scale_n + (k_off // BLOCK_K) * stride_scale_k)
+    )
+
+
+@triton.jit
+def block_fp8_scaled_act(
+    a,
+    Scales,
+    expert,
+    offs_n,
+    k_off,
+    stride_scale_e,
+    stride_scale_n,
+    stride_scale_k,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """An ``[M, BK]`` activation tile times its weight tile's coarse block scale per K group, for a weight tile
+    whose rows all sit in one scale block: ``M x BK`` multiplies in place of the ``BK x N`` weight rescale."""
+    BM: tl.constexpr = a.shape[0]
+    BK: tl.constexpr = a.shape[1]
+    groups: tl.constexpr = max(BK // BLOCK_K, 1)
+    scale_row = tl.min(offs_n, 0) // BLOCK_N
+    s = decode_group_scale(
+        tl.load(
+            Scales
+            + expert * stride_scale_e
+            + scale_row * stride_scale_n
+            + (k_off // BLOCK_K + tl.arange(0, groups)) * stride_scale_k
+        )
+    )
+    scaled = a.to(tl.float32).reshape(BM, groups, BK // groups) * s[None, :, None]
+    return scaled.reshape(BM, BK).to(a.dtype)
+
+
+@triton.jit
 def expert_has_rows(ExpertStart, expert):
     """Whether ``expert`` has routed rows in the ``ExpertStart`` offsets (``None``: every expert does, a constexpr)."""
     if ExpertStart is None:
