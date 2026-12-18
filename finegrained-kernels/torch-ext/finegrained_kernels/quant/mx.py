@@ -230,7 +230,7 @@ def _mx_act_quant_kernel(
         other=0.0,
     ).to(tl.float32)
     if PreQuantScale is not None:
-        # the smoothed input is rounded to the activation dtype before quantization, as the checkpoints' reference does
+        # SVDQuant rounds the smoothed input to BF16 before either branch.
         x = (x * tl.load(PreQuantScale + offs)[None, :]).to(X.dtype.element_ty).to(tl.float32)
     if GlobalScale is not None:
         # NVFP4 two-level: normalize by the calibrated global before the block quant — block
