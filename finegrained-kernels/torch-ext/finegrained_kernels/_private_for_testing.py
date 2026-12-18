@@ -24,7 +24,7 @@ from . import (
     grouped,
     matmul,
     moe,
-    pruners,
+    pruning,
     quant,
     scheduling,
 )
@@ -44,7 +44,7 @@ __all__ = [
     "matmul",
     "moe",
     "path",
-    "pruners",
+    "pruning",
     "quant",
     "scales",
     "scheduling",

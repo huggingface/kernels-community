@@ -29,7 +29,11 @@ from .formats import get_supported_act_fns
 from .norm import get_supported_norms, rms_norm_rows
 from .swizzle import swizzle_mx_scales, unswizzle_mx_scales
 from .loading.scales import prepare_nvfp4_csf_scales, decompress_nvfp4_csf_scales
-from .quant import mxfp4_act_quant, mxfp8_act_quant, nvfp4_act_quant
+from .quant import (
+    mxfp8_act_quant,
+    mxfp4_act_quant,
+    nvfp4_act_quant,
+)
 from . import _private_for_testing
 
 __all__ = [
