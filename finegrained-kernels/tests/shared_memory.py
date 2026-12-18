@@ -103,6 +103,7 @@ def offline_cuda(arch, monkeypatch):
     cached = (
         compat.is_nvidia, compat.is_sm10x, compat.is_sm90, compat.is_blackwell,
         compat.sm_count, compat.sm_shared_memory_limit, compat.persistent_program_count, compat._pdl_capable,
+        dense._tensor_2d_cuda_arch,
     )
     major = arch // 10
     # Match the constexprs that production initializes when it imports on the target GPU.
