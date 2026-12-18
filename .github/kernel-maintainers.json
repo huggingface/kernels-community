@@ -22,6 +22,7 @@
   "flash-attn3": [],
   "flash-attn4": [],
   "flash-mla": [],
+  "flashinfer-mnnvl": [],
   "flydsl": [],
   "fp8-fbgemm": [],
   "ggml-gated-delta-net": ["U0586KAH2E9"],
