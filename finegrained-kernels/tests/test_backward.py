@@ -29,8 +29,11 @@ block-FP8 (128x128 blocks) are one code path at different divisors. Only dgrad e
 quantized weight takes no gradient, because an fp8/fp4 tensor cannot be an autograd leaf.
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
+from shared_memory import capture_launch
 from utils import (  # type: ignore
     dequant_gate_up,
     dequantize_weight,
@@ -69,6 +72,37 @@ def _floor_mx(Wq, Ws, group):
     """Dequantize exactly what the kernel read: UE8M0 is a biased exponent, 2^(e-127)."""
     s = torch.pow(2.0, Ws.view(torch.uint8).float() - 127)
     return Wq.float() * s.repeat_interleave(group, dim=-1)[:, : Wq.shape[-1]]
+
+
+@pytest.mark.parametrize("grouped", (False, True))
+def test_dgrad_prunes_the_reduction_tile(grouped):
+    torch.manual_seed(0)
+    n, k = 192, 256
+    dy = torch.randn(64, n, device=TEST_DEVICE, dtype=torch.bfloat16)
+    weight = torch.randn(n, k, device=TEST_DEVICE, dtype=torch.bfloat16) * 0.1
+    values, scales = fg.mxfp8_act_quant(weight)
+    reference = dy.float() @ _floor_mx(values, scales, 32)
+    if grouped:
+        start = torch.tensor([0, dy.shape[0]], device=dy.device, dtype=torch.int32)
+        op, kernel = dgrad_matmul_grouped, dgrad_matmul_grouped_kernel
+        operands = (dy, values.unsqueeze(0), scales.unsqueeze(0), start, 32, 1)
+    else:
+        op, kernel = dgrad_matmul_2d, dgrad_matmul_2d_kernel
+        operands = (dy, values, scales, 32, 1)
+
+    launch = capture_launch(kernel, op, *operands, output_dtype=torch.float32)
+    kept = kernel.early_config_prune(kernel.configs, launch)
+    assert all(n % c.kwargs["BLOCK_SIZE_N"] == 0 for c in kept)
+    config = next(
+        c for c in kept
+        if c.kwargs["BLOCK_SIZE_K"] == 128
+        and c.kwargs["BLOCK_SIZE_N"] == 64
+        and c.kwargs["A_MEMORY_MODE"] == c.kwargs["B_MEMORY_MODE"] == "pointer"
+        and not c.kwargs["WARP_SPEC"]
+    )
+    with patch.object(kernel, "configs", [config]), patch.object(kernel, "cache", {}):
+        out = op(*operands, output_dtype=torch.float32)
+    assert _rel(out, reference) < 5e-3
 
 
 def test_dgrad_mxfp8_contracts_n():
@@ -162,17 +196,17 @@ def test_dgrad_grouped_routed():
     gather_idx = torch.arange(S, device=TEST_DEVICE, dtype=torch.int32)
     scatter_idx = torch.arange(S, device=TEST_DEVICE, dtype=torch.int32)
 
-    dX = dgrad_matmul_grouped(
-        dY,
-        Wq,
-        Ws,
-        expert_start,
-        32,
-        1,
-        gather_idx=gather_idx,
-        scatter_idx=scatter_idx,
-        output_dtype=torch.float32,
-    )
+    operands = (dY, Wq, Ws, expert_start, 32, 1)
+    options = dict(gather_idx=gather_idx, scatter_idx=scatter_idx, output_dtype=torch.float32)
+    if internals.compat.is_sm10x() and internals.compat.is_triton_greater_or_equal("3.8"):
+        kernel = dgrad_matmul_grouped_kernel
+        launch = capture_launch(kernel, dgrad_matmul_grouped, *operands, **options)
+        assert all(
+            not c.kwargs.get("WARP_SPEC") or c.kwargs["A_MEMORY_MODE"] == "pointer"
+            or (c.kwargs["BLOCK_SIZE_M"], c.num_warps) == (128, 4)
+            for c in kernel.early_config_prune(kernel.configs, launch)
+        )
+    dX = dgrad_matmul_grouped(*operands, **options)
     assert dX.shape == (S, Ke), f"expected {(S, Ke)}, got {tuple(dX.shape)}"
 
     Wdeq = Wq.float() * torch.pow(2.0, Ws.view(torch.uint8).float() - 127).repeat_interleave(32, -1)[..., :Ke]
