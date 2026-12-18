@@ -17,10 +17,14 @@ repo-id = "kernels-community/mamba-ssm"
 
 [torch]
 src = [
-    "torch-ext/pytorch_shim.h",
     "torch-ext/torch_binding.cpp",
     "torch-ext/torch_binding.h",
 ]
+
+[torch.stable-abi]
+cuda = "2.10"
+rocm = "2.10"
+xpu = "2.13"
 
 [kernel.selective_scan]
 language = "cpp-cuda"
