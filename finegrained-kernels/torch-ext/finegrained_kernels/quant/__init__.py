@@ -26,7 +26,15 @@
 """
 
 from .common import quantize_calibrated_act, maybe_act_quant
-from .fp4 import e2m1_to_bf16, e2m1_cols_to_bf16, e2m1_cols_to_f32, e2m1_cols_to_e4m3, e2m1_to_f32, e2m1_to_e4m3
+from .fp4 import (
+    e2m1_to_bf16,
+    e2m1_cols_to_bf16,
+    e2m1_words_to_bf16,
+    e2m1_cols_to_f32,
+    e2m1_cols_to_e4m3,
+    e2m1_to_f32,
+    e2m1_to_e4m3,
+)
 from .fp8 import (
     fp8_act_quant_inline,
     fp8_act_quant_block_dynamic,
@@ -79,6 +87,7 @@ __all__ = [
     "e2m1_to_bf16",
     "e2m1_to_e4m3",
     "e2m1_to_f32",
+    "e2m1_words_to_bf16",
     "fold_act_order_into_gate_up",
     "fp8_act_quant_block_dynamic",
     "fp8_act_quant_inline",

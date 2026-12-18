@@ -451,6 +451,13 @@ def _fused_post_expert_norm(down_out, post_expert_norm, weight, eps):
     return _post_expert_norm(down_out, post_expert_norm, weight, eps), {}
 
 
+def _trains(hidden_states: torch.Tensor) -> bool:
+    """Whether the chain differentiates into the hidden states. Every GEMM then takes a full-precision input it
+    quantizes itself: a gradient cannot cross a quantized tensor (autograd would cast it to FP8 / FP4). The routing
+    weights' gradient needs no such change, since the reduce reads the rows in full precision either way."""
+    return torch.is_grad_enabled() and hidden_states.requires_grad
+
+
 def _gate_up_activations(
     hidden, fmt, gate_up_scale, global_scale, activation_scale, scatter_idx, expert_start, pre_quant_scale=None
 ):
@@ -547,11 +554,12 @@ def _gluon_matmul_grouped(
     scatter_idx=None,
     activation_format=None,
     bias=None,
+    routed_idx=None,
     **unset,
 ):
     """``matmul_grouped``'s call on the Gluon kernels: MXFP4 weight-only under a ``"bf16"`` activation format, else
     tensor-scale or block-dynamic FP8 by the weight scales. ``_gluon_grouped_offered`` admitted the block, so the
-    remaining arguments are all unset."""
+    remaining arguments are all unset; ``routed_idx`` only feeds a backward, and the Gluon path never trains."""
     assert all(v is None for v in unset.values()), unset
     if activation_format == "bf16":
         assert As is None and not quantize_output
@@ -682,8 +690,9 @@ def moe_fused_grouped(
     offered = ("batched", "grouped") if 2 * rows < num_experts else ("grouped", "batched")
     if simulate_unfused:  # the two chains round in different orders: a test of one keeps its rounding untimed
         offered = offered[:1]
-    if offered[0] == "grouped" and _gluon_grouped_offered(params):
-        # the grouped chain on the persistent Gluon GEMMs (64-token batches): its epilogue rounds as the grouped one
+    if offered[0] == "grouped" and not _trains(hidden_states) and _gluon_grouped_offered(params):
+        # the grouped chain on the persistent Gluon GEMMs (64-token batches): its epilogue rounds as the grouped one.
+        # They have no backward, so a call that differentiates into the hidden states keeps the grouped GEMMs.
         offered += ("gluon",)
     key = (
         num_experts,
@@ -729,15 +738,20 @@ def moe_fused_grouped(
     # a per-token (tensor-wide / row-wise) intermediate scale spans the whole row, which the
     # gate_up epilogue's tiles never see: the down quantizes the bf16 intermediate instead
     per_token = per_token_activations(gate_up_proj, gate_up_proj_scale_inv)
-    gate_up_in, gate_up_in_scale = _gate_up_activations(
-        hidden_states,
-        fmt,
-        gate_up_proj_scale_inv,
-        gate_up_proj_input_global_scale,
-        gate_up_proj_activation_scale,
-        scatter_idx,
-        expert_start,
-        gate_up_proj_pre_quant_scale,
+    trains = _trains(hidden_states)
+    gate_up_in, gate_up_in_scale = (
+        (hidden_states, gate_up_proj_activation_scale)
+        if trains
+        else _gate_up_activations(
+            hidden_states,
+            fmt,
+            gate_up_proj_scale_inv,
+            gate_up_proj_input_global_scale,
+            gate_up_proj_activation_scale,
+            scatter_idx,
+            expert_start,
+            gate_up_proj_pre_quant_scale,
+        )
     )
     gate_up_out = gemm(
         gate_up_in,
@@ -751,7 +765,7 @@ def moe_fused_grouped(
         a_pre_quant_scale=gate_up_proj_pre_quant_scale,
         # the intermediate requant normalizes against the DOWN's calibrated input global,
         # which the down then consumes as its activation global — the two-level handoff
-        output_global_scale=down_proj_input_global_scale if down_proj_pre_quant_scale is None else None,
+        output_global_scale=down_proj_input_global_scale if down_proj_pre_quant_scale is None and not trains else None,
         expert_start=expert_start,
         **glu,
         bias=gate_up_proj_bias,
@@ -760,10 +774,17 @@ def moe_fused_grouped(
         activation_format=fmt,
         activation_scale_ub=activation_scale_ub,
         quantize_output=(
-            fused and fmt != "bf16" and not static_act and not per_token and down_proj_pre_quant_scale is None
+            fused
+            and fmt != "bf16"
+            and not static_act
+            and not per_token
+            and down_proj_pre_quant_scale is None
+            and not trains
         ),
         output_dtype=hidden_states.dtype,
         gather_idx=gather_idx,
+        # the dgrad of this gather-only launch stores each routed row token-major through it
+        routed_idx=scatter_idx,
     )
     inter, inter_scale = gate_up_out if isinstance(gate_up_out, tuple) else (gate_up_out, None)
     if not fused:
@@ -893,6 +914,7 @@ def moe_fused_batched(
     static_act = gate_up_proj_activation_scale is not None or down_proj_activation_scale is not None
     # A per-token scale spans the whole intermediate row, so the down projection quantizes it.
     per_token = per_token_activations(gate_up_proj, gate_up_proj_scale_inv)
+    trains = _trains(hidden_states)
     gate_up_out = matmul_batched(
         hidden_states,
         gate_up_proj,
@@ -904,7 +926,7 @@ def moe_fused_batched(
         b_perm=gate_up_proj_weight_perm,
         a_pre_quant_scale=gate_up_proj_pre_quant_scale,
         # the two-level handoff, as in the grouped sibling
-        output_global_scale=down_proj_input_global_scale if down_proj_pre_quant_scale is None else None,
+        output_global_scale=down_proj_input_global_scale if down_proj_pre_quant_scale is None and not trains else None,
         expert_ids=expert_ids,
         **glu,
         bias=gate_up_proj_bias,
@@ -924,6 +946,7 @@ def moe_fused_batched(
             and not static_act
             and not per_token
             and down_proj_pre_quant_scale is None
+            and not trains
         ),
         output_dtype=hidden_states.dtype,
     )
@@ -1070,6 +1093,8 @@ def moe_unfused_grouped(
         activation_scale_ub=activation_scale_ub,
         output_dtype=hidden_states.dtype,
         gather_idx=gather_idx,
+        # the dgrad of this gather-only launch stores each routed row token-major through it
+        routed_idx=scatter_idx,
     )
     inter = _host_glu(gate_up_out, act_fn, swiglu_alpha, swiglu_limit, gate)
     # down over the expert-ordered intermediate (quantized in the same format), scattering
