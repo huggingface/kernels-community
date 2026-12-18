@@ -107,6 +107,18 @@ def naive_chunk_gated_delta_rule(
     return o, S
 
 
+def naive_chunk_gated_delta_product(q, k, v, g, beta, num_householder):
+    """
+    Reference Gated DeltaProduct: `num_householder` delta rule updates per token, decayed once and read once.
+
+    `q` and `g` are per token (`[B, T, H, K]`, `[B, T, H]`), `k`, `v` and `beta` per update (`[B, T * n, H, ...]`).
+    """
+    q = F.pad(q.unsqueeze(2), (0, 0, 0, 0, num_householder - 1, 0)).flatten(1, 2)  # read after the last update
+    g = F.pad(g.unsqueeze(2), (0, 0, 0, num_householder - 1)).flatten(1, 2)  # decay before the first update
+    o, _ = naive_chunk_gated_delta_rule(q=q, k=k, v=v, g=g, beta=beta)
+    return o[:, num_householder - 1 :: num_householder]
+
+
 def naive_chunk_kda(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -372,3 +384,52 @@ def test_kimi_delta_attention():
             rtol=2e-2,
             atol=2e-2,
         )
+
+
+@pytest.mark.parametrize("packed", [pytest.param(True, marks=pytest.mark.kernels_ci), False], ids=["packed", "dense"])
+def test_gated_delta_product(packed):
+    if not torch.cuda.is_available():
+        pytest.skip("only sanity checking cuda for now")
+
+    torch.manual_seed(42)
+
+    T, H, D, n = 64, 2, 64, 3
+    lengths = (24, 40) if packed else (T,)
+    device = "cuda"
+
+    q = torch.randn(1, T, H, D, device=device).requires_grad_()
+    k = torch.randn(1, T * n, H, D, device=device).requires_grad_()
+    v = torch.randn(1, T * n, H, D, device=device).requires_grad_()
+    g = F.logsigmoid(torch.randn(1, T, H, device=device)).requires_grad_()
+    beta = torch.rand(1, T * n, H, device=device).sigmoid().requires_grad_()
+    inputs = (q, k, v, g, beta)
+
+    # The reference runs each sequence on its own, the kernel gets them packed with token-level boundaries
+    starts = [sum(lengths[:i]) for i in range(len(lengths))]
+    ref = torch.cat(
+        [
+            naive_chunk_gated_delta_product(
+                F.normalize(q[:, s : s + l], p=2, dim=-1), F.normalize(k[:, s * n : (s + l) * n], p=2, dim=-1),
+                v[:, s * n : (s + l) * n], g[:, s : s + l], beta[:, s * n : (s + l) * n], num_householder=n,
+            )
+            for s, l in zip(starts, lengths)
+        ],
+        dim=1,
+    )
+    do = torch.randn_like(ref)
+    ref_grads = torch.autograd.grad((ref * do).sum(), inputs)
+
+    kwargs = {}
+    if packed:
+        kwargs["cu_seq_lens_q"] = torch.tensor((*starts, T), device=device, dtype=torch.int32)
+    out, _ = fla.layers.chunk_gated_delta_product()(
+        *(x.to(torch.bfloat16) if x is not g else x for x in (q, k, v, g, beta)),
+        num_householder=n,
+        use_qk_l2norm_in_kernel=True,
+        **kwargs,
+    )
+    grads = torch.autograd.grad((out.float() * do).sum(), inputs)
+
+    torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
+    for grad, ref_grad in zip(grads, ref_grads):
+        torch.testing.assert_close(grad, ref_grad, rtol=5e-2, atol=5e-2)

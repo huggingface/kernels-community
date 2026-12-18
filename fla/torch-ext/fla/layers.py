@@ -1,6 +1,7 @@
 import torch.nn as nn
 
 from .modules.fused_norm_gate import rms_norm_gated
+from .ops.gated_delta_product import chunk_gated_delta_product as chunk_gdp
 from .ops.gated_delta_rule import chunk_gated_delta_rule as chunk_gdn
 from .ops.gated_delta_rule import fused_recurrent_gated_delta_rule as fused_recurrent_gdn
 from .ops.kda import chunk_kda, fused_recurrent_kda
@@ -137,10 +138,45 @@ class recurrent_gated_delta_rule(nn.Module):
         )
 
 
+class chunk_gated_delta_product(nn.Module):
+    can_torch_compile = False  # the op runs under `torch.compiler.disable`
+
+    def forward(
+        self,
+        query,
+        key,
+        value,
+        g,
+        beta,
+        num_householder,
+        initial_state=None,
+        output_final_state=False,
+        use_qk_l2norm_in_kernel=False,
+        **kwargs,
+    ):
+        # `cu_seqlens` counts tokens: the op scales it by `num_householder` for the expanded `key`/`value`/`beta`
+        cu_seq_lens_q = kwargs.pop("cu_seq_lens_q", None)
+        cu_seqlens = kwargs.pop("cu_seqlens", cu_seq_lens_q)
+
+        return chunk_gdp(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            num_householder=num_householder,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            cu_seqlens=cu_seqlens,
+        )
+
+
 __all__ = [
     "FusedRMSNormGated",
     "chunk_kimi_delta_attention",
     "recurrent_kimi_delta_attention",
     "chunk_gated_delta_rule",
-    "recurrent_gated_delta_rule"
+    "recurrent_gated_delta_rule",
+    "chunk_gated_delta_product",
 ]
