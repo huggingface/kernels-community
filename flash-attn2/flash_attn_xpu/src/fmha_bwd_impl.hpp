@@ -153,8 +153,9 @@ scale_apply_exp2(Tensor<Engine0, Layout0> &tensor,
         CUTLASS_PRAGMA_UNROLL
         for (int ni = 0; ni < size<1>(tensor); ++ni)  {
             int n = get<1>(rC_2d(0, ni)) + sg_local_id;
-            // For tail case: avoid reading out-of-bounds mLSE
-            const float max_scaled = ((max(n) == -INFINITY) || (n >= tail_m)) ? 0.f : max(n) * M_LOG2E;
+            // For tail case: do not load mLSE past the last row
+            const float lse_n = n < tail_m ? max(n) : -INFINITY;
+            const float max_scaled = lse_n == -INFINITY ? 0.f : lse_n * M_LOG2E;
             CUTLASS_PRAGMA_UNROLL
             for (int mi = 0; mi < size<0>(tensor); ++mi) {
                 tensor(mi, ni) = exp2f(tensor(mi, ni) * scale - max_scaled);
