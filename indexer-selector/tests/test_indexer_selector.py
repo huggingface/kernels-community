@@ -12,16 +12,22 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch._dynamo.testing import CompileCounter
 
 import kernels
 from kernels import LayerRepository, Mode, kernelize, use_kernel_forward_from_hub, use_kernel_mapping
 
 
-if not torch.cuda.is_available():
-    pytest.skip("needs a CUDA device", allow_module_level=True)
+if not (torch.cuda.is_available() or torch.xpu.is_available()):
+    pytest.skip("needs a CUDA, ROCm or XPU device", allow_module_level=True)
+
+# ROCm GPUs are "cuda" devices in PyTorch, but "rocm" devices for kernelize
+DEVICE = "xpu" if torch.xpu.is_available() else "cuda"
+KERNEL_DEVICE = "rocm" if torch.version.hip else DEVICE
 
 REPO_ID = "kernels-community/indexer-selector"
-layers = kernels.get_kernel("kernels-community/indexer-selector", version=1).layers
+kernel = kernels.get_kernel("kernels-community/indexer-selector", version=1)
+layers, common = kernel.layers, kernel._common
 
 HIDDEN, HEADS, HEAD_DIM, GROUP_SIZE = 64, 16, 32, 4
 SEQ_LEN = 37
@@ -273,7 +279,7 @@ def make_mask(case, group_size):
             counts += range(end + 1, end + length + 1)
             end = (end // group_size + length // group_size + 1) * group_size
         mask = torch.cat((torch.arange(-2 * group_size, 1), torch.tensor(counts)))
-        return SEQ_LEN, counts[-1], mask.cuda()
+        return SEQ_LEN, counts[-1], mask.to(DEVICE)
 
     padding_mask = torch.ones(2, SEQ_LEN, dtype=torch.long)
     if case != "unpadded":
@@ -281,8 +287,8 @@ def make_mask(case, group_size):
     counts = F.pad(padding_mask.cumsum(-1), (1, 0))
     if case == "static_cache":
         # 10 more tokens, in a cache with 11 slots still unused
-        return 10, SEQ_LEN + 11, torch.cat((torch.arange(-11, 0).expand(2, -1), counts), dim=1).cuda()
-    return SEQ_LEN, SEQ_LEN, counts.cuda()
+        return 10, SEQ_LEN + 11, torch.cat((torch.arange(-11, 0).expand(2, -1), counts), dim=1).to(DEVICE)
+    return SEQ_LEN, SEQ_LEN, counts.to(DEVICE)
 
 
 def make_inputs(module, case, dtype=torch.bfloat16):
@@ -291,7 +297,7 @@ def make_inputs(module, case, dtype=torch.bfloat16):
     batch = mask.shape[0] if mask.ndim == 2 else 1
 
     def randn(*shape):
-        return torch.randn(batch, *shape, device="cuda", dtype=dtype)
+        return torch.randn(batch, *shape, device=DEVICE, dtype=dtype)
 
     if isinstance(module, MiniMaxM3Selector):
         return randn(HEADS, q_len, HEAD_DIM), randn(1, k_len, HEAD_DIM), mask
@@ -334,9 +340,9 @@ CASES = [
 @pytest.mark.parametrize("max_scores_bytes", [1, 2**29], ids=["one_query_per_chunk", "single_chunk"])
 @pytest.mark.parametrize(("name", "case"), CASES)
 def test_matches_reference(name, case, max_scores_bytes, monkeypatch):
-    monkeypatch.setattr(layers, "MAX_SCORES_BYTES", max_scores_bytes)
+    monkeypatch.setattr(common, "MAX_SCORES_BYTES", max_scores_bytes)
     torch.manual_seed(1)
-    module = REFERENCES[name]().to("cuda", torch.bfloat16)
+    module = REFERENCES[name]().to(DEVICE, torch.bfloat16)
     inputs = make_inputs(module, case)
     expected = module(*inputs)
     first = expected[0] if isinstance(expected, tuple) else expected
@@ -354,15 +360,15 @@ def test_matches_reference(name, case, max_scores_bytes, monkeypatch):
     ids=["without_tail", "flash_attention"],
 )
 def test_options(name, module, monkeypatch):
-    monkeypatch.setattr(layers, "MAX_SCORES_BYTES", 1)
-    module = module.to("cuda", torch.bfloat16)
+    monkeypatch.setattr(common, "MAX_SCORES_BYTES", 1)
+    module = module.to(DEVICE, torch.bfloat16)
     inputs = make_inputs(module, "left_padded")
     assert_same(with_kernel_forward(name, module)(*inputs), module(*inputs))
 
 
 @pytest.mark.kernels_ci
 def test_shared_index_pool(monkeypatch):
-    monkeypatch.setattr(layers, "MAX_SCORES_BYTES", 1)
+    monkeypatch.setattr(common, "MAX_SCORES_BYTES", 1)
     module = BienenelfeSelector()
     q, k, summaries, mask = make_inputs(module, "left_padded")
     _, index_pool = module(q, k, summaries, mask)
@@ -372,8 +378,8 @@ def test_shared_index_pool(monkeypatch):
 
 @pytest.mark.kernels_ci
 def test_budget_larger_than_sequence(monkeypatch):
-    monkeypatch.setattr(layers, "MAX_SCORES_BYTES", 1)
-    module = DSASelector().to("cuda", torch.bfloat16)
+    monkeypatch.setattr(common, "MAX_SCORES_BYTES", 1)
+    module = DSASelector().to(DEVICE, torch.bfloat16)
     module.index_topk = 2 * SEQ_LEN
     inputs = make_inputs(module, "left_padded")
     assert_same(with_kernel_forward("DeepseekV32IndexerSelector", module)(*inputs), module(*inputs))
@@ -393,11 +399,11 @@ def test_budget_larger_than_sequence(monkeypatch):
 def test_matches_reference_at_real_sizes(name, monkeypatch):
     torch.manual_seed(0)
     seq_len, hidden, heads, head_dim, budget = 2048, 7168, 64, 128, 1024
-    module = REFERENCES[name]().to("cuda", torch.bfloat16)
+    module = REFERENCES[name]().to(DEVICE, torch.bfloat16)
     if isinstance(module, Qwen4Selector):
         module.index_head_dim, module.token_budget = head_dim, budget
     else:
-        module.weights_proj = nn.Linear(hidden, heads, bias=False, device="cuda", dtype=torch.bfloat16)
+        module.weights_proj = nn.Linear(hidden, heads, bias=False, device=DEVICE, dtype=torch.bfloat16)
         module.n_heads, module.index_topk, module.softmax_scale = heads, budget, head_dim**-0.5
         module.weights_scaling = heads**-0.5
     if isinstance(module, DeepseekV4Selector):
@@ -405,11 +411,11 @@ def test_matches_reference_at_real_sizes(name, monkeypatch):
     k_len = (
         seq_len if isinstance(module, DSASelector) and name != "Glm5NextTextIndexerSelector" else seq_len // GROUP_SIZE
     )
-    monkeypatch.setattr(layers, "MAX_SCORES_BYTES", 7 * 4 * heads * k_len)  # 7 queries per chunk
-    q = torch.randn(1, seq_len, heads, head_dim, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(1, k_len, head_dim, device="cuda", dtype=torch.bfloat16)
-    hidden_states = torch.randn(1, seq_len, hidden, device="cuda", dtype=torch.bfloat16)
-    mask = torch.arange(seq_len + 1, device="cuda")[None]
+    monkeypatch.setattr(common, "MAX_SCORES_BYTES", 7 * 4 * heads * k_len)  # 7 queries per chunk
+    q = torch.randn(1, seq_len, heads, head_dim, device=DEVICE, dtype=torch.bfloat16)
+    k = torch.randn(1, k_len, head_dim, device=DEVICE, dtype=torch.bfloat16)
+    hidden_states = torch.randn(1, seq_len, hidden, device=DEVICE, dtype=torch.bfloat16)
+    mask = torch.arange(seq_len + 1, device=DEVICE)[None]
     inputs = (q, k) if isinstance(module, Qwen4Selector) else (q, k, hidden_states)
     with torch.no_grad():
         actual, expected = with_kernel_forward(name, module)(*inputs, mask), module(*inputs, mask)
@@ -427,31 +433,64 @@ def test_matches_reference_at_real_sizes(name, monkeypatch):
 
 @pytest.mark.kernels_ci
 def test_memory_stays_under_the_full_scores(monkeypatch):
-    monkeypatch.setattr(layers, "MAX_SCORES_BYTES", 16 * 1024**2)
+    monkeypatch.setattr(common, "MAX_SCORES_BYTES", 16 * 1024**2)
     seq_len = 4096
-    module = with_kernel_forward("DeepseekV32IndexerSelector", DSASelector().to("cuda", torch.bfloat16))
-    q = torch.randn(1, seq_len, HEADS, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(1, seq_len, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-    hidden_states = torch.randn(1, seq_len, HIDDEN, device="cuda", dtype=torch.bfloat16)
-    mask = torch.arange(seq_len + 1, device="cuda")[None]
-    torch.cuda.reset_peak_memory_stats()
-    base = torch.cuda.memory_allocated()
+    module = with_kernel_forward("DeepseekV32IndexerSelector", DSASelector().to(DEVICE, torch.bfloat16))
+    q = torch.randn(1, seq_len, HEADS, HEAD_DIM, device=DEVICE, dtype=torch.bfloat16)
+    k = torch.randn(1, seq_len, HEAD_DIM, device=DEVICE, dtype=torch.bfloat16)
+    hidden_states = torch.randn(1, seq_len, HIDDEN, device=DEVICE, dtype=torch.bfloat16)
+    mask = torch.arange(seq_len + 1, device=DEVICE)[None]
+    memory = torch.get_device_module(DEVICE)
+    memory.reset_peak_memory_stats()
+    base = memory.memory_allocated()
     module(q, k, hidden_states, mask)
     full_scores = 4 * seq_len * HEADS * seq_len  # 1 GiB
-    assert torch.cuda.max_memory_allocated() - base < full_scores / 8
+    assert memory.max_memory_allocated() - base < full_scores / 8
 
 
 @pytest.mark.kernels_ci
 @pytest.mark.parametrize("mode", [Mode.INFERENCE, Mode.TRAINING])
 @pytest.mark.parametrize("name", REFERENCES)
 def test_kernelize(name, mode):
-    reference = REFERENCES[name]().to("cuda", torch.bfloat16)
+    reference = REFERENCES[name]().to(DEVICE, torch.bfloat16)
     cls = use_kernel_forward_from_hub(name)(type(name, (REFERENCES[name],), {"forward": REFERENCES[name].forward}))
-    module = cls().to("cuda", torch.bfloat16)
+    module = cls().to(DEVICE, torch.bfloat16)
     module.load_state_dict(reference.state_dict())
-    mapping = {name: {"cuda": LayerRepository(REPO_ID, layer_name=name, version=1)}}
+    mapping = {name: {KERNEL_DEVICE: LayerRepository(REPO_ID, layer_name=name, version=1)}}
     with use_kernel_mapping(mapping, inherit_mapping=False):
-        module = kernelize(module.train(mode == Mode.TRAINING), mode=mode, device="cuda", use_fallback=False)
+        module = kernelize(module.train(mode == Mode.TRAINING), mode=mode, device=KERNEL_DEVICE, use_fallback=False)
     assert module.forward.__func__ is getattr(layers, name).forward
     inputs = make_inputs(reference, "left_padded")
     assert_same(module(*inputs), reference(*inputs))
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("max_scores_bytes", [4 * 2 * HEADS * SEQ_LEN * 12, 2**29], ids=["chunked", "single_chunk"])
+@pytest.mark.parametrize("name", REFERENCES)
+def test_torch_compile(name, max_scores_bytes, monkeypatch):
+    """Every layer declares `can_torch_compile`: it compiles into one graph (`fullgraph=True` raises on any graph
+    break) with the eager indices."""
+    monkeypatch.setattr(common, "MAX_SCORES_BYTES", max_scores_bytes)
+    torch.manual_seed(1)
+    module = with_kernel_forward(name, REFERENCES[name]().to(DEVICE, torch.bfloat16))
+    torch.compiler.reset()
+    compiled = torch.compile(module, fullgraph=True, dynamic=True)
+    for case in ("left_padded", "static_cache"):
+        inputs = make_inputs(module, case)
+        assert_same(compiled(*inputs), module(*inputs))
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.parametrize("name", REFERENCES)
+def test_torch_compile_recompiles_like_the_default(name):
+    """In a single chunk, other input lengths recompile the layer no more often than the default one."""
+    reference = REFERENCES[name]().to(DEVICE, torch.bfloat16)
+    graphs = []
+    for module in (reference, with_kernel_forward(name, reference)):
+        torch.compiler.reset()
+        counter = CompileCounter()
+        compiled = torch.compile(module, fullgraph=True, dynamic=True, backend=counter)
+        for case in ("unpadded", "left_padded", "static_cache"):
+            compiled(*make_inputs(reference, case))
+        graphs.append(counter.frame_count)
+    assert graphs[1] <= graphs[0]
