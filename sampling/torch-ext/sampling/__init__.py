@@ -1,4 +1,4 @@
-from .filter import filter_scores
+from .filter import filter_scores, pick_tokens
 
 
-__all__ = ["filter_scores"]
+__all__ = ["filter_scores", "pick_tokens"]
