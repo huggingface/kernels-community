@@ -1,4 +1,4 @@
-"""`apply_temperature_top_k_top_p` against a float64 sort.
+"""`apply_temp_top_k_top_p` against a float64 sort.
 
 With equal scores at the end of the nucleus, a sort keeps some of them in an unspecified order, so the tests compare
 the number of scores kept in each row and their values, not their positions.
@@ -45,9 +45,7 @@ def settings(num_rows, temperature, top_k, top_p):
 
 
 def check(scores, temperature, top_k, top_p, max_rows_off_by_one=0):
-    out = sampling.apply_temperature_top_k_top_p(
-        scores, temperature, top_k, top_p, FILTERED
-    )
+    out = sampling.apply_temp_top_k_top_p(scores, temperature, top_k, top_p, FILTERED)
     kept, expected = out > FILTERED, reference(scores, temperature, top_k, top_p)
     # The scores kept are not changed, apart from the temperature
     assert torch.equal(out[kept], (scores / temperature[:, None])[kept])
@@ -120,15 +118,13 @@ def test_replays_in_a_cuda_graph():
     scores = torch.randn(32, 32000, device="cuda") * 3
     temperature, top_k, top_p = settings(32, 0.7, 20, 0.8)
     out = torch.empty_like(scores)
-    sampling.apply_temperature_top_k_top_p(
+    sampling.apply_temp_top_k_top_p(
         scores, temperature, top_k, top_p, FILTERED
     )  # compiles the kernel
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out.copy_(
-            sampling.apply_temperature_top_k_top_p(
-                scores, temperature, top_k, top_p, FILTERED
-            )
+            sampling.apply_temp_top_k_top_p(scores, temperature, top_k, top_p, FILTERED)
         )
 
     scores.copy_(torch.randn(32, 32000, device="cuda") * 3)
@@ -137,9 +133,7 @@ def test_replays_in_a_cuda_graph():
     graph.replay()
     assert torch.equal(
         out,
-        sampling.apply_temperature_top_k_top_p(
-            scores, temperature, top_k, top_p, FILTERED
-        ),
+        sampling.apply_temp_top_k_top_p(scores, temperature, top_k, top_p, FILTERED),
     )
 
 
@@ -162,7 +156,7 @@ def test_scores_of_a_vocabulary(temperature, top_k, top_p):
 def test_pick_follows_the_probabilities():
     torch.manual_seed(0)
     row = torch.randn(1, 32000, device="cuda") * 3
-    filtered = sampling.apply_temperature_top_k_top_p(
+    filtered = sampling.apply_temp_top_k_top_p(
         row.expand(256, -1), *settings(256, 1.0, 20, 0.9), FILTERED
     )
     probs = filtered[0].double().softmax(-1)
@@ -178,9 +172,7 @@ def test_pick_returns_the_log_probabilities():
     scores = torch.randn(256, 151936, device="cuda") * 3
     for filtered in (
         scores,
-        sampling.apply_temperature_top_k_top_p(
-            scores, *settings(256, 0.7, 50, 0.9), FILTERED
-        ),
+        sampling.apply_temp_top_k_top_p(scores, *settings(256, 0.7, 50, 0.9), FILTERED),
     ):
         tokens, logprobs = sampling.random_sample(filtered, return_logprobs=True)
         expected = (
