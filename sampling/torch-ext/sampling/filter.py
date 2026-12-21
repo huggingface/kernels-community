@@ -11,8 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Triton kernels that apply temperature, top-k and top-p to a batch of scores without sorting the vocabulary, and
-that draw the next tokens from what is left.
+"""Triton kernels that apply temperature, top-k and top-p to a batch of scores without sorting the vocabulary.
 
 A row is kept above two cut-off values, one for top-k and one for top-p. They are found by searching: 16 values are
 tried at once, the scores (or the probability) above each are counted, and the range is narrowed until it holds no
@@ -35,6 +34,19 @@ The idea of searching for a cut-off value in a small set of candidates comes fro
 import torch
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _load_scores(SCORES_ROW, offsets, temperature, VOCAB: tl.constexpr):
+    """Returns the scores of a row at `offsets` divided by the temperature, and -inf past the end of the row."""
+    x = tl.load(SCORES_ROW + offsets, mask=offsets < VOCAB, other=-float("inf"))
+    return tl.div_rn(x, temperature)
+
+
+@triton.jit
+def _load_candidates(ROW, offsets, num_candidates):
+    """Returns the candidates of a row at `offsets`, and -inf past the last one."""
+    return tl.load(ROW + offsets, mask=offsets < num_candidates, other=-float("inf"))
 
 
 @triton.jit
@@ -92,14 +104,8 @@ def _guess_kernel(
     top_p = tl.load(TOP_P + row)
 
     sample_offsets = tl.arange(0, SAMPLE_SIZE)
-    in_sample = sample_offsets * SAMPLE_STRIDE < VOCAB
-    sample = tl.div_rn(
-        tl.load(
-            SCORES_ROW + sample_offsets * SAMPLE_STRIDE,
-            mask=in_sample,
-            other=-float("inf"),
-        ),
-        temperature,
+    sample = _load_scores(
+        SCORES_ROW, sample_offsets * SAMPLE_STRIDE, temperature, VOCAB
     )
     tl.store(OUT_ROW + sample_offsets, sample, mask=sample_offsets < VOCAB)
     is_sample_finite = sample > -float("inf")
@@ -157,13 +163,8 @@ def _gather_kernel(
     temperature = tl.load(TEMPERATURE + row)
     cutoff = tl.load(GUESS + row * 3)
     reference = tl.load(GUESS + row * 3 + 1)
-    x = tl.div_rn(
-        tl.load(
-            SCORES + row.to(tl.int64) * ROW_STRIDE + offsets,
-            mask=offsets < VOCAB,
-            other=-float("inf"),
-        ),
-        temperature,
+    x = _load_scores(
+        SCORES + row.to(tl.int64) * ROW_STRIDE, offsets, temperature, VOCAB
     )
     is_candidate = x >= cutoff
     position = chunk * BLOCK + tl.cumsum(is_candidate.to(tl.int32), axis=0) - 1
@@ -298,15 +299,7 @@ def _search_kernel(
             masses = tl.zeros((PIVOTS,), dtype=tl.float32)
             total_mass = 0.0
             for start in range(0, VOCAB, PIVOT_BLOCK):
-                in_row = start + pivot_offsets < VOCAB
-                x = tl.div_rn(
-                    tl.load(
-                        SCORES_ROW + start + pivot_offsets,
-                        mask=in_row,
-                        other=-float("inf"),
-                    ),
-                    temperature,
-                )
+                x = _load_scores(SCORES_ROW, start + pivot_offsets, temperature, VOCAB)
                 smallest = tl.minimum(
                     smallest, tl.min(tl.where(x > -float("inf"), x, float("inf")))
                 )
@@ -323,14 +316,7 @@ def _search_kernel(
                 )
             num_candidates = tl.zeros((), dtype=tl.int32)
             for start in range(0, VOCAB, BLOCK):
-                x = tl.div_rn(
-                    tl.load(
-                        SCORES_ROW + start + offsets,
-                        mask=start + offsets < VOCAB,
-                        other=-float("inf"),
-                    ),
-                    temperature,
-                )
+                x = _load_scores(SCORES_ROW, start + offsets, temperature, VOCAB)
                 is_candidate = x >= cutoff
                 position = (
                     num_candidates + tl.cumsum(is_candidate.to(tl.int32), axis=0) - 1
@@ -354,12 +340,7 @@ def _search_kernel(
                 pivots = low + (high - low) * steps
                 counts = tl.zeros((PIVOTS,), dtype=tl.int32)
                 for start in range(0, num_candidates, PIVOT_BLOCK):
-                    is_candidate = start + pivot_offsets < num_candidates
-                    x = tl.load(
-                        OUT_ROW + start + pivot_offsets,
-                        mask=is_candidate,
-                        other=-float("inf"),
-                    )
+                    x = _load_candidates(OUT_ROW, start + pivot_offsets, num_candidates)
                     counts += tl.sum(
                         (x[:, None] >= pivots[None, :]).to(tl.int32), axis=0
                     )
@@ -379,12 +360,7 @@ def _search_kernel(
             if has_top_k:
                 kept_mass = 0.0
                 for start in range(0, num_candidates, PIVOT_BLOCK):
-                    is_candidate = start + pivot_offsets < num_candidates
-                    x = tl.load(
-                        OUT_ROW + start + pivot_offsets,
-                        mask=is_candidate,
-                        other=-float("inf"),
-                    )
+                    x = _load_candidates(OUT_ROW, start + pivot_offsets, num_candidates)
                     kept_mass += tl.sum(tl.where(x >= kth, tl.exp(x - largest), 0.0))
             target = top_p * kept_mass
             low = kth - (tl.abs(kth) * 1e-6 + 1e-6)
@@ -398,12 +374,7 @@ def _search_kernel(
                 pivots = low + (high - low) * steps
                 masses = tl.zeros((PIVOTS,), dtype=tl.float32)
                 for start in range(0, num_candidates, PIVOT_BLOCK):
-                    is_candidate = start + pivot_offsets < num_candidates
-                    x = tl.load(
-                        OUT_ROW + start + pivot_offsets,
-                        mask=is_candidate,
-                        other=-float("inf"),
-                    )
+                    x = _load_candidates(OUT_ROW, start + pivot_offsets, num_candidates)
                     mass = tl.where(x >= kth, tl.exp(x - largest), 0.0)
                     masses += tl.sum(
                         tl.where(x[:, None] > pivots[None, :], mass[:, None], 0.0),
@@ -419,11 +390,7 @@ def _search_kernel(
                 num_between = tl.zeros((), dtype=tl.int32)
                 for start in range(0, num_candidates, PIVOT_BLOCK):
                     is_candidate = start + pivot_offsets < num_candidates
-                    x = tl.load(
-                        OUT_ROW + start + pivot_offsets,
-                        mask=is_candidate,
-                        other=-float("inf"),
-                    )
+                    x = _load_candidates(OUT_ROW, start + pivot_offsets, num_candidates)
                     chunk_ids = tl.load(
                         IDS_ROW + start + pivot_offsets, mask=is_candidate, other=0
                     )
@@ -447,23 +414,13 @@ def _search_kernel(
             # of them as fit in top_p, so the same number is kept here, in the order of the row
             boundary = float("inf")
             for start in range(0, num_candidates, PIVOT_BLOCK):
-                is_candidate = start + pivot_offsets < num_candidates
-                x = tl.load(
-                    OUT_ROW + start + pivot_offsets,
-                    mask=is_candidate,
-                    other=float("inf"),
-                )
+                x = _load_candidates(OUT_ROW, start + pivot_offsets, num_candidates)
                 boundary = tl.minimum(
                     boundary, tl.min(tl.where((x > low) & (x >= kth), x, float("inf")))
                 )
             num_ties = tl.zeros((), dtype=tl.int32)
             for start in range(0, num_candidates, PIVOT_BLOCK):
-                is_candidate = start + pivot_offsets < num_candidates
-                x = tl.load(
-                    OUT_ROW + start + pivot_offsets,
-                    mask=is_candidate,
-                    other=-float("inf"),
-                )
+                x = _load_candidates(OUT_ROW, start + pivot_offsets, num_candidates)
                 mass_above += tl.sum(tl.where(x > boundary, tl.exp(x - largest), 0.0))
                 num_ties += tl.sum((x == boundary).to(tl.int32))
             num_kept_ties = tl.ceil(
@@ -476,11 +433,7 @@ def _search_kernel(
                 num_seen = tl.zeros((), dtype=tl.int32)
                 for start in range(0, num_candidates, PIVOT_BLOCK):
                     is_candidate = start + pivot_offsets < num_candidates
-                    x = tl.load(
-                        OUT_ROW + start + pivot_offsets,
-                        mask=is_candidate,
-                        other=-float("inf"),
-                    )
+                    x = _load_candidates(OUT_ROW, start + pivot_offsets, num_candidates)
                     chunk_ids = tl.load(
                         IDS_ROW + start + pivot_offsets, mask=is_candidate, other=0
                     ).to(tl.int32)
@@ -496,11 +449,7 @@ def _search_kernel(
                 num_seen = tl.zeros((), dtype=tl.int32)
                 for start in range(0, num_candidates, PIVOT_BLOCK):
                     is_candidate = start + pivot_offsets < num_candidates
-                    x = tl.load(
-                        OUT_ROW + start + pivot_offsets,
-                        mask=is_candidate,
-                        other=-float("inf"),
-                    )
+                    x = _load_candidates(OUT_ROW, start + pivot_offsets, num_candidates)
                     chunk_ids = tl.load(
                         IDS_ROW + start + pivot_offsets, mask=is_candidate, other=0
                     ).to(tl.int32)
@@ -543,13 +492,8 @@ def _write_kernel(
     largest = tl.load(CUTS + row * 3 + 2)
     tie_chunk = tl.load(TIES + row * 2)
     tie_rank = tl.load(TIES + row * 2 + 1)
-    x = tl.div_rn(
-        tl.load(
-            SCORES + row.to(tl.int64) * ROW_STRIDE + offsets,
-            mask=in_row,
-            other=-float("inf"),
-        ),
-        temperature,
+    x = _load_scores(
+        SCORES + row.to(tl.int64) * ROW_STRIDE, offsets, temperature, VOCAB
     )
     is_tie = x == boundary
     is_tie_kept = (chunk < tie_chunk) | (
@@ -664,134 +608,3 @@ def filter_scores(
         num_warps=4,
     )
     return out
-
-
-@triton.jit
-def _chunk_mass_kernel(
-    SCORES,
-    ROW_STRIDE,
-    CHUNK_STATS,
-    VOCAB: tl.constexpr,
-    BLOCK: tl.constexpr,
-    NUM_CHUNKS: tl.constexpr,
-):
-    """One program per chunk of a row. Writes the largest score of the chunk and its probability relative to it."""
-    row = tl.program_id(0)
-    chunk = tl.program_id(1)
-    offsets = chunk * BLOCK + tl.arange(0, BLOCK)
-    x = tl.load(
-        SCORES + row.to(tl.int64) * ROW_STRIDE + offsets,
-        mask=offsets < VOCAB,
-        other=-float("inf"),
-    )
-    largest = tl.max(x)
-    STATS_ROW = CHUNK_STATS + row.to(tl.int64) * (2 * NUM_CHUNKS) + chunk
-    tl.store(STATS_ROW, largest)
-    tl.store(
-        STATS_ROW + NUM_CHUNKS,
-        tl.sum(tl.where(x > -float("inf"), tl.exp(x - largest), 0.0)),
-    )
-
-
-@triton.jit
-def _pick_kernel(
-    SCORES,
-    ROW_STRIDE,
-    CHUNK_STATS,
-    UNIFORMS,
-    TOKENS,
-    LOGPROBS,
-    VOCAB: tl.constexpr,
-    BLOCK: tl.constexpr,
-    NUM_CHUNKS: tl.constexpr,
-    CHUNKS_POW2: tl.constexpr,
-):
-    """One program per row. Picks a chunk with a chance equal to its share of the probability, then a token in it.
-    Also writes the log probability of that token."""
-    row = tl.program_id(0)
-    STATS_ROW = CHUNK_STATS + row.to(tl.int64) * (2 * NUM_CHUNKS)
-    chunks = tl.arange(0, CHUNKS_POW2)
-    is_chunk = chunks < NUM_CHUNKS
-    chunk_largest = tl.load(STATS_ROW + chunks, mask=is_chunk, other=-float("inf"))
-    chunk_mass = tl.load(STATS_ROW + NUM_CHUNKS + chunks, mask=is_chunk, other=0.0)
-    largest = tl.max(chunk_largest)
-    chunk_mass = tl.where(
-        chunk_largest > -float("inf"), chunk_mass * tl.exp(chunk_largest - largest), 0.0
-    )
-    total_mass = tl.sum(chunk_mass)
-    target = tl.load(UNIFORMS + row * 2) * total_mass
-    chunk = tl.sum((tl.cumsum(chunk_mass, axis=0) <= target).to(tl.int32))
-    # Rounding can put the target at the very end: stay on a chunk, then on a score, that is left
-    chunk = tl.minimum(chunk, tl.max(tl.where(chunk_mass > 0.0, chunks, 0)))
-
-    offsets = tl.arange(0, BLOCK)
-    x = tl.load(
-        SCORES + row.to(tl.int64) * ROW_STRIDE + chunk * BLOCK + offsets,
-        mask=chunk * BLOCK + offsets < VOCAB,
-        other=-float("inf"),
-    )
-    mass = tl.where(x > -float("inf"), tl.exp(x - largest), 0.0)
-    target = tl.load(UNIFORMS + row * 2 + 1) * tl.sum(mass)
-    position = tl.sum((tl.cumsum(mass, axis=0) <= target).to(tl.int32))
-    position = tl.minimum(position, tl.max(tl.where(mass > 0.0, offsets, 0)))
-    tl.store(TOKENS + row, (chunk * BLOCK + position).to(tl.int64))
-    picked_score = tl.max(tl.where(offsets == position, x, -float("inf")))
-    tl.store(LOGPROBS + row, picked_score - largest - tl.log(total_mass))
-
-
-def pick_tokens(
-    scores: torch.Tensor,
-    generator: torch.Generator | None = None,
-    return_logprobs: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Draws one token per row with the probabilities `softmax(scores)`, without computing them over the vocabulary.
-
-    Args:
-        scores: float32 tensor of shape [B, V], on a CUDA device. Scores at `-inf` are never drawn.
-        return_logprobs: also return the log probability of each token, `log_softmax(scores)` at that token.
-
-    Returns:
-        The tokens, an int64 tensor of shape [B]. With `return_logprobs`, a tuple of the tokens and of their log
-        probabilities, a float32 tensor of shape [B].
-    """
-    if not scores.is_cuda:
-        # The kernels only run on CUDA: same result with PyTorch on the other devices
-        probs = scores.softmax(dim=-1)
-        tokens = torch.multinomial(probs, num_samples=1, generator=generator)
-        logprobs = probs.gather(dim=-1, index=tokens).log().squeeze(-1)
-        return (tokens.squeeze(-1), logprobs) if return_logprobs else tokens.squeeze(-1)
-    scores = scores.to(dtype=torch.float32).contiguous()
-    num_rows, vocab_size = scores.shape
-    tokens = torch.empty((num_rows,), dtype=torch.int64, device=scores.device)
-    logprobs = torch.empty((num_rows,), dtype=torch.float32, device=scores.device)
-    if num_rows == 0:
-        return (tokens, logprobs) if return_logprobs else tokens
-    block = 2048
-    num_chunks = (vocab_size + block - 1) // block
-    chunk_stats = torch.empty(
-        (num_rows, 2, num_chunks), dtype=torch.float32, device=scores.device
-    )
-    uniforms = torch.rand((num_rows, 2), device=scores.device, generator=generator)
-    _chunk_mass_kernel[(num_rows, num_chunks)](
-        scores,
-        scores.stride(0),
-        chunk_stats,
-        VOCAB=vocab_size,
-        BLOCK=block,
-        NUM_CHUNKS=num_chunks,
-        num_warps=4,
-    )
-    _pick_kernel[(num_rows,)](
-        scores,
-        scores.stride(0),
-        chunk_stats,
-        uniforms,
-        tokens,
-        logprobs,
-        VOCAB=vocab_size,
-        BLOCK=block,
-        NUM_CHUNKS=num_chunks,
-        CHUNKS_POW2=triton.next_power_of_2(num_chunks),
-        num_warps=8,
-    )
-    return (tokens, logprobs) if return_logprobs else tokens
