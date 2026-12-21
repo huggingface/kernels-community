@@ -92,7 +92,7 @@ def _pick_kernel(
     tl.store(LOGPROBS + row, picked_score - largest - tl.log(total_mass))
 
 
-def pick_tokens(
+def random_sample(
     scores: torch.Tensor,
     generator: torch.Generator | None = None,
     return_logprobs: bool = False,

@@ -508,7 +508,7 @@ def _write_kernel(
     )
 
 
-def filter_scores(
+def apply_top_k_top_p(
     scores: torch.Tensor,
     temperature: torch.Tensor,
     top_k: torch.Tensor,

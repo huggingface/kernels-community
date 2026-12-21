@@ -1,4 +1,4 @@
-"""`filter_scores` against a float64 sort.
+"""`apply_top_k_top_p` against a float64 sort.
 
 With equal scores at the end of the nucleus, a sort keeps some of them in an unspecified order, so the tests compare
 the number of scores kept in each row and their values, not their positions.
@@ -45,7 +45,7 @@ def settings(num_rows, temperature, top_k, top_p):
 
 
 def check(scores, temperature, top_k, top_p, max_rows_off_by_one=0):
-    out = sampling.filter_scores(scores, temperature, top_k, top_p, FILTERED)
+    out = sampling.apply_top_k_top_p(scores, temperature, top_k, top_p, FILTERED)
     kept, expected = out > FILTERED, reference(scores, temperature, top_k, top_p)
     # The scores kept are not changed, apart from the temperature
     assert torch.equal(out[kept], (scores / temperature[:, None])[kept])
@@ -118,19 +118,21 @@ def test_replays_in_a_cuda_graph():
     scores = torch.randn(32, 32000, device="cuda") * 3
     temperature, top_k, top_p = settings(32, 0.7, 20, 0.8)
     out = torch.empty_like(scores)
-    sampling.filter_scores(
+    sampling.apply_top_k_top_p(
         scores, temperature, top_k, top_p, FILTERED
     )  # compiles the kernel
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out.copy_(sampling.filter_scores(scores, temperature, top_k, top_p, FILTERED))
+        out.copy_(
+            sampling.apply_top_k_top_p(scores, temperature, top_k, top_p, FILTERED)
+        )
 
     scores.copy_(torch.randn(32, 32000, device="cuda") * 3)
     top_k.fill_(7)
     top_p.fill_(0.5)
     graph.replay()
     assert torch.equal(
-        out, sampling.filter_scores(scores, temperature, top_k, top_p, FILTERED)
+        out, sampling.apply_top_k_top_p(scores, temperature, top_k, top_p, FILTERED)
     )
 
 
@@ -153,11 +155,11 @@ def test_scores_of_a_vocabulary(temperature, top_k, top_p):
 def test_pick_follows_the_probabilities():
     torch.manual_seed(0)
     row = torch.randn(1, 32000, device="cuda") * 3
-    filtered = sampling.filter_scores(
+    filtered = sampling.apply_top_k_top_p(
         row.expand(256, -1), *settings(256, 1.0, 20, 0.9), FILTERED
     )
     probs = filtered[0].double().softmax(-1)
-    tokens = torch.cat([sampling.pick_tokens(filtered) for _ in range(200)])
+    tokens = torch.cat([sampling.random_sample(filtered) for _ in range(200)])
     frequencies = torch.bincount(tokens, minlength=32000).double() / tokens.numel()
     assert (frequencies[probs == 0] == 0).all()
     assert (frequencies - probs).abs().max() < 0.01
@@ -169,9 +171,9 @@ def test_pick_returns_the_log_probabilities():
     scores = torch.randn(256, 151936, device="cuda") * 3
     for filtered in (
         scores,
-        sampling.filter_scores(scores, *settings(256, 0.7, 50, 0.9), FILTERED),
+        sampling.apply_top_k_top_p(scores, *settings(256, 0.7, 50, 0.9), FILTERED),
     ):
-        tokens, logprobs = sampling.pick_tokens(filtered, return_logprobs=True)
+        tokens, logprobs = sampling.random_sample(filtered, return_logprobs=True)
         expected = (
             filtered.double()
             .log_softmax(-1)
@@ -185,10 +187,10 @@ def test_pick_on_cpu():
     torch.manual_seed(0)
     scores = torch.full((3, 1000), FILTERED)
     scores[0, 7] = scores[1, 999] = scores[2, 0] = 1.0
-    tokens, logprobs = sampling.pick_tokens(scores, return_logprobs=True)
+    tokens, logprobs = sampling.random_sample(scores, return_logprobs=True)
     assert tokens.tolist() == [7, 999, 0]
     assert logprobs.tolist() == [0.0, 0.0, 0.0]
-    assert torch.equal(sampling.pick_tokens(scores), tokens)
+    assert torch.equal(sampling.random_sample(scores), tokens)
 
 
 @pytest.mark.kernels_ci
@@ -198,7 +200,7 @@ def test_pick_only_among_the_scores_left():
     scores[1, -1] = -3.0
     scores[2, 70000] = 500.0
     scores[3, 5] = scores[3, 150000] = 0.0
-    tokens = torch.stack([sampling.pick_tokens(scores) for _ in range(100)])
+    tokens = torch.stack([sampling.random_sample(scores) for _ in range(100)])
     assert tokens[:, :3].unique(dim=0).tolist() == [[0, 151935, 70000]]
     assert tokens[:, 3].unique().tolist() == [5, 150000]
 
@@ -208,14 +210,14 @@ def test_pick_is_seeded_and_replays_in_a_cuda_graph():
     torch.manual_seed(0)
     scores = torch.randn(32, 32000, device="cuda") * 3
     torch.manual_seed(1)
-    tokens = sampling.pick_tokens(scores)
+    tokens = sampling.random_sample(scores)
     torch.manual_seed(1)
-    assert torch.equal(tokens, sampling.pick_tokens(scores))
+    assert torch.equal(tokens, sampling.random_sample(scores))
 
     out = torch.empty_like(tokens)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out.copy_(sampling.pick_tokens(scores))
+        out.copy_(sampling.random_sample(scores))
     scores.fill_(FILTERED)
     scores[:, 123] = 0.0
     graph.replay()
