@@ -235,7 +235,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
     B,  # (num_experts, N, K) FP8 weight matrices
     C,  # (S, N) output
     As,  # (S,) per-token activation scales
-    Bs,  # (num_experts, 1, 1) per-tensor weight scales
+    Bs,  # (num_experts, 1, 1) per-tensor weight scales (fp32 or uint8/UE8M0)
     Offsets,  # (num_experts,) int32 — cumulative row-end per expert
     TileOffsets,  # (num_experts,) int32 — cumulative tile-end per expert
     # Shape
@@ -296,7 +296,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
     )
 
     a_s = tl.load(As + offs_global_m * stride_as_m, mask=row_mask, other=0.0)
-    b_s = tl.load(Bs + expert_id * stride_bs_e)
+    b_s = decode_ue8m0_scale(tl.load(Bs + expert_id * stride_bs_e))
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     for _ in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
@@ -550,6 +550,7 @@ def _w8a8_tensor_dynamic_fp8_matmul_grouped(
             f"Bs shape {tuple(Bs.shape)} != expected ({num_experts}, 1, 1)"
         )
 
+    Bs = ue8m0_as_uint8(Bs)
     qA, As = fp8_act_quant(A, K)
     C = A.new_empty(S, N, dtype=output_dtype)
     BLOCK_SIZE_M = adaptive_block_size_m((S + num_experts - 1) // num_experts)

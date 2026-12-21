@@ -1,59 +1,61 @@
 #pragma once
 
-#include <torch/torch.h>
+#include <optional>
+#include <vector>
 
-std::vector<at::Tensor>
-selective_scan_fwd(const at::Tensor &u, const at::Tensor &delta,
-                  const at::Tensor &A, const at::Tensor &B, const at::Tensor &C,
-                  const c10::optional<at::Tensor> &D_,
-                  const c10::optional<at::Tensor> &z_,
-                  const c10::optional<at::Tensor> &delta_bias_,
+#include <torch/csrc/stable/tensor.h>
+
+std::vector<torch::stable::Tensor>
+selective_scan_fwd(const torch::stable::Tensor &u, const torch::stable::Tensor &delta,
+                  const torch::stable::Tensor &A, const torch::stable::Tensor &B, const torch::stable::Tensor &C,
+                  std::optional<torch::stable::Tensor> D_,
+                  std::optional<torch::stable::Tensor> z_,
+                  std::optional<torch::stable::Tensor> delta_bias_,
                   bool delta_softplus);
 
-std::vector<at::Tensor>
-selective_scan_bwd(const at::Tensor &u, const at::Tensor &delta,
-                  const at::Tensor &A, const at::Tensor &B, const at::Tensor &C,
-                  const c10::optional<at::Tensor> &D_,
-                  const c10::optional<at::Tensor> &z_,
-                  const c10::optional<at::Tensor> &delta_bias_,
-                  const at::Tensor &dout,
-                  const c10::optional<at::Tensor> &x_,
-                  const c10::optional<at::Tensor> &out_,
-                  c10::optional<at::Tensor> dz_,
+std::vector<torch::stable::Tensor>
+selective_scan_bwd(const torch::stable::Tensor &u, const torch::stable::Tensor &delta,
+                  const torch::stable::Tensor &A, const torch::stable::Tensor &B, const torch::stable::Tensor &C,
+                  std::optional<torch::stable::Tensor> D_,
+                  std::optional<torch::stable::Tensor> z_,
+                  std::optional<torch::stable::Tensor> delta_bias_,
+                  const torch::stable::Tensor &dout,
+                  std::optional<torch::stable::Tensor> x_,
+                  std::optional<torch::stable::Tensor> out_,
+                  std::optional<torch::stable::Tensor> dz_,
                   bool delta_softplus,
                   bool recompute_out_z);
 
 void
-causal_conv1d_fwd(const at::Tensor &x,
-                  const at::Tensor &weight,
-                  const c10::optional<at::Tensor> &bias_,
-                  const c10::optional<at::Tensor> &seq_idx_,
-                  const c10::optional<at::Tensor> &initial_states_,
-                  at::Tensor &out,
-                  c10::optional<at::Tensor> &final_states_out_,
+causal_conv1d_fwd(const torch::stable::Tensor &x,
+                  const torch::stable::Tensor &weight,
+                  std::optional<torch::stable::Tensor> bias_,
+                  std::optional<torch::stable::Tensor> seq_idx_,
+                  std::optional<torch::stable::Tensor> initial_states_,
+                  torch::stable::Tensor &out,
+                  std::optional<torch::stable::Tensor> final_states_out_,
                   bool silu_activation);
 
 void
-causal_conv1d_bwd(const at::Tensor &x,
-                  const at::Tensor &weight,
-                  const c10::optional<at::Tensor> &bias_,
-                  at::Tensor &dout,
-                  const c10::optional<at::Tensor> &seq_idx_,
-                  const c10::optional<at::Tensor> &initial_states_,
-                  const c10::optional<at::Tensor> &dfinal_states_,
-                  at::Tensor &dx,
-                  at::Tensor &dweight,
-                  c10::optional<at::Tensor> &dbias_,
-                  c10::optional<at::Tensor> &dinitial_states_,
+causal_conv1d_bwd(const torch::stable::Tensor &x,
+                  const torch::stable::Tensor &weight,
+                  std::optional<torch::stable::Tensor> bias_,
+                  torch::stable::Tensor dout,
+                  std::optional<torch::stable::Tensor> seq_idx_,
+                  std::optional<torch::stable::Tensor> initial_states_,
+                  std::optional<torch::stable::Tensor> dfinal_states_,
+                  torch::stable::Tensor &dx,
+                  torch::stable::Tensor &dweight,
+                  std::optional<torch::stable::Tensor> dbias_,
+                  std::optional<torch::stable::Tensor> dinitial_states_,
                   bool silu_activation);
 
 void
-causal_conv1d_update(const at::Tensor &x,
-                     const at::Tensor &conv_state,
-                     const at::Tensor &weight,
-                     const c10::optional<at::Tensor> &bias_,
-                     at::Tensor &out,
+causal_conv1d_update(const torch::stable::Tensor &x,
+                     const torch::stable::Tensor &conv_state,
+                     const torch::stable::Tensor &weight,
+                     std::optional<torch::stable::Tensor> bias_,
+                     torch::stable::Tensor &out,
                      bool silu_activation,
-                     const c10::optional<at::Tensor> &cache_seqlens_,
-                     const c10::optional<at::Tensor> &conv_state_indices_
-                     );
+                     std::optional<torch::stable::Tensor> cache_seqlens_,
+                     std::optional<torch::stable::Tensor> conv_state_indices_);

@@ -72,6 +72,7 @@ manylinux_2_28.stdenv.mkDerivation {
   env.ROCM_PATH = "${clr}";
 
   cmakeFlags = [
+    (lib.cmakeFeature "LLVM_DIR" "${llvm}/lib/cmake/llvm")
     (lib.cmakeFeature "MLIR_DIR" "${llvm}/lib/cmake/mlir")
     (lib.cmakeFeature "Python3_EXECUTABLE" "${pythonEnv}/bin/python")
     (lib.cmakeFeature "Python_EXECUTABLE" "${pythonEnv}/bin/python")
