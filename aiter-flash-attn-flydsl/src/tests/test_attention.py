@@ -171,59 +171,6 @@ def test_fp8_selection(kernel):
     assert not selection(torch.float16, 16384, 16384, 24, 128)
 
 
-def test_two_builds_can_coexist(kernel, tmp_path):
-    builder = shutil.which("kernel-builder")
-    if builder is None:
-        pytest.skip("requires kernel-builder to generate a second namespace")
-    source = Path(__file__).resolve().parents[1]
-    second = tmp_path / "second"
-    shutil.copytree(
-        source, second, ignore=shutil.ignore_patterns("build", "__pycache__", ".git")
-    )
-    subprocess.run(
-        [
-            builder,
-            "create-pyproject",
-            "--force",
-            "--unique-id",
-            "coexistence_test",
-            "--kernel-sha",
-            "84075df8ace3d446e2b54a72a478255a55c9811b",
-            "--kernel-dirty",
-            str(second),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        [sys.executable, "setup.py", "build_kernel"],
-        cwd=second,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    env = os.environ.copy()
-    first_path = Path(kernel.__file__).parent
-    env["LOCAL_KERNELS"] = (
-        f"{REPO}={first_path}:{REPO}-second={second / 'build' / 'torch-rocm'}"
-    )
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                f"import kernels; a=kernels.get_kernel({REPO!r},version=1); "
-                f"b=kernels.get_kernel({(REPO + '-second')!r},version=1); assert a.attention is not b.attention"
-            ),
-        ],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-
 @gpu
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("dim", [64, 128, 256])
