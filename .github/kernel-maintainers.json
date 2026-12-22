@@ -2,6 +2,7 @@
   "activation": [],
   "aiter-flash-attn": ["U08QF4E6614"],
   "aiter-flash-attn-ck": ["U08QF4E6614"],
+  "aiter-flash-attn-flydsl": [],
   "aiter-kernels": ["U08QF4E6614"],
   "aiter-rope": ["U08QF4E6614"],
   "aiter-sage-attention": [],

@@ -97,7 +97,7 @@ manifest \
     upstream="https://github.com/ROCm/aiter.git" \
     source="https://github.com/huggingface/kernels-community/tree/main/aiter-flash-attn-flydsl" \
     backends="rocm" \
-    kernel_depends="kernels-sdk/flydsl@1" \
+    kernel_depends="kernels-sdk/flydsl=1" \
     repo_id="kernels-community/aiter-flash-attn-flydsl" \
     noarch=#true \
     rocm_archs="gfx1201"
