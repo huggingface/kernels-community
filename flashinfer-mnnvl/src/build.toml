@@ -23,10 +23,12 @@ cuda = "2.10"
 
 [kernel.flashinfer_mnnvl]
 language = "cpp-cuda"
-cuda-capabilities = [
-    "9.0a",
-    "10.0a",
+cxx-flags = [
+    "-std=c++20",
+    "-O3",
+    "-DNDEBUG",
 ]
+cuda-capabilities = ["9.0a", "10.0a"]
 cuda-flags = [
     "-std=c++20",
     "-O3",
@@ -35,19 +37,9 @@ cuda-flags = [
     "--expt-extended-lambda",
     "--use_fast_math",
 ]
-cxx-flags = [
-    "-std=c++20",
-    "-O3",
-    "-DNDEBUG",
-]
 depends = ["torch"]
-include = [
-    "csrc/include",
-    "csrc",
-]
+include = ["csrc/include", "csrc"]
 src = [
-    "csrc/mnnvl_driver.cpp",
-    "csrc/trtllm_mnnvl_allreduce.cu",
     "csrc/include/flashinfer/comm/trtllm_allreduce_fusion.cuh",
     "csrc/include/flashinfer/comm/trtllm_mnnvl_allreduce.cuh",
     "csrc/include/flashinfer/exception.h",
@@ -55,4 +47,6 @@ src = [
     "csrc/include/flashinfer/logging.h",
     "csrc/include/flashinfer/utils.cuh",
     "csrc/include/flashinfer/vec_dtypes.cuh",
+    "csrc/mnnvl_driver.cpp",
+    "csrc/trtllm_mnnvl_allreduce.cu",
 ]

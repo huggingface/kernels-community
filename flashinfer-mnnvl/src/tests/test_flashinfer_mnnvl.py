@@ -5,13 +5,20 @@ import socket
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import kernels
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+# flashinfer-mnnvl targets Hopper/Blackwell (sm_90a, sm_100a): skip before
+# loading the kernel on older CI runners (e.g. L4 / sm_89).
+if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
+    pytest.skip(
+        "flashinfer-mnnvl requires a Hopper or newer CUDA device (SM >= 9.0)",
+        allow_module_level=True,
+    )
 
+import kernels
 mnnvl = kernels.get_kernel("kernels-community/flashinfer-mnnvl", version=1)
 
 pytestmark = pytest.mark.kernels_ci
