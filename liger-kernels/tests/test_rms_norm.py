@@ -69,3 +69,28 @@ def test_rms_norm_post_norm_backward(compile):
     torch.testing.assert_close(x_liger.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
     for (name, p_ref), p_liger in zip(ref.named_parameters(), liger.parameters()):
         torch.testing.assert_close(p_liger.grad, p_ref.grad, atol=1e-4, rtol=1e-4, msg=name)
+
+
+@pytest.mark.kernels_ci
+@pytest.mark.skipif(DEVICE is None, reason="needs an accelerator")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("compile", [False, True])
+def test_rms_norm_zero_centered(dtype, compile):
+    torch.manual_seed(0)
+    norm = liger_kernels.layers.LigerRMSNormZeroCentered()
+    norm.eps = 1e-5
+    norm.weight = nn.Parameter(torch.empty(256, device=DEVICE, dtype=dtype).uniform_(-0.5, 0.5))
+    x = torch.randn(2, 128, 256, device=DEVICE, dtype=dtype, requires_grad=True)
+    dy = torch.randn_like(x)
+
+    x_fp32 = x.float()
+    normalized = x_fp32 * torch.rsqrt(x_fp32.square().mean(-1, keepdim=True) + norm.eps)
+    expected = (normalized * (1.0 + norm.weight.float())).to(dtype)
+    expected_grads = torch.autograd.grad(expected, (x, norm.weight), dy)
+
+    forward = torch.compile(norm) if compile else norm
+    actual = forward(x)
+    grads = torch.autograd.grad(actual, (x, norm.weight), dy)
+
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(grads, expected_grads)
