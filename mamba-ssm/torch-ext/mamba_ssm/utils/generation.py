@@ -11,7 +11,6 @@ import torch.nn.functional as F
 from .._deps import rearrange, repeat
 from torch import Tensor
 from torch.profiler import ProfilerActivity, profile, record_function
-from transformers.generation import GenerateDecoderOnlyOutput, TextStreamer
 
 @dataclass
 class InferenceParams:
@@ -132,7 +131,7 @@ def decode(
     cg=False,
     enable_timing=False,
     output_scores=False,
-    streamer: Optional[TextStreamer] = None
+    streamer: Optional["TextStreamer"] = None
 ):
     """Decoding, either greedy or with top-k or top-p sampling.
     If top-k = 0, don't limit the number of candidates (pure sampling).
@@ -239,6 +238,8 @@ def decode(
         end.record()
         torch.cuda.synchronize()
         print(f"Prompt processing + decoding time: {(start.elapsed_time(end)):.0f}ms")
+    from transformers.generation import GenerateDecoderOnlyOutput
+
     return GenerateDecoderOnlyOutput(sequences=torch.cat(sequences, dim=1), scores=tuple(scores))
 
 

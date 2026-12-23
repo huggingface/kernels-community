@@ -175,7 +175,7 @@ def w8a8_tensor_dynamic_fp8_matmul_kernel(
     B,  # (N, K) FP8 weights
     C,  # (M, N) output
     As,  # (M,) per-token activation scales
-    Bs,  # scalar/(1,) per-tensor weight scale
+    Bs,  # scalar/(1,) per-tensor weight scale (fp32 or uint8/UE8M0)
     # Shape
     M,
     N,
@@ -207,7 +207,7 @@ def w8a8_tensor_dynamic_fp8_matmul_kernel(
     b_ptrs = B + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
 
     a_s = tl.load(As + offs_am * stride_as_m)
-    b_s = tl.load(Bs)
+    b_s = decode_ue8m0_scale(tl.load(Bs))
 
     # Accumulate raw dot products, apply scales once after the loop.
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
@@ -583,7 +583,7 @@ def _w8a8_tensor_dynamic_fp8_matmul(
     # Per-row scalar activation scale (one per token).
     qA, As = fp8_act_quant(A, K)
     As = As.reshape(M)
-    Bs = Bs.reshape(1)
+    Bs = ue8m0_as_uint8(Bs.reshape(1))
 
     C_shape = A.shape[:-1] + (N,)
     C = A.new_empty(C_shape, dtype=output_dtype)

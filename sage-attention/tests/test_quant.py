@@ -4,7 +4,7 @@ import kernels
 import pytest
 import torch
 
-sage_attention = kernels.get_kernel("kernels-community/sage-attention", version=3)
+sage_attention = kernels.get_kernel("SageAttention/sage-attention", version=3)
 
 per_block_int8 = sage_attention.per_block_int8
 per_warp_int8 = sage_attention.per_warp_int8

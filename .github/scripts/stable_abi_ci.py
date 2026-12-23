@@ -118,9 +118,7 @@ def run_tests(kernel, build, expected_torch):
     source, config = read_config(kernel)
     build = build.resolve()
     repo_id = config["general"]["hub"]["repo-id"]
-    # Set this before importing kernels: the loader reads it at import time.
     os.environ["LOCAL_KERNELS"] = f"{repo_id}={build}"
-    os.environ["HF_HUB_OFFLINE"] = "1"
 
     import torch
 

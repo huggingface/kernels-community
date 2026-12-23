@@ -766,3 +766,12 @@ user asks to sync a sonic-moe release:
   sonic-moe and QuACK both define ops such as `_topk_fwd`.
 - Releases go to the versioned Hub branches; do not add a `hub_branch` to the
   `manifest` op.
+
+## Developer-specific instructions
+
+Before any other action, try to read `AGENTS.local.md` in the repository root
+(next to this file). Do this by reading that exact path, not by searching for
+it: the file is a local file that is typically not tracked by git, so search
+tools may not find it. Only conclude that the file does not exist if reading the
+path fails. If it exists, follow the instructions in it. Say in your first
+message whether you read one.
