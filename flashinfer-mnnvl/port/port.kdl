@@ -1,0 +1,86 @@
+recipe version=1
+
+// FlashInfer v0.7.7.
+source repo="https://github.com/flashinfer-ai/flashinfer.git" commit="7ac8e6a88583dbb9ca027ba25e1787a8305cfd08"
+
+// Pin upstream's TVM-FFI launcher before pruning so bumps catch signature or
+// parameter changes that need to be carried into the Stable-ABI overlay copy.
+expect in="csrc/trtllm_mnnvl_allreduce.cu" blob="e5cfd2617bbac60f774ea590f0a486487d7a230c"
+
+// Keep only the MNNVL all-reduce device headers and their transitive FlashInfer
+// utility headers.
+prune keep="LICENSE,include/flashinfer/comm/trtllm_allreduce_fusion.cuh,include/flashinfer/comm/trtllm_mnnvl_allreduce.cuh,include/flashinfer/exception.h,include/flashinfer/fp4_layout.cuh,include/flashinfer/logging.h,include/flashinfer/utils.cuh,include/flashinfer/vec_dtypes.cuh"
+
+move from="include" to="csrc/include"
+
+// Replace FlashInfer's spdlog wrapper with a zero-dependency <cstdio> shim.
+replace in="csrc/include/flashinfer/logging.h" count=1 \
+    find=#"""
+#include <spdlog/sinks/stdout_color_sinks.h>
+#include <spdlog/spdlog.h>
+
+#define FLASHINFER_LOG_TRACE(...) spdlog::trace(__VA_ARGS__)
+#define FLASHINFER_LOG_DEBUG(...) spdlog::debug(__VA_ARGS__)
+#define FLASHINFER_LOG_INFO(...) spdlog::info(__VA_ARGS__)
+#define FLASHINFER_LOG_WARN(...) spdlog::warn(__VA_ARGS__)
+#define FLASHINFER_LOG_ERROR(...) spdlog::error(__VA_ARGS__)
+#define FLASHINFER_LOG_CRITICAL(...) spdlog::critical(__VA_ARGS__)
+
+namespace flashinfer {
+
+namespace logging {
+
+inline void set_log_level(spdlog::level::level_enum lvl) {
+  auto fmt = "[%Y-%m-%d %H:%M:%S.%f] [%n] [%^%l%$] %v";
+  auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+  console_sink->set_pattern(fmt);
+  console_sink->set_level(lvl);
+  spdlog::set_default_logger(std::make_shared<spdlog::logger>("flashinfer", console_sink));
+  spdlog::set_level(lvl);
+}
+
+}  // namespace logging
+
+}  // namespace flashinfer
+"""# \
+    with=#"""
+#include <cstdio>
+
+#define FLASHINFER_LOG_TRACE(...) ((void)0)
+#define FLASHINFER_LOG_DEBUG(...) ((void)0)
+#define FLASHINFER_LOG_INFO(...) ((void)0)
+#define FLASHINFER_LOG_WARN(...) ((void)0)
+#define FLASHINFER_LOG_ERROR(...) std::fprintf(stderr, "[flashinfer-mnnvl] error\n")
+#define FLASHINFER_LOG_CRITICAL(...) std::fprintf(stderr, "[flashinfer-mnnvl] critical\n")
+"""#
+
+// Handwritten PyTorch Stable-ABI launcher, runtime libcuda.so.1 VMM/multicast
+// driver wrapper, Torch bindings, CommsManager adapter, CI tests and docs.
+overlay from="overlay"
+
+// Load the kernel in tests through kernels.get_kernel so the version lives once
+// in this recipe.
+kernelize_imports in="tests/test_*.py" package="flashinfer_mnnvl" binding="mnnvl" kernel="kernels-community/flashinfer-mnnvl" version=1 changes=1
+
+kernel \
+    name="flashinfer_mnnvl" \
+    backend="cuda" \
+    src="csrc/mnnvl_driver.cpp,csrc/trtllm_mnnvl_allreduce.cu" \
+    include="csrc/include,csrc" \
+    follow_includes=#true \
+    capabilities="9.0a,10.0a" \
+    depends="torch" \
+    cxx_flags="-std=c++20,-O3,-DNDEBUG" \
+    cuda_flags="-std=c++20,-O3,-DNDEBUG,--expt-relaxed-constexpr,--expt-extended-lambda,--use_fast_math"
+
+manifest \
+    name="flashinfer-mnnvl" \
+    version=1 \
+    edition=6 \
+    license="Apache-2.0" \
+    upstream="https://github.com/flashinfer-ai/flashinfer" \
+    backends="cuda" \
+    cuda_minver="12.8" \
+    repo_id="kernels-community/flashinfer-mnnvl" \
+    torch_src="torch-ext/torch_binding.{cpp,h}" \
+    stable_abi="cuda=2.10"

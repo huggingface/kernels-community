@@ -1,0 +1,52 @@
+[general]
+name = "flashinfer-mnnvl"
+version = 1
+edition = 6
+license = "Apache-2.0"
+upstream = "https://github.com/flashinfer-ai/flashinfer"
+backends = ["cuda"]
+
+[general.cuda]
+minver = "12.8"
+
+[general.hub]
+repo-id = "kernels-community/flashinfer-mnnvl"
+
+[torch]
+src = [
+    "torch-ext/torch_binding.cpp",
+    "torch-ext/torch_binding.h",
+]
+
+[torch.stable-abi]
+cuda = "2.10"
+
+[kernel.flashinfer_mnnvl]
+language = "cpp-cuda"
+cxx-flags = [
+    "-std=c++20",
+    "-O3",
+    "-DNDEBUG",
+]
+cuda-capabilities = ["9.0a", "10.0a"]
+cuda-flags = [
+    "-std=c++20",
+    "-O3",
+    "-DNDEBUG",
+    "--expt-relaxed-constexpr",
+    "--expt-extended-lambda",
+    "--use_fast_math",
+]
+depends = ["torch"]
+include = ["csrc/include", "csrc"]
+src = [
+    "csrc/include/flashinfer/comm/trtllm_allreduce_fusion.cuh",
+    "csrc/include/flashinfer/comm/trtllm_mnnvl_allreduce.cuh",
+    "csrc/include/flashinfer/exception.h",
+    "csrc/include/flashinfer/fp4_layout.cuh",
+    "csrc/include/flashinfer/logging.h",
+    "csrc/include/flashinfer/utils.cuh",
+    "csrc/include/flashinfer/vec_dtypes.cuh",
+    "csrc/mnnvl_driver.cpp",
+    "csrc/trtllm_mnnvl_allreduce.cu",
+]

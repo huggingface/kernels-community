@@ -1,0 +1,12 @@
+{
+  "format": 1,
+  "recipe": "sha256:4fccf1f7d1b57c5fa8b8dcc58c2f57b8076754c4bbc0ad715d037f8ae08769fa",
+  "runner": "kernel-port 0.1.0",
+  "sources": {
+    "upstream": {
+      "repo": "https://github.com/flashinfer-ai/flashinfer.git",
+      "commit": "7ac8e6a88583dbb9ca027ba25e1787a8305cfd08"
+    }
+  },
+  "tree": "sha256:1006a03e45a38986a18ee2d078de69cc508a10cbfb6e1644a19c12b11f2c1f5f"
+}

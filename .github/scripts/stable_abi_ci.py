@@ -131,7 +131,12 @@ def run_tests(kernel, build, expected_torch):
     import pytest
 
     # Verify the loader uses the local CI artifact before running tests.
-    module = kernels.get_kernel(repo_id, version=config["general"]["version"])
+    # Pass check_arch=False so SM90+/SM100+-only stable-ABI kernels still verify
+    # ABI loading against minimum Torch on the SM89 CI runner; individual test
+    # suites gate GPU execution on device capability.
+    module = kernels.get_kernel(
+        repo_id, version=config["general"]["version"], check_arch=False
+    )
     if not Path(module.__file__).resolve().is_relative_to(build):
         raise RuntimeError(
             f"Loaded {module.__file__} instead of the CI build in {build}"
