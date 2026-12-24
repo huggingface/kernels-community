@@ -8,7 +8,7 @@ tags:
 Self-contained repackaging of the Triton FlashAttention MHA kernels from the
 [ROCm/aiter](https://github.com/ROCm/aiter) project, exposed as a Hugging Face
 Hub kernel. Provides FlashAttention on AMD ROCm GPUs (MI300X / gfx942,
-gfx950, gfx1250, gfx1150, gfx1151) without taking on `aiter` as a pip dependency.
+gfx950, gfx1250, gfx1150, gfx1151, gfx1201) without taking on `aiter` as a pip dependency.
 
 Original code: https://github.com/ROCm/aiter (MIT, © Advanced Micro Devices, Inc.).
 
@@ -39,9 +39,11 @@ learnable attention sinks (e.g. gpt-oss).
 - gfx1250
 - gfx1150 (Strix Point / RDNA3.5)
 - gfx1151 (Strix Halo / RDNA3.5)
+- gfx1201 (Radeon AI PRO R9700 / RDNA4)
 
 Tuning configs for these architectures ship under `torch-ext/aiter_flash_attn/configs/`. The gfx1150 config
-reuses the gfx1151 tuning, since both are RDNA3.5.
+reuses the gfx1151 tuning, since both are RDNA3.5. The gfx1201 config reuses it
+too, until it gets its own tuning.
 
 ## Quickstart
 
@@ -65,6 +67,8 @@ imports (including the `flash_attn_triton_amd` / `dao_ai` backend), vendored at
 [`ROCm/aiter@8a9186d`](https://github.com/ROCm/aiter/commit/8a9186d983ed34ece2f68fe039e07f1b0abe147b).
 All `from aiter.*` absolute imports have been rewritten to package-relative form
 per the [Hub kernel requirements](https://huggingface.co/docs/kernels/kernel-requirements).
+The `triton.autotune` decorators no longer pass `use_cuda_graph=True`, which
+Triton deprecates, as in [ROCm/aiter#5381](https://github.com/ROCm/aiter/pull/5381).
 
 Two intentional local deviations from upstream:
 

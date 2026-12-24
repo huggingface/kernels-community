@@ -2,7 +2,7 @@
   description = "Flake for sonic-moe kernels";
 
   inputs = {
-    kernel-builder.url = "github:huggingface/kernels/torch-2.15.0-rc5";
+    kernel-builder.url = "github:huggingface/kernels";
   };
 
   outputs =
@@ -12,18 +12,14 @@
     }:
     kernel-builder.lib.genKernelFlakeOutputs {
       inherit self;
-      path = ./.;
+      path = ./src;
 
       # aarch64 get-kernel fails because it cannot load libcuda.so when
       # loading cutlass. We have to look into this, but we can filter out
       # aarch64 in the meanwhile. Since this is a noarch kernel, the
       # resulting build will work on aarch64 as well.
       torchVersions =
-        allVersions:
-        builtins.map (
-          version:
-          version // { systems = builtins.filter (system: system == "x86_64-linux") version.systems; }
-        ) allVersions;
+        allVersions: builtins.filter (version: version.system == "x86_64-linux") allVersions;
 
     };
 }

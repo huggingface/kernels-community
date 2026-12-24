@@ -14,10 +14,9 @@ from utils import (  # type: ignore
     make_static_activation_scale,
     make_weights,
     maybe_compile,
+    finegrained_fp8,
     ref_matmul,
 )
-
-import finegrained_fp8  # type: ignore
 
 
 @dataclass(frozen=True)
@@ -65,6 +64,9 @@ class Problem:
 PROBLEMS = [
     # ── FP8: per-tensor ──
     Problem(M=16, N=512, K=1024, block_size=None),
+    Problem(
+        M=16, N=512, K=1024, block_size=None, weight_scale_dtype=torch.float8_e8m0fnu
+    ),
     # ── FP8: non-aligned N (MLA kv_a_proj style) ──
     Problem(M=16, N=320, K=1024, block_size=(128, 128)),
     # ── FP8: aligned block-wise ──

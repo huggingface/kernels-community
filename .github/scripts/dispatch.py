@@ -18,7 +18,6 @@ WORKFLOWS = {
     "build": [
         "build.yaml",
         "build-mac.yaml",
-        "build-windows.yaml",
     ],
     "security": [
         "security-audit.yml",
@@ -31,31 +30,20 @@ KERNEL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 WORKFLOW_DISPLAY_NAMES = {
     "build.yaml": "Build",
     "build-mac.yaml": "Build (macOS)",
-    "build-windows.yaml": "Build (Windows)",
 }
 
 BACKEND_TO_WORKFLOWS = {
-    "cuda": {"build.yaml", "build-windows.yaml"},
+    "cuda": {"build.yaml"},
     "cpu": {"build.yaml"},
     "rocm": {"build.yaml"},
     "metal": {"build-mac.yaml"},
-    "xpu": {"build.yaml", "build-windows.yaml"},
+    "xpu": {"build.yaml"},
     "tpu": {"build.yaml"},
 }
 
 WORKFLOW_TO_BACKENDS = {
     workflow: {b for b, wfs in BACKEND_TO_WORKFLOWS.items() if workflow in wfs}
     for workflow in WORKFLOWS["build"]
-}
-
-WINDOWS_KERNELS = {
-    "relu",
-    "activation",
-    # "flash-attn2",
-}
-
-WINDOWS_SKIP_BACKENDS: dict[str, set[str]] = {
-    "flash-attn2": {"xpu"},  # CUTLASS XPU headers fail on Windows (ushort undefined)
 }
 
 
@@ -166,12 +154,6 @@ def select_workflows(
         )
         return set(WORKFLOWS["build"])
 
-    if "build-windows.yaml" in workflows and kernel_name not in WINDOWS_KERNELS:
-        workflows.discard("build-windows.yaml")
-        notes.append(
-            f"Skipping Windows build for {kernel_name} (not in WINDOWS_KERNELS allowlist)"
-        )
-
     return workflows
 
 
@@ -191,6 +173,8 @@ def _build_inputs(
     target_branch: str,
     upload: bool,
     bot_comment_id: str,
+    requested_by: str = "",
+    torch_version: str = "",
 ) -> dict:
     inputs = {
         "kernel_name": kernel_name,
@@ -211,6 +195,10 @@ def _build_inputs(
         inputs["upload"] = "false"
     if upload and bot_comment_id:
         inputs["bot_comment_id"] = bot_comment_id
+    if requested_by:
+        inputs["requested_by"] = requested_by
+    if torch_version:
+        inputs["torch"] = torch_version
     return inputs
 
 
@@ -245,22 +233,6 @@ def _plan_security_actions(
         )
 
 
-def _windows_scoped_backends(
-    scoped: list[str], kernel_name: str, plan: DispatchPlan
-) -> list[str] | None:
-    skip = WINDOWS_SKIP_BACKENDS.get(kernel_name, set())
-    kept = [b for b in scoped if b not in skip]
-    if dropped := set(scoped) - set(kept):
-        plan.notes.append(f"Skipping backends {dropped} on Windows for {kernel_name}")
-    if not kept:
-        plan.skipped.append("build-windows.yaml")
-        plan.notes.append(
-            f"Skipping build-windows.yaml for {kernel_name} (no backends remaining after filtering)"
-        )
-        return None
-    return kept
-
-
 def _plan_build_actions(
     plan: DispatchPlan,
     kernel_name: str,
@@ -277,6 +249,8 @@ def _plan_build_actions(
     bot_comment_id: str,
     metadata_ref: str = "",
     requested_backends: list[str] | None = None,
+    requested_by: str = "",
+    torch_version: str = "",
 ) -> None:
     backends = read_backends(kernel_name, metadata_ref)
     if requested_backends is not None and backends is not None:
@@ -297,11 +271,6 @@ def _plan_build_actions(
         scoped = sorted(
             b for b in backends if b in WORKFLOW_TO_BACKENDS.get(workflow, set())
         )
-        if workflow == "build-windows.yaml":
-            scoped = _windows_scoped_backends(scoped, kernel_name, plan)
-            if scoped is None:
-                continue
-
         dispatch_key = (
             f"{dispatch_key_prefix}{kernel_name}-{workflow}-{uuid.uuid4().hex[:12]}"
         )
@@ -329,6 +298,8 @@ def _plan_build_actions(
                         target_branch=target_branch,
                         upload=upload,
                         bot_comment_id=bot_comment_id,
+                        requested_by=requested_by,
+                        torch_version=torch_version,
                     ),
                 },
                 description=f"for kernel `{kernel_name}` on ref `{ref}`",
@@ -354,6 +325,8 @@ def plan_dispatch(
     security_only: bool = False,
     metadata_ref: str = "",
     requested_backends: list[str] | None = None,
+    requested_by: str = "",
+    torch_version: str = "",
 ) -> DispatchPlan:
     want_security = run_security or security_only
     plan = DispatchPlan(kernel_name=kernel_name, head_sha=head_sha)
@@ -374,6 +347,8 @@ def plan_dispatch(
             upload=upload,
             bot_comment_id=bot_comment_id,
             requested_backends=requested_backends,
+            requested_by=requested_by,
+            torch_version=torch_version,
         )
 
     if want_security:
@@ -526,6 +501,8 @@ def dispatch(
     security_only: bool = False,
     metadata_ref: str = "",
     requested_backends: list[str] | None = None,
+    requested_by: str = "",
+    torch_version: str = "",
 ) -> DispatchResult:
     if not security_only and (not kernel_name or not KERNEL_NAME_RE.match(kernel_name)):
         result = DispatchResult(kernel_name=kernel_name)
@@ -550,6 +527,8 @@ def dispatch(
         security_only=security_only,
         metadata_ref=metadata_ref,
         requested_backends=requested_backends,
+        requested_by=requested_by,
+        torch_version=torch_version,
     )
     if dry_run:
         return _result_from_plan(plan)

@@ -35,6 +35,8 @@ from .utils import (
     get_accelerator_autotuning_configs,
     get_mxfp_autotuning_configs,
     grf_config_pruner,
+    tile_config_pruner,
+    chain_config_pruners,
     is_mxfp,
     is_tensor_wide,
     e2m1_as_uint8,
@@ -156,7 +158,7 @@ def w8a8_block_dynamic_fp8_matmul_batched_kernel(
         a, a_s = fp8_act_quant_inline(a_raw)
         b = tl.load(b_ptrs)
         b_s = decode_ue8m0_scale(tl.load(bs_ptrs))
-        accumulator += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
+        accumulator += tl.dot(a, b) * a_s[:, None] * b_s
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
         bs_ptrs += stride_bs_k
@@ -174,7 +176,7 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
     B,  # (num_experts, N, K) FP8 weight matrices
     C,  # (S, N) output
     As,  # (S,) per-token activation scales
-    Bs,  # (num_experts, 1, 1) per-tensor weight scales
+    Bs,  # (num_experts, 1, 1) per-tensor weight scales (fp32 or uint8/UE8M0)
     ExpertIds,  # (S,) — which expert each batch element routes to
     # Shape
     S,
@@ -214,7 +216,7 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
     a_ptrs = A + tl.arange(0, BLOCK_SIZE_M)[:, None] * 0 + offs_k[None, :] * stride_ak
     b_ptrs = B + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
-    b_s = tl.load(Bs)
+    b_s = decode_ue8m0_scale(tl.load(Bs))
     a_s = tl.load(As + batch_id * stride_as_m)
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
@@ -237,7 +239,10 @@ def w8a8_tensor_dynamic_fp8_matmul_batched_kernel(
     # single accumulator + single expert weight tile; prunes dot/dot_scaled/scalar configs
     # whose per-thread register footprint spills past the large-GRF recompile
     prune_configs_by={
-        "early_config_prune": grf_config_pruner(n_accumulators=1, n_weight_tiles=1)
+        "early_config_prune": chain_config_pruners(
+            grf_config_pruner(n_accumulators=1, n_weight_tiles=1),
+            tile_config_pruner(),
+        )
     },
 )
 @triton.jit
@@ -553,6 +558,8 @@ def _mxfp_dynamic_matmul_batched(
     assert K % MX_SCALE_GROUP_K == 0, (
         f"K (={K}) must be a multiple of {MX_SCALE_GROUP_K}"
     )
+    # No N mask in the kernel: tile_config_pruner keeps only BLOCK_SIZE_N dividing N.
+    assert N % 32 == 0, f"N (={N}) must be a multiple of 32, the smallest BLOCK_SIZE_N"
     assert Bs.shape == (num_experts, N, K // MX_SCALE_GROUP_K), (
         f"Bs shape {tuple(Bs.shape)} != ({num_experts}, {N}, {K // MX_SCALE_GROUP_K})"
     )

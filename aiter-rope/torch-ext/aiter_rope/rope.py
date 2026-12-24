@@ -27,6 +27,7 @@ from ._kernels.rope import (
     _get_neox_rotated_x,
     _get_gptj_rotated_x,
 )
+from ._device import on_input_device
 from .utils.logger import AiterTritonLogger
 
 __all__ = [
@@ -45,6 +46,7 @@ class RotateStyle(IntEnum):
 
 
 # TODO: For now BLOCK_D is assumed to be power of 2. Expand to handle other value of D.
+@on_input_device
 def _rope_fwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -152,6 +154,7 @@ def rope_fwd_inplace(
     return out
 
 
+@on_input_device
 def _rope_bwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -235,6 +238,7 @@ def rope_bwd(
     return out
 
 
+@on_input_device
 def _rope_thd_fwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -348,6 +352,7 @@ def rope_thd_fwd_inplace(
     return out
 
 
+@on_input_device
 def _rope_thd_bwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -436,6 +441,7 @@ def rope_thd_bwd(
 
 
 # TODO: For now BLOCK_D is assumed to be power of 2. Expand to handle other value of D.
+@on_input_device
 def _rope_cached_fwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -681,6 +687,7 @@ def rope_cached_positions_offsets_fwd_inplace(
     return out
 
 
+@on_input_device
 def _rope_cached_bwd(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -839,6 +846,7 @@ def rope_cached_positions_offsets_bwd(
     return out
 
 
+@on_input_device
 def _rope_cached_thd_2c_fwd(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -1155,6 +1163,7 @@ def rope_cached_thd_positions_offsets_2c_fwd_inplace(
     return out_x, out_y
 
 
+@on_input_device
 def _rope_cached_thd_positions_offsets_2c_bwd(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -1404,6 +1413,7 @@ def rope_cached_thd_positions_offsets_2c_bwd(
     return out_x, out_y
 
 
+@on_input_device
 def _rope_fwd_2d(
     x: torch.Tensor,
     out: torch.Tensor,
@@ -1512,6 +1522,7 @@ def rope_fwd_2d_inplace(
     return out
 
 
+@on_input_device
 def rope_fwd_3d(
     x,
     grid_sizes: tl.constexpr,
@@ -1691,6 +1702,40 @@ class RoPECached(autograd.Function):
             None,
             None,
         )
+
+
+_NEOX_KWARGS = dict(rotate_style=int(RotateStyle.NEOX), reuse_freqs_front_part=True, nope_first=False)
+
+
+class RoPECachedPositions(autograd.Function):
+    """NEOX RoPE on a `(seq, batch, heads, head_dim)` tensor with cached cos / sin and optional `positions`.
+
+    The rotation is linear in `x`, so its gradient is the inverse rotation of the output gradient. Gradients
+    w.r.t. `cos` / `sin` are not computed: they come from the rotary embedding, which has no trainable
+    parameters, so we error out instead of silently dropping them if they are ever needed.
+    """
+
+    @staticmethod
+    def forward(ctx, x, cos, sin, positions):
+        ctx.save_for_backward(cos, sin, positions)
+        if positions is None:
+            return rope_cached_fwd(x, cos, sin, **_NEOX_KWARGS)
+        return rope_cached_positions_fwd(x, cos, sin, positions, **_NEOX_KWARGS)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
+            raise RuntimeError(
+                "aiter-rope does not compute gradients w.r.t. `cos` / `sin`. Detach them, or use the "
+                "PyTorch implementation of the rotary embedding."
+            )
+        cos, sin, positions = ctx.saved_tensors
+        grad_out = grad_out.contiguous()
+        if positions is None:
+            grad_x = rope_cached_bwd(grad_out, cos, sin, **_NEOX_KWARGS)
+        else:
+            grad_x = rope_cached_positions_bwd(grad_out, cos, sin, positions, **_NEOX_KWARGS)
+        return grad_x, None, None, None
 
 
 class RoPE2D(autograd.Function):

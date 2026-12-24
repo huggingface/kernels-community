@@ -9,7 +9,7 @@ changes.
 """
 
 from . import layers
-from .layers import _apply_rotary
+from .layers import _apply_rotary_transformers
 from .rope import (
     RotateStyle,
     rope_cached_fwd,
@@ -30,16 +30,17 @@ def apply_rotary_transformers(q, k, cos, sin, unsqueeze_dim=1):
     transformers' ``_KERNEL_MAPPING["rotary_pos_emb"]``.
 
     Args:
-        q, k: ``(batch, heads, seq, head_dim)``.
+        q, k: ``(batch, heads, seq, head_dim)``, or ``(batch, seq, heads, head_dim)`` with ``unsqueeze_dim=2``.
         cos, sin: ``(batch, seq, head_dim)`` or ``(batch, seq, head_dim // 2)`` — pre-``unsqueeze``
-            form. Rows may hold different positions (e.g. left padding).
-        unsqueeze_dim: accepted for API parity; the kernel reads positions from
-            the already-computed ``cos`` / ``sin``.
+            form. Rows may hold different positions (e.g. left padding). ``(seq, head_dim)`` without a
+            batch dimension is also accepted, with ``unsqueeze_dim=0``.
+        unsqueeze_dim: the dimension ``cos`` / ``sin`` are unsqueezed along to broadcast against ``q`` / ``k``,
+            as in transformers' ``apply_rotary_pos_emb``.
 
     Returns:
         ``(q_embed, k_embed)`` in the same shape as ``q``, ``k``.
     """
-    return _apply_rotary(q, k, cos, sin)
+    return _apply_rotary_transformers(q, k, cos, sin, unsqueeze_dim)
 
 
 # Add torch compile support for functions

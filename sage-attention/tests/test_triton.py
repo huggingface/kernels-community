@@ -10,7 +10,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-sage_attention = kernels.get_kernel("kernels-community/sage-attention", version=3)
+sage_attention = kernels.get_kernel("SageAttention/sage-attention", version=3)
 
 cuda_available = torch.cuda.is_available()
 

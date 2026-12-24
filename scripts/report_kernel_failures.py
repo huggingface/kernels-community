@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from urllib import error, request
@@ -19,6 +20,10 @@ def parse_args() -> argparse.Namespace:
         default=os.getenv("SLACK_WEBHOOK_URL"),
         help="Slack incoming webhook URL. If not set and checks fail, no notification is sent.",
     )
+    parser.add_argument(
+        "--results-json",
+        help="Write per-kernel check results to this file (read by kernel_status_snapshot.py).",
+    )
     return parser.parse_args()
 
 
@@ -31,7 +36,7 @@ def _github_run_url() -> Optional[str]:
     return action_url
 
 
-def _format_failure_message(failures: list[str]) -> str:
+def _format_failure_message(failures: dict[str, str]) -> str:
     failures_list = sorted(failures)
     kernels_failed = "\n".join(f"• `{run_kernels_checks.ORG}/{name}`" for name in failures_list)
     heading = f"❌ Nightly kernels check failed for {len(failures_list)} kernel(s)."
@@ -50,6 +55,16 @@ def _post_to_slack(webhook_url: str, message: str) -> None:
         response.read()
 
 
+def _write_results(path: str, directories: list[str], failures: dict[str, str]) -> None:
+    checked_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    results = {
+        name: {"result": failures.get(name, "pass"), "checked_at": checked_at}
+        for name in directories
+    }
+    with open(path, "w") as f:
+        json.dump(results, f, indent=2)
+
+
 def main() -> int:
     args = parse_args()
 
@@ -57,6 +72,9 @@ def main() -> int:
         format="%(levelname)s: %(message)s",
         level=logging.DEBUG if args.verbose else logging.INFO,
     )
+    # One line per file request otherwise, which floods the job log.
+    for name in ("httpx", "httpcore", "httpx2", "httpcore2"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
     root_path = Path(args.root).resolve()
     logging.debug(f"Using root path {root_path}")
@@ -74,6 +92,8 @@ def main() -> int:
     logging.info(f"🧪 Checking {len(directories)} kernel directories: {directories=}.")
 
     failures = run_kernels_checks.run_kernels_checks(directories, args.dry_run, args.clear_cache)
+    if args.results_json and not args.dry_run:
+        _write_results(args.results_json, directories, failures)
     if not failures:
         logging.info("✅ All kernels checks completed successfully.")
         return 0

@@ -47,6 +47,11 @@ on:
         required: false
         type: string
         default: ""
+      torch:
+        description: "Only build variants for this Torch version (e.g. 2.16)"
+        required: false
+        type: string
+        default: ""
       head_sha:
         description: "PR head SHA for posting commit statuses (empty = no status)"
         required: false
@@ -57,7 +62,11 @@ on:
         required: false
         type: string
         default: ""
-
+      requested_by:
+        description: "GitHub login that requested the build (recorded in the kernel-status dataset)"
+        required: false
+        type: string
+        default: ""
 
 # These build workflows are reachable only via workflow_dispatch, so `github.head_ref`
 # is always empty and the group used to collapse to `github.run_id` -- unique per run,
@@ -81,7 +90,8 @@ jobs:
       statuses: write
     runs-on: ubuntu-latest
     outputs:
-      skip: ${{ steps.validate.outputs.skip }}
+      skip: ${{ steps.matrix.outputs.empty || steps.validate.outputs.skip }}
+      empty: ${{ steps.matrix.outputs.empty }}
       kernel: ${{ steps.validate.outputs.kernel }}
       config: ${{ steps.validate.outputs.config }}
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -184,14 +194,31 @@ jobs:
             exit 1
           fi
 
+      # Experimental: pr builds are incremental when the kernel's kernel-builder pin supports it.
+      - name: Check incremental build support
+        if: steps.validate.outputs.skip == 'false' && inputs.mode == 'pr' && inputs.torch == ''
+        id: incremental
+        env:
+          KERNEL: ${{ steps.validate.outputs.kernel }}
+        run: |
+          if (cd "$KERNEL" && nix eval .#incremental --apply 'x: true' --system x86_64-linux) > /dev/null 2>&1; then
+            KERNEL_BUILDER=$(cd "$KERNEL" && nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.kernel-builder.outPath')
+            echo "kernel-builder=$KERNEL_BUILDER" >> "$GITHUB_OUTPUT"
+            echo "Building incrementally (experimental) for cpu/cuda/rocm/xpu." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       # PR mode uses backendCi (lighter, faster); release uses backendBundle (all variants).
+      # The matrix marks incremental entries and sizes their max_jobs/cores.
       - name: Generate build matrix
         if: steps.validate.outputs.skip == 'false'
         id: matrix
         env:
           KERNEL: ${{ steps.validate.outputs.kernel }}
+          BUILD_TOML: ${{ steps.validate.outputs.config }}/build.toml
+          KERNEL_BUILDER: ${{ steps.incremental.outputs.kernel-builder }}
           MODE: ${{ inputs.mode }}
           BACKENDS_FILTER: ${{ inputs.backends }}
+          TORCH: ${{ inputs.torch }}
         run: |
           if [ "$MODE" = "pr" ]; then
             NIX_TARGET="backendCi"
@@ -200,6 +227,21 @@ jobs:
           fi
           X86_BACKENDS=$(cd "$KERNEL" && nix eval .#${NIX_TARGET} --apply builtins.attrNames --json --system x86_64-linux)
           ARM_BACKENDS=$(cd "$KERNEL" && nix eval .#${NIX_TARGET} --apply builtins.attrNames --json --system aarch64-linux)
+          if [ -n "$TORCH" ]; then
+            [[ "$TORCH" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Invalid torch input: $TORCH"; exit 1; }
+            torch_backends() {
+              (cd "$KERNEL" && nix eval --json ".#lib.$1.filterBundle" --apply "f: builtins.filter
+                (b: (f (c: c.torchVersion == \"$TORCH\" && c.backend == b)).drvPath != (f (_: false)).drvPath)
+                (builtins.fromJSON ''$2'')")
+            }
+            X86_BACKENDS=$(torch_backends x86_64-linux "$X86_BACKENDS")
+            ARM_BACKENDS=$(torch_backends aarch64-linux "$ARM_BACKENDS")
+            if [ "$X86_BACKENDS$ARM_BACKENDS" = "[][]" ]; then
+              echo "Nothing to build for Torch $TORCH." >> "$GITHUB_STEP_SUMMARY"
+              echo "empty=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
           MATRIX=$(python3 .github/workflows/generate-build-matrix.py "$X86_BACKENDS" "$ARM_BACKENDS")
           echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
           TPU_KERNEL=$(python3 -c 'import json, sys; print(str("tpu" in json.loads(sys.argv[1])).lower())' "$X86_BACKENDS")
@@ -217,13 +259,17 @@ jobs:
       matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
     runs-on:
       group: ${{ matrix.runner }}
-    # PR builds get 10h; release builds get 20h (more variants to compile).
-    timeout-minutes: ${{ inputs.mode == 'pr' && 600 || 1200 }}
-    # id-token: write is needed for cosign.
+    # PR builds get 10h; release builds get 40h (more variants to compile).
+    # The 40h release timeout is needed for XPU flash-attn2 and is a temporary
+    # workaround until we have a better solution.
+    timeout-minutes: ${{ inputs.mode == 'pr' && 600 || 2400 }}
+    # id-token: write is needed for Sigstore signing.
     permissions:
       contents: read
       statuses: write
       id-token: write
+    env:
+      INCREMENTAL: ${{ matrix.incremental == true }}
     steps:
       # When building for a PR, check out the PR head; otherwise use default branch.
       - name: Checkout PR branch
@@ -238,65 +284,53 @@ jobs:
 
       # Nix toolchain + binary cache setup (uses matrix-specific concurrency limits).
       - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        if: env.INCREMENTAL != 'true'
         with:
           extra-conf: |
             max-jobs = ${{ matrix.max_jobs }}
             cores = ${{ matrix.cores }}
             sandbox-fallback = false
+      # Incremental builds need Nix >= 2.36 for client and daemon, which Determinate Nix does not ship yet.
+      - uses: NixOS/nix-installer-action@525a109640dd0e2661aece85cabc342927c86c4e # v1.1.0
+        if: env.INCREMENTAL == 'true'
+        with:
+          installer-version: 2.36.0
+          extra-conf: |
+            experimental-features = nix-command flakes ca-derivations dynamic-derivations recursive-nix
+            max-jobs = ${{ matrix.max_jobs }}
+            cores = ${{ matrix.cores }}
+            sandbox-fallback = false
       - name: Nix info
+        if: env.INCREMENTAL != 'true'
         run: nix-shell -p nix-info --run "nix-info -m"
+      - name: Nix info (incremental)
+        if: env.INCREMENTAL == 'true'
+        run: |
+          nix --version | grep -F "nix (Nix) 2.36."
+          nix config show experimental-features
       - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        if: env.INCREMENTAL != 'true'
         with:
           name: huggingface
         env:
           USER: runner
-
-      - name: Install TPU prefetch tools
-        if: matrix.backend == 'tpu'
-        run: echo "$(nix build nixpkgs#jq --no-link --print-out-paths)/bin" >> "$GITHUB_PATH"
-
-      # Match the Windows workflow: use the kernel's pinned builder helpers.
-      - name: Kernel extract required builder version
-        if: matrix.backend == 'tpu'
-        id: extract-builder-version
-        env:
-          KERNEL: ${{ needs.setup.outputs.kernel }}
-        run: |
-          REVISION=$(jq -er '.nodes["kernel-builder"].locked.rev' "$KERNEL/flake.lock")
-          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout kernels
-        if: matrix.backend == 'tpu'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Push incremental compilation units so later builds can reuse them.
+      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        if: env.INCREMENTAL == 'true'
         with:
-          repository: huggingface/kernels
-          ref: ${{ steps.extract-builder-version.outputs.revision }}
-          path: kernels
-
-      - name: Resolve TPU wheel versions
-        if: matrix.backend == 'tpu'
+          name: huggingface
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
         env:
-          KERNEL: ${{ needs.setup.outputs.kernel }}
-        run: |
-          # requireFile names include the versions and ABI expected by this lockfile.
-          # Newer Nix wraps the output as {"derivations": {...}, "version": N};
-          # older versions emit the derivations as the top-level object.
-          cd "$KERNEL"
-          nix derivation show --recursive .#redistributable.torch-tpu | jq -er '
-            [(.derivations // .)[] | .env.name // "" |
-              capture("^(?<package>torch_tpu|libtpu)-(?<version>[A-Za-z0-9.]+)-(?<abi>cp[0-9]+)-\\k<abi>-manylinux_2_31_x86_64[.]whl$")]
-            | unique
-            | .[] | [.package, .version, .abi] | @tsv
-          ' > "$RUNNER_TEMP/tpu-wheels.tsv"
+          USER: runner
 
-      - name: Prefetch gated TPU wheels
-        if: matrix.backend == 'tpu'
-        env:
-          GCLOUD_ACCESS_TOKEN: ${{ secrets.GCLOUD_ACCESS_TOKEN }}
+      # Get the store paths for kernel-builder and kernel-tool. If the build takes longer
+      # than 24h, GITHUB_TOKEN is invalidated and using `github:huggingface/kernels#kernel-builder`
+      # will fail.
+      - name: Fetch kernel-builder
+        if: inputs.mode != 'pr'
         run: |
-          while IFS=$'\t' read -r package version abi; do
-            bash kernels/nix-builder/scripts/helpers/prefetch-tpu-wheel.sh "$package" "$version" "$abi"
-          done < "$RUNNER_TEMP/tpu-wheels.tsv"
+          echo "KERNEL_BUILDER=$(nix build -L --no-link --print-out-paths github:huggingface/kernels#kernel-builder)/bin/kernel-builder" >> "$GITHUB_ENV"
+          echo "KERNEL_TOOL=$(nix build -L --no-link --print-out-paths github:huggingface/kernels#kernel-tool)/bin/kernel-tool" >> "$GITHUB_ENV"
 
       # PR mode builds backendCi (single representative variant);
       # release mode builds backendBundle (full set of variants).
@@ -305,13 +339,23 @@ jobs:
           KERNEL: ${{ needs.setup.outputs.kernel }}
           MODE: ${{ inputs.mode }}
           BACKEND: ${{ matrix.backend }}
+          ARCH: ${{ matrix.arch }}
+          TORCH: ${{ inputs.torch }}
         run: |
+          PREFIX=""
+          if [ "$INCREMENTAL" = "true" ]; then
+            PREFIX="incremental."
+          fi
           if [ "$BACKEND" = "tpu" ]; then
             ( cd "$KERNEL" && nix build -L .#redistributable.torch-tpu && ls -l result/ )
+          elif [ -n "$TORCH" ]; then
+            DRV=$(cd "$KERNEL" && nix eval --raw ".#lib.$ARCH.filterBundle" \
+              --apply "f: (f (c: c.torchVersion == \"$TORCH\" && c.backend == \"$BACKEND\")).drvPath")
+            ( cd "$KERNEL" && nix build -L "$DRV^*" && ls -l result/ )
           elif [ "$MODE" = "pr" ]; then
-            ( cd "$KERNEL" && nix build -L ".#backendCi.$BACKEND" && ls -l result/ )
+            ( cd "$KERNEL" && nix build -L ".#${PREFIX}backendCi.$BACKEND" && ls -l result/ )
           else
-            ( cd "$KERNEL" && nix build -L ".#backendBundle.$BACKEND" && ls -l result/ )
+            ( cd "$KERNEL" && nix build -L ".#${PREFIX}backendBundle.$BACKEND" && ls -l result/ )
           fi
           ( cd "$KERNEL" && cp -rL result build && rm result && chmod -R u+w build )
 
@@ -322,27 +366,34 @@ jobs:
           KERNEL: ${{ needs.setup.outputs.kernel }}
         run: |
           if [ -f "$KERNEL/CARD.md" ]; then
-            nix run -L github:huggingface/kernels#kernel-builder -- fill-card "$KERNEL" "$KERNEL/build/CARD.md"
+            "$KERNEL_TOOL" fill-card "$KERNEL" "$KERNEL/build/CARD.md"
           fi
 
-      # cosign-installer >= v4.1.1 requires envsubst (gettext), which is not
-      # preinstalled on the custom runner images.
-      - name: Add envsubst to PATH
+      - name: Set up Python for signing
         if: inputs.mode != 'pr'
-        run: echo "$(nix build nixpkgs#gettext --no-link --print-out-paths)/bin" >> "$GITHUB_PATH"
-
-      - name: Install Cosign
-        if: inputs.mode != 'pr'
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
 
       # Sign metadata.json for each built variant.
       - name: Sign kernel metadata
         if: inputs.mode != 'pr'
+        uses: sigstore/gh-action-sigstore-python@790bc6befb9d733738f18d8f895854b453640ec9 # v3.5.0
+        with:
+          inputs: ${{ needs.setup.outputs.kernel }}/build/*/metadata.json
+          # Not a release event; never attach to releases.
+          release-signing-artifacts: false
+
+      # The action writes `<file>.sigstore.json`, but kernels expects the bundle
+      # at `metadata.json.sigstore` (and excludes only that name from the digest).
+      - name: Rename signature bundles
+        if: inputs.mode != 'pr'
+        env:
+          KERNEL: ${{ needs.setup.outputs.kernel }}
         run: |
-          KERNEL="${{ needs.setup.outputs.kernel }}"
-          while IFS= read -r metadata_file; do
-            cosign sign-blob "$metadata_file" --bundle "${metadata_file}.sigstore" --yes
-          done < <(find "$KERNEL/build" -mindepth 2 -maxdepth 2 -name "metadata.json")
+          for bundle in "$KERNEL"/build/*/metadata.json.sigstore.json; do
+            mv "$bundle" "${bundle%.json}"
+          done
 
       # Upload built artifacts to both model and kernel Hub repos.
       - name: Upload kernel to Hub
@@ -359,7 +410,7 @@ jobs:
           fi
           TARGET_FLAG=$(python3 .github/scripts/hub_pr_upload_args.py upload-args "$KERNEL" "$REPO_PREFIX")
           cd "$KERNEL"
-          nix run -L github:huggingface/kernels#kernel-builder -- upload \
+          "$KERNEL_BUILDER" upload \
             --repo-type kernel $TARGET_FLAG $BRANCH_FLAG \
             --output-json "$RUNNER_TEMP/upload.json"
 
@@ -382,7 +433,7 @@ jobs:
             VERSION=$(grep -E '^\s*version\s*=\s*1\s*$' "$BUILD_TOML" || true)
             BRANCH=$(grep -E '^\s*branch\s*=' "$BUILD_TOML" || true)
             if [ -n "$VERSION" ] && [ -z "$BRANCH" ]; then
-              nix run -L github:huggingface/kernels#kernel-builder -- upload \
+              "$KERNEL_BUILDER" upload \
                 --repo-type kernel $TARGET_FLAG --branch main \
                 --output-json "$RUNNER_TEMP/upload-main.json"
             fi
@@ -509,10 +560,336 @@ jobs:
           CI_TEST_PATH="${{ needs.build-ci-test.outputs.ci-test-path }}"
           "$CI_TEST_PATH/bin/ci-test"
 
+  # ROCm tests have their own plan/build/test jobs, like the Stable-ABI tests
+  # below, so their failures cannot prevent the normal builds or CUDA tests.
+  plan-rocm-test:
+    permissions:
+      contents: read
+    needs: setup
+    if: needs.setup.outputs.skip == 'false' && needs.setup.outputs.tpu-kernel != 'true' && (inputs.mode == 'pr' || inputs.mode == 'stage')
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.rocm.outputs.enabled }}
+      attr: ${{ steps.rocm.outputs.attr }}
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
+
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        with:
+          extra-conf: |
+            max-jobs = 2
+            cores = 4
+            sandbox-fallback = false
+      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        with:
+          name: huggingface
+        env:
+          USER: runner
+
+      - name: Plan ROCm test
+        id: rocm
+        env:
+          KERNEL: ${{ needs.setup.outputs.kernel }}
+          BACKENDS_FILTER: ${{ inputs.backends }}
+        run: |
+          python3 .github/scripts/rocm_ci.py plan "$KERNEL" --backends "$BACKENDS_FILTER"
+
+  # Build the planned ROCm ci-test and export its Nix closure for the AMD runner.
+  build-rocm-ci-test:
+    permissions:
+      contents: read
+    needs: [setup, plan-rocm-test]
+    if: needs.plan-rocm-test.outputs.enabled == 'true'
+    runs-on:
+      group: aws-highmemory-32-plus-nix
+    timeout-minutes: 600 # 10h
+    outputs:
+      ci-test-path: ${{ steps.export-closure.outputs.ci-test-path }}
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
+
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        with:
+          extra-conf: |
+            max-jobs = 2
+            cores = 12
+            sandbox-fallback = false
+      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        with:
+          name: huggingface
+        env:
+          USER: runner
+
+      - name: Build ROCm ci-test
+        id: export-closure
+        env:
+          KERNEL: ${{ needs.setup.outputs.kernel }}
+          ATTR: ${{ needs.plan-rocm-test.outputs.attr }}
+        run: |
+          CI_TEST_PATH=$(cd "$KERNEL" && nix build -L --no-link --print-out-paths ".#$ATTR")
+          echo "ci-test-path=$CI_TEST_PATH" >> "$GITHUB_OUTPUT"
+          nix-store --export $(nix-store -qR "$CI_TEST_PATH") | nix run nixpkgs#zstd -- -T0 > rocm-ci-test-closure.nar.zst
+
+      - name: Upload ROCm ci-test closure
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rocm-ci-test-closure
+          path: rocm-ci-test-closure.nar.zst
+          if-no-files-found: error
+          retention-days: 1
+
+  # Run the ROCm ci-test on the AMD MI300 runners used by the Transformers AMD
+  # CI (huggingface/hf-workflows transformers_amd_ci_*.yaml). They are ARC
+  # scale-set pods, so the job runs in a container with the ROCm device nodes
+  # passed through; the env file pins the pod's GPU via ROCR/HIP_VISIBLE_DEVICES.
+  # ROCm userspace comes from the Nix closure, only the host amdgpu driver is used.
+  test-kernel-rocm:
+    permissions: {}
+    needs: [setup, plan-rocm-test, build-rocm-ci-test]
+    if: needs.plan-rocm-test.outputs.enabled == 'true'
+    runs-on:
+      group: hfc-amd-mi300-1gpu
+    container:
+      image: ubuntu:24.04
+      options: >-
+        --device /dev/kfd
+        --device /dev/dri
+        --shm-size "16gb"
+        --ipc host
+        --env-file /etc/podinfo/gha-gpu-isolation-settings
+    timeout-minutes: 120
+    steps:
+      # The Nix installer and cachix need these; the base image is minimal.
+      # Triton needs a C compiler to build its launcher at test time.
+      - name: Install base packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl xz-utils sudo gcc libc6-dev
+
+      # Containers have no systemd, so install Nix without an init system.
+      # The action's cached nix-installer is saved by non-root runners (uid
+      # 1001); restore it as root-owned so the action can run it as root here.
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        env:
+          TAR_OPTIONS: --no-same-owner
+        with:
+          planner: linux
+          init: none
+          extra-conf: |
+            max-jobs = 2
+            cores = 12
+            sandbox = false
+      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        with:
+          name: huggingface
+        env:
+          USER: root
+
+      - name: Show ROCm devices
+        run: |
+          echo "ROCR: ${ROCR_VISIBLE_DEVICES:-<unset>}"
+          echo "HIP:  ${HIP_VISIBLE_DEVICES:-<unset>}"
+          ls -l /dev/kfd /dev/dri
+
+      - name: Download ROCm ci-test closure
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rocm-ci-test-closure
+
+      - name: Import ROCm ci-test closure
+        run: |
+          nix run nixpkgs#zstd -- -d rocm-ci-test-closure.nar.zst -c | nix-store --import
+
+      - name: Run ROCm GPU tests
+        env:
+          CI_TEST_PATH: ${{ needs.build-rocm-ci-test.outputs.ci-test-path }}
+        run: |
+          "$CI_TEST_PATH/bin/ci-test"
+
+  # Stable-ABI planning and builds have their own jobs so their failures cannot
+  # prevent the normal build matrix or current-Torch tests from running.
+  plan-minimum-torch-test-stable-abi:
+    permissions:
+      contents: read
+    needs: setup
+    if: needs.setup.outputs.skip == 'false' && needs.setup.outputs.tpu-kernel != 'true' && inputs.skip_build != true && (inputs.mode == 'pr' || inputs.mode == 'stage')
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.minimum-torch.outputs.enabled }}
+      torch: ${{ steps.minimum-torch.outputs.torch }}
+      python: ${{ steps.minimum-torch.outputs.python }}
+      index: ${{ steps.minimum-torch.outputs.index }}
+      variant: ${{ steps.minimum-torch.outputs.variant }}
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
+
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        with:
+          extra-conf: |
+            max-jobs = 2
+            cores = 4
+            sandbox-fallback = false
+      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        with:
+          name: huggingface
+        env:
+          USER: runner
+
+      - name: Plan minimum-Torch tests for Stable ABI
+        id: minimum-torch
+        env:
+          KERNEL: ${{ needs.setup.outputs.kernel }}
+          BACKENDS_FILTER: ${{ inputs.backends }}
+        run: |
+          python3 .github/scripts/stable_abi_ci.py plan "$KERNEL" --backends "$BACKENDS_FILTER"
+
+  build-minimum-torch-test:
+    permissions:
+      contents: read
+    needs: [setup, plan-minimum-torch-test-stable-abi]
+    if: needs.plan-minimum-torch-test-stable-abi.outputs.enabled == 'true'
+    runs-on:
+      group: aws-highmemory-32-plus-nix
+    timeout-minutes: 600 # 10h
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
+
+      - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
+        with:
+          extra-conf: |
+            max-jobs = 2
+            cores = 12
+            sandbox-fallback = false
+      - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71 # v17
+        with:
+          name: huggingface
+        env:
+          USER: runner
+
+      # This current-built redistributable can load against the minimum Torch
+      # wheel without library paths pointing back into the Nix build environment.
+      - name: Build redistributable kernel for minimum-Torch testing
+        env:
+          KERNEL: ${{ needs.setup.outputs.kernel }}
+          VARIANT: ${{ needs.plan-minimum-torch-test-stable-abi.outputs.variant }}
+        run: |
+          KERNEL_BUILD_PATH=$(cd "$KERNEL" && nix build -L --no-link --print-out-paths ".#redistributable.$VARIANT")
+          tar -chf minimum-torch-kernel.tar -C "$KERNEL_BUILD_PATH" .
+
+      - name: Upload minimum-Torch test artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: minimum-torch-kernel
+          path: minimum-torch-kernel.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # Run the Stable-ABI branch independently of the normal builds and tests.
+  test-kernel-minimum-torch:
+    permissions:
+      contents: read
+    needs: [setup, plan-minimum-torch-test-stable-abi, build-minimum-torch-test]
+    if: needs.plan-minimum-torch-test-stable-abi.outputs.enabled == 'true'
+    runs-on:
+      group: aws-g6-12xlarge-plus
+    timeout-minutes: 30
+    steps:
+      - name: Checkout tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/head', inputs.pr_number) || github.ref }}
+
+      # Match the loader source used by the kernel's Nix ci-test environment.
+      - name: Resolve pinned kernels revision
+        id: kernels-revision
+        env:
+          KERNEL: ${{ needs.setup.outputs.kernel }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          lock = json.loads((Path(os.environ["KERNEL"]) / "flake.lock").read_text())
+          revision = lock["nodes"]["kernel-builder"]["locked"]["rev"]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"revision={revision}\n")
+          PY
+
+      - name: Checkout pinned kernels source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: huggingface/kernels
+          ref: ${{ steps.kernels-revision.outputs.revision }}
+          path: kernels-source
+
+      - name: Download minimum-Torch test artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: minimum-torch-kernel
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+
+      # kernels includes Rust bindings; use the toolchain from its upstream CI.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+
+      - name: Install minimum Torch and test dependencies
+        env:
+          TORCH_VERSION: ${{ needs.plan-minimum-torch-test-stable-abi.outputs.torch }}
+          TORCH_INDEX: ${{ needs.plan-minimum-torch-test-stable-abi.outputs.index }}
+          PYTHON_VERSION: ${{ needs.plan-minimum-torch-test-stable-abi.outputs.python }}
+        run: |
+          # Use a uv-managed Python: the runner's system Python has no headers, and
+          # Triton needs Python.h to compile its launcher at test time.
+          uv venv --managed-python --python "$PYTHON_VERSION" "$RUNNER_TEMP/minimum-torch-venv"
+          echo "torch==$TORCH_VERSION" > "$RUNNER_TEMP/torch-constraint.txt"
+          uv pip install --python "$RUNNER_TEMP/minimum-torch-venv/bin/python" \
+            --index-url "$TORCH_INDEX" "torch==$TORCH_VERSION"
+          uv pip install --python "$RUNNER_TEMP/minimum-torch-venv/bin/python" \
+            --constraint "$RUNNER_TEMP/torch-constraint.txt" \
+            --requirement .github/scripts/stable-abi-requirements.txt \
+            ./kernels-source/kernels
+
+      - name: Run minimum-Torch tests
+        env:
+          KERNEL: ${{ needs.setup.outputs.kernel }}
+          TORCH_VERSION: ${{ needs.plan-minimum-torch-test-stable-abi.outputs.torch }}
+        run: |
+          mkdir "$RUNNER_TEMP/minimum-torch-build"
+          tar -xf minimum-torch-kernel.tar -C "$RUNNER_TEMP/minimum-torch-build"
+          unset PYTHONPATH LD_LIBRARY_PATH
+          "$RUNNER_TEMP/minimum-torch-venv/bin/python" .github/scripts/stable_abi_ci.py test \
+            "$KERNEL" "$RUNNER_TEMP/minimum-torch-build" \
+            --torch "$TORCH_VERSION"
+
   # Report the final build/test outcome as a commit status on the PR head SHA.
   report-status:
     if: always() && inputs.head_sha != ''
-    needs: [build-kernel, test-kernel-gpu]
+    needs:
+      - setup
+      - build-kernel
+      - build-ci-test
+      - test-kernel-gpu
+      - plan-minimum-torch-test-stable-abi
+      - build-minimum-torch-test
+      - test-kernel-minimum-torch
+      - plan-rocm-test
+      - build-rocm-ci-test
+      - test-kernel-rocm
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -531,17 +908,19 @@ jobs:
           STATUS_CONTEXT: ${{ github.workflow }} / ${{ inputs.kernel_name }}
         run: |
           BUILD="${{ needs.build-kernel.result }}"
-          TEST="${{ needs.test-kernel-gpu.result }}"
 
-          if [ "$BUILD" = "success" ] && { [ "$TEST" = "success" ] || [ "$TEST" = "skipped" ]; }; then
+          if [ "${{ contains(needs.*.result, 'failure') }}" = "true" ]; then
+            STATE="failure"
+            DESC="Build or tests failed"
+          elif [ "${{ needs.setup.outputs.empty }}" = "true" ]; then
+            STATE="success"
+            DESC="Nothing to build"
+          elif [ "$BUILD" = "success" ] && [ "${{ contains(needs.*.result, 'cancelled') }}" != "true" ]; then
             STATE="success"
             DESC="Build passed"
-          elif [ "$BUILD" = "failure" ] || [ "$TEST" = "failure" ]; then
-            STATE="failure"
-            DESC="Build failed (build: ${BUILD}, test: ${TEST})"
           else
             STATE="error"
-            DESC="Build did not complete (build: ${BUILD}, test: ${TEST})"
+            DESC="Build or tests did not complete"
           fi
 
           gh api "repos/$REPO/statuses/$HEAD_SHA" \
@@ -574,3 +953,67 @@ jobs:
           BODY=$(gh api "repos/$GITHUB_REPOSITORY/issues/comments/$BOT_COMMENT_ID" --jq .body)
           BODY=$(python3 .github/scripts/format_hub_upload_comment.py --base "$BODY" "$KERNEL" "$REPO_PREFIX" hub-uploads)
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$BOT_COMMENT_ID" -f body="$BODY"
+
+  # Record this run in the kernel-status dataset (`kernels-community/kernel-status`).
+  # PR code never runs here: the PR head is fetched as data (build.toml,
+  # flake.lock), never executed, because this job holds a Hub write token.
+  emit-status-event:
+    if: always() && inputs.skip_build != true && needs.setup.outputs.skip != 'true'
+    needs:
+      [setup, build-kernel, build-ci-test, test-kernel-gpu, test-kernel-rocm]
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Fetch PR head as data
+        id: data-ref
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          case "$PR_NUMBER" in
+            '') echo "ref=HEAD" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            *[!0-9]*) echo "Invalid pr_number input: must be numeric"; exit 1 ;;
+          esac
+          # Prefer the dispatched head SHA, the PR ref may have moved during the build.
+          case "$HEAD_SHA" in
+            '') git fetch --depth=1 origin "refs/pull/$PR_NUMBER/head" ;;
+            *[!0-9a-f]*) echo "Invalid head_sha input: must be a hex SHA"; exit 1 ;;
+            *) git fetch --depth=1 origin "$HEAD_SHA" ;;
+          esac
+          echo "ref=FETCH_HEAD" >> "$GITHUB_OUTPUT"
+
+      - name: Download Hub upload summaries
+        if: inputs.mode != 'pr' && inputs.upload != false
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: hub-upload-*
+          path: hub-uploads
+
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+
+      - name: Emit build event
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          KERNEL: ${{ inputs.kernel_name }}
+          MODE: ${{ inputs.mode }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          DISPATCH_KEY: ${{ inputs.dispatch_key }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          REPO_PREFIX: ${{ inputs.repo_prefix }}
+          UPLOAD: ${{ inputs.upload }}
+          REQUESTED_BY: ${{ inputs.requested_by }}
+          DATA_REF: ${{ steps.data-ref.outputs.ref }}
+        run: |
+          uv run --no-project --python 3.11 --with 'huggingface_hub>=0.34,<2' \
+            .github/scripts/emit_build_event.py linux --uploads hub-uploads

@@ -32,6 +32,7 @@ from .utils import (
     get_mxfp_autotuning_configs,
     smem_config_pruner,
     grf_config_pruner,
+    tile_config_pruner,
     chain_config_pruners,
     is_mxfp,
     is_tensor_wide,
@@ -215,7 +216,7 @@ def w8a8_block_dynamic_fp8_matmul_grouped_kernel(
         a, a_s = fp8_act_quant_inline(a_raw)
         b = tl.load(b_ptrs)
         b_s = decode_ue8m0_scale(tl.load(bs_ptrs))
-        accumulator += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
+        accumulator += tl.dot(a, b) * a_s[:, None] * b_s
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
         bs_ptrs += stride_bs_k
@@ -234,7 +235,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
     B,  # (num_experts, N, K) FP8 weight matrices
     C,  # (S, N) output
     As,  # (S,) per-token activation scales
-    Bs,  # (num_experts, 1, 1) per-tensor weight scales
+    Bs,  # (num_experts, 1, 1) per-tensor weight scales (fp32 or uint8/UE8M0)
     Offsets,  # (num_experts,) int32 — cumulative row-end per expert
     TileOffsets,  # (num_experts,) int32 — cumulative tile-end per expert
     # Shape
@@ -295,7 +296,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
     )
 
     a_s = tl.load(As + offs_global_m * stride_as_m, mask=row_mask, other=0.0)
-    b_s = tl.load(Bs + expert_id * stride_bs_e)
+    b_s = decode_ue8m0_scale(tl.load(Bs + expert_id * stride_bs_e))
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     for _ in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
@@ -320,6 +321,7 @@ def w8a8_tensor_dynamic_fp8_matmul_grouped_kernel(
         "early_config_prune": chain_config_pruners(
             smem_config_pruner(act_bytes=2, n_weight_tiles=1, reduction_dim="K"),
             grf_config_pruner(n_accumulators=1, n_weight_tiles=1),
+            tile_config_pruner(),
         )
     },
 )
@@ -548,6 +550,7 @@ def _w8a8_tensor_dynamic_fp8_matmul_grouped(
             f"Bs shape {tuple(Bs.shape)} != expected ({num_experts}, 1, 1)"
         )
 
+    Bs = ue8m0_as_uint8(Bs)
     qA, As = fp8_act_quant(A, K)
     C = A.new_empty(S, N, dtype=output_dtype)
     BLOCK_SIZE_M = adaptive_block_size_m((S + num_experts - 1) // num_experts)
@@ -668,6 +671,8 @@ def _mxfp_dynamic_matmul_grouped(
     assert K % MX_SCALE_GROUP_K == 0, (
         f"K (={K}) must be a multiple of {MX_SCALE_GROUP_K}"
     )
+    # No N mask in the kernel: tile_config_pruner keeps only BLOCK_SIZE_N dividing N.
+    assert N % 32 == 0, f"N (={N}) must be a multiple of 32, the smallest BLOCK_SIZE_N"
     assert Bs.shape == (num_experts, N, K // MX_SCALE_GROUP_K), (
         f"Bs shape {tuple(Bs.shape)} != ({num_experts}, {N}, {K // MX_SCALE_GROUP_K})"
     )

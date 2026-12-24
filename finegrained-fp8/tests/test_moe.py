@@ -16,12 +16,13 @@ from utils import (  # type: ignore
     MX_SCALE_GROUP_K,
     TEST_DEVICE,
     accelerator_module,
+    finegrained_fp8,
     make_weights,
     maybe_compile,
 )
 
-import finegrained_fp8  # type: ignore
-from finegrained_fp8 import fused_batched, fused_grouped  # type: ignore
+fused_batched = finegrained_fp8._private_for_testing.fused_batched
+fused_grouped = finegrained_fp8._private_for_testing.fused_grouped
 
 
 BENCH_REPEATS = 10
@@ -133,6 +134,16 @@ PROBLEMS = [
         TOP_K=4,
         scale_layout="per_tensor_111",
         block_size=None,
+    ),
+    Problem(
+        S=64,
+        E=8,
+        N=512,
+        K=1024,
+        TOP_K=4,
+        scale_layout="per_tensor_111",
+        block_size=None,
+        weight_scale_dtype=torch.float8_e8m0fnu,
     ),
     # Non-contig indexing tensors — exercises stride-aware loads for
     # expert_ids (batched) and offsets / tokens_per_expert (grouped).
@@ -376,6 +387,27 @@ PROBLEMS = [
         block_size=(1, MX_SCALE_GROUP_K),
         weight_scale_dtype=torch.float8_e8m0fnu,
         contiguous=False,
+    ),
+    # N below the largest BLOCK_SIZE_N (gate_up and down of a tiny MoE test model)
+    Problem(
+        S=64,
+        E=8,
+        N=64,
+        K=32,
+        TOP_K=2,
+        scale_layout="block",
+        block_size=(1, MX_SCALE_GROUP_K),
+        weight_scale_dtype=torch.float8_e8m0fnu,
+    ),
+    Problem(
+        S=64,
+        E=8,
+        N=32,
+        K=32,
+        TOP_K=2,
+        scale_layout="block",
+        block_size=(1, MX_SCALE_GROUP_K),
+        weight_scale_dtype=torch.float8_e8m0fnu,
     ),
 ]
 

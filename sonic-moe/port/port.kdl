@@ -1,0 +1,923 @@
+recipe version=1
+
+// sonic-moe main after 0.1.2.post1 (#69 "non-gated activations through unified QuACK APIs",
+// with #70 and #72) and QuACK v0.6.4, the minimum it asks for. QuACK is vendored as a private
+// subpackage instead of a Python dependency. QuACK v0.6.5 needs nvidia-cutlass-dsl >= 4.7, but
+// kernel-builder ships 4.6.1.
+source repo="https://github.com/Dao-AILab/sonic-moe.git" commit="7396f3e604827d8186c2e16e64b28ee33d3defd0"
+vendor name="quack" repo="https://github.com/Dao-AILab/quack.git" commit="4709411169dcc3dc4e23f8f32f385eb4b6871d9d" path="quack" to="torch-ext/sonic_moe/quack"
+
+prune keep="LICENSE,sonicmoe/**,torch-ext/sonic_moe/quack/**"
+move from="sonicmoe" to="torch-ext/sonic_moe"
+
+// The file set reviewed for these pins: 12 sonic-moe and 113 QuACK modules.
+expect in="torch-ext/sonic_moe/**/*.py" files=125
+
+// The Hub loader imports under a generated module name, so `quack` and `sonicmoe` imports
+// become relative imports of the vendored packages. `import quack` binds the package itself;
+// resolve it from the vendored location.
+replace in="torch-ext/sonic_moe/quack/cache/jit.py" \
+    find="    import quack as _quack\n" \
+    with="    import importlib as _importlib; _quack = _importlib.import_module(__package__.rsplit(\".\", 1)[0])\n"
+convert_import in="torch-ext/sonic_moe/**/*.py" prefix="quack" changes=48
+remap_module in="torch-ext/sonic_moe/**/*.py" from="quack" to="sonic_moe.quack" changes=403
+remap_module in="torch-ext/sonic_moe/**/*.py" from="sonicmoe" to="sonic_moe" changes=1
+relativize_imports in="torch-ext/sonic_moe/**/*.py" package_root="torch-ext/sonic_moe" changes=404
+
+// Torch ops must register under the kernel-unique namespace. sonic-moe's own ops keep
+// their names; QuACK's go through `_ops_compat` (overlay), which adds a `quack__` prefix
+// because some names (`_topk_fwd`, ...) exist in both.
+rewrite in="torch-ext/sonic_moe/functional/*.py" \
+    pattern="f\"{LIBRARY_NAME}:::[name]\"" \
+    with="add_op_namespace_prefix(\":[name]\")" \
+    changes=8
+replace in="torch-ext/sonic_moe/functional/{backward,forward}.py" \
+    find="from ..enums import LIBRARY_NAME\n" \
+    with="from .._ops import add_op_namespace_prefix\n" \
+    count=2
+rewrite in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" \
+    pattern="f\"triton_kernels:::[name]\"" \
+    with="add_op_namespace_prefix(\"triton_kernels__:[name]\")" \
+    changes=1
+rewrite in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" \
+    pattern="\"triton_kernels:::[name]\"" \
+    with="add_op_namespace_prefix(\"triton_kernels__:[name]\")" \
+    changes=1
+replace in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" \
+    find="\nimport torch\n" \
+    with="\nimport torch\nfrom ..._ops import add_op_namespace_prefix\n"
+rewrite in="torch-ext/sonic_moe/quack/**/*.py" \
+    pattern="\"quack:::[name]\"" \
+    with="add_op_namespace_prefix(\":[name]\")" \
+    changes=38
+replace in="torch-ext/sonic_moe/quack/{cross_entropy,gemm_interface,rms_final_reduce,rotary}.py" \
+    find="\nimport torch\n" \
+    with="\nimport torch\nfrom ._ops_compat import add_op_namespace_prefix\n"
+// Upstream also calls some of its ops as `torch.ops.quack.<name>`; resolve them in the
+// kernel namespace instead.
+rewrite in="torch-ext/sonic_moe/quack/**/*.py" \
+    pattern="torch.ops.quack.:[name](" \
+    with="quack_op(\":[name]\")(" \
+    changes=6
+replace in="torch-ext/sonic_moe/quack/{linear_cross_entropy,rmsnorm}.py" \
+    find="\nimport torch\n" \
+    with="\nimport torch\nfrom ._ops_compat import add_op_namespace_prefix, quack_op\n"
+replace in="torch-ext/sonic_moe/quack/gemm_runtime/torch_op.py" \
+    find="\nimport torch\n" \
+    with="\nimport torch\nfrom .._ops_compat import add_op_namespace_prefix, quack_op\n"
+replace in="torch-ext/sonic_moe/quack/split_k_reduce.py" \
+    find="\nfrom torch import Tensor\n" \
+    with="\nfrom torch import Tensor\n\nfrom ._ops_compat import add_op_namespace_prefix\n"
+replace in="torch-ext/sonic_moe/quack/{softmax,topk}.py" \
+    find="\nimport torch\n\n" \
+    with="\nimport torch\n\nfrom ._ops_compat import add_op_namespace_prefix\n"
+replace in="torch-ext/sonic_moe/quack/transform/hadamard.py" \
+    find="\nimport torch\n" \
+    with="\nimport torch\nfrom .._ops_compat import add_op_namespace_prefix\n"
+expect in="torch-ext/sonic_moe/**/*.py" find="LIBRARY_NAME}::" count=0
+expect in="torch-ext/sonic_moe/**/*.py" find="\"quack::" count=0
+// The two left are in a comment.
+expect in="torch-ext/sonic_moe/**/*.py" find="torch.ops.quack." count=2
+
+// Resolve kernel dependencies (einops) through `_deps` (overlay) while the kernel loads,
+// and export the public API.
+replace in="torch-ext/sonic_moe/__init__.py" count=1 \
+    find=#"""
+
+from .enums import KernelBackendMoE
+"""# \
+    with=#"""
+
+from . import _deps  # noqa: F401 (resolves kernel dependencies at load time)
+
+from .enums import KernelBackendMoE
+"""#
+replace in="torch-ext/sonic_moe/__init__.py" count=1 \
+    find=#"""
+from .moe import MoE
+"""# \
+    with=#"""
+from .moe import MoE
+
+__all__ = [
+    "KernelBackendMoE",
+    "MoE",
+    "moe_general_routing_inputs",
+    "moe_TC_softmax_topk_layer",
+]
+"""#
+
+replace in="torch-ext/sonic_moe/quack/mlp.py" count=1 \
+    find=#"""
+
+from einops import rearrange
+
+"""# \
+    with=#"""
+
+from .._deps import rearrange
+
+"""#
+
+
+// The vendored QuACK is a private subpackage: its top-level re-exports would only pull in
+// rmsnorm/softmax/cross_entropy at import time.
+replace in="torch-ext/sonic_moe/quack/__init__.py" count=1 \
+    find=#"""
+# monkey-patches CuTe's tensor classes process-wide.
+from .rmsnorm import rmsnorm  # noqa: E402
+from .softmax import softmax  # noqa: E402
+from .cross_entropy import cross_entropy  # noqa: E402
+from .rounding import RoundingMode  # noqa: E402
+
+
+__all__ = [
+    "rmsnorm",
+    "softmax",
+    "cross_entropy",
+    "RoundingMode",
+]
+"""# \
+    with=#"""
+# monkey-patches CuTe's tensor classes process-wide.
+"""#
+
+
+// The GEMM epilogue fingerprint recurses into QuACK's own functions and treats installed
+// code outside QuACK as opaque; recognise the vendored package, not a top-level `quack`.
+replace in="torch-ext/sonic_moe/quack/gemm_runtime/identity.py" count=1 \
+    find=#"""
+    if module == "quack" or module.startswith("quack."):
+"""# \
+    with=#"""
+    quack_package = __package__.rsplit(".", 1)[0]  # vendored, not a top-level `quack`
+    if module == quack_package or module.startswith(quack_package + "."):
+"""#
+
+// The forkserver preload and the generated sorting-network module must name the vendored
+// package, not a top-level `quack`.
+replace in="torch-ext/sonic_moe/quack/cache/async_compile.py" count=1 \
+    find=#"""
+    if start_method == "forkserver":
+        ctx.set_forkserver_preload(["quack.cache._pool_preload"])
+    return ProcessPoolExecutor(
+"""# \
+    with=#"""
+    if start_method == "forkserver":
+        # vendored under sonic_moe.quack: preload the sibling module by package
+        # (upstream hardcodes the top-level "quack.cache._pool_preload").
+        ctx.set_forkserver_preload([__package__ + "._pool_preload"])
+    return ProcessPoolExecutor(
+"""#
+
+// The autotuner compiles candidate configs in a process pool, whose workers unpickle each job
+// by module name. The kernel is loaded under a generated module name that only exists in the
+// parent's `sys.modules`, so the workers died on every job (QuACK v0.6.1 then timed every config
+// as failed and ran an untuned one). Each worker registers the kernel package under that name
+// first; the initializer is a stdlib callable, since the worker cannot unpickle one of ours yet.
+// If the workers still fail to start, compile in-process.
+replace in="torch-ext/sonic_moe/quack/cache/async_compile.py" count=1 \
+    find=#"""
+        initializer=_pool_initializer,
+        initargs=_detect_arch_env(),
+    )
+"""# \
+    with=#"""
+        initializer=functools.partial(exec, _WORKER_BOOTSTRAP, _worker_bootstrap_globals()),
+    )
+
+
+# Vendored in a kernel: register the kernel package (without running its `__init__`, which
+# resolves kernel dependencies and only works while `kernels` loads it) under the name it was
+# loaded as, so job references to its modules resolve, then run the real initializer.
+_WORKER_BOOTSTRAP = """
+import importlib, importlib.util, sys
+if root not in sys.modules:
+    spec = importlib.util.spec_from_file_location(
+        root, path + "/__init__.py", submodule_search_locations=[path]
+    )
+    sys.modules[root] = importlib.util.module_from_spec(spec)
+importlib.import_module(module)._pool_initializer(*initargs)
+"""
+
+
+def _worker_bootstrap_globals() -> dict:
+    root = __name__.split(".", 1)[0]
+    return dict(
+        root=root,
+        path=list(sys.modules[root].__path__)[0],
+        module=__name__,
+        initargs=_detect_arch_env(),
+    )
+"""#
+replace in="torch-ext/sonic_moe/quack/cache/async_compile.py" count=1 \
+    find=#"""
+        yield _active_pool
+        return
+    pool = CompilePool(executor=get_shared_executor())
+"""# \
+    with=#"""
+        yield _active_pool
+        return
+    if not _pool_starts():
+        yield None
+        return
+    pool = CompilePool(executor=get_shared_executor())
+"""#
+replace in="torch-ext/sonic_moe/quack/cache/async_compile.py" count=1 \
+    find=#"""
+@contextlib.contextmanager
+def pool_scope():
+"""# \
+    with=#"""
+_pool_ok: Optional[bool] = None
+
+
+def _pool_starts() -> bool:
+    """Check once that a pool worker starts; otherwise compile in-process."""
+    global _pool_ok
+    if _pool_ok is None:
+        try:
+            get_shared_executor().submit(int).result(timeout=600)
+            _pool_ok = True
+        except Exception as e:
+            warnings.warn(f"quack: compile pool unavailable ({type(e).__name__}: {e}), compiling in-process")
+            _pool_ok = False
+    return _pool_ok
+
+
+@contextlib.contextmanager
+def pool_scope():
+"""#
+replace in="torch-ext/sonic_moe/quack/cache/async_compile.py" count=1 \
+    find="\nimport fcntl\nimport importlib\nimport os\nimport pickle\n" \
+    with="\nimport fcntl\nimport functools\nimport importlib\nimport os\nimport pickle\nimport sys\nimport warnings\n"
+
+replace in="torch-ext/sonic_moe/quack/sort/generate_sorting_networks.py" count=1 \
+    find=#"""
+
+from quack.sort.utils import compare_and_swap
+
+"""# \
+    with=#"""
+
+from .utils import compare_and_swap
+
+"""#
+
+
+// QuACK v0.6.4 corrupts the gated aux store on SM100 with a (2, 2) epilogue warp layout
+// (tile_m=128 with cluster_m=2, which sonic-moe's SM100 config space includes).
+// Dao-AILab/quack#133 (c8ec317, in v0.6.5) verbatim; drop when QuACK is bumped past it.
+replace in="torch-ext/sonic_moe/quack/epilogue/ops.py" count=1 \
+    find=#"""
+            return cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_c_atom)
+        return cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_r2s)
+"""# \
+    with=#"""
+            return cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_c_atom)
+        if self.gated and gemm.arch == 100:
+            # Gated aux is half of D's N, but make_tiled_copy_S inherits D's full-N
+            # tiler and over-emits 2x — harmless under (4,1) (stride-0 duplicate),
+            # corrupting under (2,2) (cta_tile_m=64 + 2-CTA). Retile from aux's own
+            # tile: one thread per (M row, N warp) = the tmem_load ownership of regs.
+            cta_tile_aux_m = gemm.cta_tile_shape_mnk[0]
+            _, num_n_warps, _ = gemm.epi_smem_warp_shape_mnk()
+            assert cta_tile_aux_m * num_n_warps == gemm.num_epi_warps * cute.arch.WARP_SIZE, (
+                f"gated aux store on SM100 needs one M row per epilogue thread, but "
+                f"cta_tile_m={cta_tile_aux_m} x num_n_warps={num_n_warps} != "
+                f"{gemm.num_epi_warps * cute.arch.WARP_SIZE} threads. tile_m=64 without 2-CTA "
+                f"gives 16 tmem datapaths per warp and is already wrong there without this "
+                f"branch too (pre-existing, unfixed). Use tile_m=128 or 256."
+            )
+            # Index [1] first: on SM100 both epi-tile modes are Layouts, not ints.
+            epi_tile_aux_n = cute.size(getattr(params, self._epi_tile_key())[1])
+            assert epi_tile_aux_n % num_n_warps == 0, (
+                f"gated aux epi tile N={epi_tile_aux_n} must split evenly across "
+                f"{num_n_warps} N warps"
+            )
+            thr_layout = cute.make_layout((cta_tile_aux_m, num_n_warps), stride=(1, cta_tile_aux_m))
+            val_layout = cute.make_layout((1, epi_tile_aux_n // num_n_warps))
+            return cute.make_tiled_copy_tv(copy_atom_r2s, thr_layout, val_layout)
+        return cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_r2s)
+"""#
+
+// Expert-parallel sentinel handling (#770, #824, #1056, #1060). Under EP, transformers routes
+// slots of non-local experts to the sentinel expert id `E`. Upstream sonic-moe assumes every
+// slot names a local expert: it reads and writes column `E` out of bounds, counts sentinels in
+// `expert_frequency_offset[E]`, and scatters the uninitialized tail of the colvec reduce into
+// the router gradient. These changes drop sentinel slots from routing metadata, the GEMMs and
+// every backward kernel. Not upstream yet.
+// functional/__init__.py
+replace in="torch-ext/sonic_moe/functional/__init__.py" count=1 \
+    find=#"""
+            x_gather_idx,
+            s_scatter_idx,
+        )
+
+"""# \
+    with=#"""
+            x_gather_idx,
+            s_scatter_idx,
+            s_reverse_scatter_idx,
+        )
+
+"""#
+replace in="torch-ext/sonic_moe/functional/__init__.py" count=1 \
+    find=#"""
+            s_scatter_idx,
+        ) = ctx.saved_tensors
+"""# \
+    with=#"""
+            s_scatter_idx,
+            s_reverse_scatter_idx,
+        ) = ctx.saved_tensors
+"""#
+replace in="torch-ext/sonic_moe/functional/__init__.py" count=1 \
+    find=#"""
+            s_scatter_idx=s_scatter_idx,
+            activation_type=activation_type.value,
+"""# \
+    with=#"""
+            s_scatter_idx=s_scatter_idx,
+            s_reverse_scatter_idx=s_reverse_scatter_idx,
+            activation_type=activation_type.value,
+"""#
+replace in="torch-ext/sonic_moe/functional/__init__.py" count=1 \
+    find=#"""
+    device = topk_indices.device
+
+    s_scatter_idx = torch.empty(TK, dtype=torch.int32, device=device)
+    s_reverse_scatter_idx = torch.empty(TK, dtype=torch.int32, device=device)
+    expert_frequency = torch.empty(E, dtype=torch.int32, device=device)
+    expert_frequency_offset = torch.empty(E + 1, dtype=torch.int32, device=device)
+    x_gather_idx = torch.empty(TK, dtype=torch.int32, device=device)
+
+    TC_topk_router_metadata_triton(
+"""# \
+    with=#"""
+    device = topk_indices.device
+
+    # Zero-init: padding/OOB lanes in the routing kernel are skipped, leaving downstream reads to
+    # see well-defined zeros instead of uninitialized memory.
+    s_scatter_idx = torch.zeros(TK, dtype=torch.int32, device=device)
+    s_reverse_scatter_idx = torch.zeros(TK, dtype=torch.int32, device=device)
+    expert_frequency = torch.empty(E, dtype=torch.int32, device=device)
+    expert_frequency_offset = torch.empty(E + 1, dtype=torch.int32, device=device)
+    x_gather_idx = torch.zeros(TK, dtype=torch.int32, device=device)
+
+    TC_topk_router_metadata_triton(
+"""#
+replace in="torch-ext/sonic_moe/functional/__init__.py" count=1 \
+    find=#"""
+
+    s_scatter_idx = torch.empty(TK, dtype=torch.int32, device=device)
+    s_reverse_scatter_idx = torch.empty(TK, dtype=torch.int32, device=device)
+    expert_frequency = torch.empty(E, dtype=torch.int32, device=device)
+    expert_frequency_offset = torch.empty(E + 1, dtype=torch.int32, device=device)
+    x_gather_idx = torch.empty(TK, dtype=torch.int32, device=device)
+    num_activated_expert_per_token_offset = torch.empty(T + 1, dtype=torch.int32, device=device)
+"""# \
+    with=#"""
+
+    # Zero-init: EP sentinel lanes (expert == E) and the output-indexed tail [sum_valid, TK) are
+    # not written by the routing kernel; downstream reads see well-defined zeros.
+    s_scatter_idx = torch.zeros(TK, dtype=torch.int32, device=device)
+    s_reverse_scatter_idx = torch.zeros(TK, dtype=torch.int32, device=device)
+    expert_frequency = torch.empty(E, dtype=torch.int32, device=device)
+    expert_frequency_offset = torch.empty(E + 1, dtype=torch.int32, device=device)
+    x_gather_idx = torch.zeros(TK, dtype=torch.int32, device=device)
+    num_activated_expert_per_token_offset = torch.empty(T + 1, dtype=torch.int32, device=device)
+"""#
+
+// functional/backward.py
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+
+@torch.library.custom_op(add_op_namespace_prefix("_down_projection_backward_act"), mutates_args={"dh", "ds", "db2", "a_prime"})
+"""# \
+    with=#"""
+
+@triton.jit
+def _gather_valid_rows_kernel(src_ptr, rev_ptr, out_ptr, TK, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    slot_mask = offs < TK
+    rev = tl.load(rev_ptr + offs, mask=slot_mask, other=TK)
+    # `rev == TK` marks an EP sentinel: the slot owns no row, so it reads nothing and stores 0.
+    valid = slot_mask & (rev < TK)
+    val = tl.load(src_ptr + tl.where(valid, rev, 0), mask=valid, other=0.0)
+    tl.store(out_ptr + offs, val.to(out_ptr.dtype.element_ty), mask=slot_mask)
+
+
+def _gather_valid_rows(ds_scattered, s_reverse_scatter_idx, out):
+    """Gather the colvec-reduce rows back to slot order.
+
+    The GEMM only covers the rows routed to a local expert, so under EP the tail of `ds_scattered` is
+    uninitialized. `s_reverse_scatter_idx` maps every slot either to its own row or to `TK` for a
+    sentinel, so each slot gets its row or a 0: the uninitialized tail is never addressed, and no slot
+    is written twice. Without sentinels it is a plain permutation. Only the general-routing metadata
+    writes the `TK` marker; the bitmatrix path never sees sentinels, so add the marker there too if
+    that changes.
+
+    One fused kernel rather than zeros + copy + `index_select`: same result, one launch instead of
+    three and no `TK + 1` scratch buffer.
+    """
+    TK = s_reverse_scatter_idx.numel()
+    # Sized from TK like `BLOCK_H` below, so small routings do not launch a block of mostly masked
+    # lanes; capped because this is a pure gather and gains nothing from a wider block.
+    BLOCK = min(triton.next_power_of_2(TK), 1024)
+    _gather_valid_rows_kernel[(triton.cdiv(TK, BLOCK),)](
+        ds_scattered, s_reverse_scatter_idx, out, TK, BLOCK=BLOCK
+    )
+
+
+@torch.library.custom_op(add_op_namespace_prefix("_down_projection_backward_act"), mutates_args={"dh", "ds", "db2", "a_prime"})
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+    s_scatter_idx: torch.Tensor,
+    activation_type: str,
+"""# \
+    with=#"""
+    s_scatter_idx: torch.Tensor,
+    s_reverse_scatter_idx: torch.Tensor,
+    activation_type: str,
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+    )
+    ds[s_scatter_idx] = ds_scattered
+
+    if db2 is None:
+        ds[s_scatter_idx] = ds_scattered
+    else:
+"""# \
+    with=#"""
+    )
+    if db2 is None:
+        _gather_valid_rows(ds_scattered, s_reverse_scatter_idx, ds)
+    else:
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+        old_ds_partial = torch.empty(TK, 1, device=ds_scattered.device, dtype=ds_scattered.dtype)
+        old_ds_partial[s_scatter_idx, 0] = ds_scattered
+
+"""# \
+    with=#"""
+        old_ds_partial = torch.empty(TK, 1, device=ds_scattered.device, dtype=ds_scattered.dtype)
+        _gather_valid_rows(ds_scattered, s_reverse_scatter_idx, old_ds_partial)
+
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+        NUM_H_BLOCKS = triton.cdiv(H, BLOCK_H)
+        new_ds_partial = torch.empty(TK, NUM_H_BLOCKS, dtype=torch.float32, device=ds.device)
+
+"""# \
+    with=#"""
+        NUM_H_BLOCKS = triton.cdiv(H, BLOCK_H)
+        # Zero-init: the kernel below skips sentinel slots, and `ds` is copied from this buffer whole.
+        new_ds_partial = torch.zeros(TK, NUM_H_BLOCKS, dtype=torch.float32, device=ds.device)
+
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+    stride_gk: tl.constexpr,
+    stride_im: tl.constexpr,
+    stride_ik: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    dlogits_is_none: tl.constexpr,
+"""# \
+    with=#"""
+    stride_gk: tl.constexpr,
+    stride_im: tl.constexpr,
+    stride_ik: tl.constexpr,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    dlogits_is_none: tl.constexpr,
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+
+    # dot = sum_j g_j * y_j over selected columns
+"""# \
+    with=#"""
+
+    # Sentinel slots (idx == E) carry no gradient and must not be loaded/stored at column E
+    # of the (T, E)-shaped dlogits buffer — that address is OOB.
+    valid_mask = k_mask & (idx < E)
+    safe_idx = tl.where(valid_mask, idx, 0)
+
+    # dot = sum_j g_j * y_j over selected columns
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+
+    indices = row * stride_dm + idx * stride_dn
+    if not dlogits_is_none:
+        add_vals += tl.load(dlogits_ptr + indices, mask=k_mask)
+    tl.store(dlogits_full_ptr + indices, add_vals, mask=k_mask)
+
+"""# \
+    with=#"""
+
+    indices = row * stride_dm + safe_idx * stride_dn
+    if not dlogits_is_none:
+        add_vals += tl.load(dlogits_ptr + indices, mask=valid_mask)
+    tl.store(dlogits_full_ptr + indices, add_vals, mask=valid_mask)
+
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+
+    # --- Load K selected indices and upstream gradient ---
+    k_offs = tl.arange(0, BLOCK_K)
+"""# \
+    with=#"""
+
+    # --- Load K selected indices, then derive the sentinel-aware mask ---
+    k_offs = tl.arange(0, BLOCK_K)
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+    ).to(tl.int32)
+    g_sel = tl.load(
+        dscore_ptr + row * stride_sm + k_offs * stride_sn,
+        mask=k_mask,
+        other=0,
+"""# \
+    with=#"""
+    ).to(tl.int32)
+
+    # Sentinels (idx == E) must not gather from logits[row, E] (OOB column on a (T, E) buffer)
+    # nor contribute to dp/dot. Loading every value through `valid_mask` zeros them at the source.
+    valid_mask = k_mask & (idx < E)
+    safe_idx = tl.where(valid_mask, idx, 0)
+
+    g_sel = tl.load(
+        dscore_ptr + row * stride_sm + k_offs * stride_sn,
+        mask=valid_mask,
+        other=0,
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+
+    # p at selected indices (gather from global mem; can't index register tensor)
+    sel_logits = tl.load(
+        logits_ptr + row * stride_lm + idx * stride_le,
+        mask=k_mask,
+        other=-float("inf"),
+"""# \
+    with=#"""
+
+    # p at selected indices: `other=-inf` makes `exp(-inf - finite) / row_sum = 0` for sentinels,
+    # so p_sel is naturally zero there — no separate masking needed.
+    sel_logits = tl.load(
+        logits_ptr + row * stride_lm + safe_idx * stride_le,
+        mask=valid_mask,
+        other=-float("inf"),
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+            score_ptr + row * stride_scm + k_offs * stride_scn,
+            mask=k_mask,
+            other=0,
+"""# \
+    with=#"""
+            score_ptr + row * stride_scm + k_offs * stride_scn,
+            mask=valid_mask,
+            other=0,
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+        dp_sel = (g_sel - dot_s) / S
+    else:
+"""# \
+    with=#"""
+        dp_sel = (g_sel - dot_s) / S
+        # Renorm produces nonzero `-dot_s / S` at sentinel slots even though g_sel is zero —
+        # explicitly zero them so the dp scatter below doesn't corrupt dp[0] via safe_idx=0.
+        dp_sel = tl.where(valid_mask, dp_sel, 0.0)
+    else:
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+        cur_dp = tl.sum(tl.where(k_offs == k_iter, dp_sel, 0.0))
+        cur_idx = tl.sum(tl.where(k_offs == k_iter, idx, 0))
+        dp = tl.where(e_offs == cur_idx, cur_dp, dp)
+"""# \
+    with=#"""
+        cur_dp = tl.sum(tl.where(k_offs == k_iter, dp_sel, 0.0))
+        cur_idx = tl.sum(tl.where(k_offs == k_iter, safe_idx, 0))
+        dp = tl.where(e_offs == cur_idx, cur_dp, dp)
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+            topk_router_indices.stride(1),
+            K,
+"""# \
+    with=#"""
+            topk_router_indices.stride(1),
+            E,
+            K,
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+    stride_gk: tl.constexpr,
+    stride_im: tl.constexpr,
+    stride_ik: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+"""# \
+    with=#"""
+    stride_gk: tl.constexpr,
+    stride_im: tl.constexpr,
+    stride_ik: tl.constexpr,
+    E: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+    g_sel = tl.load(dscore_ptr + row * stride_gm + k_offs * stride_gk, mask=k_mask, other=0).to(tl.float32)
+
+    # scatter-only: dx[idx] += y_sel * (g_sel - dot)
+    add_vals = g_sel
+"""# \
+    with=#"""
+    g_sel = tl.load(dscore_ptr + row * stride_gm + k_offs * stride_gk, mask=k_mask, other=0).to(tl.float32)
+
+    # Skip sentinel slots — column E is OOB on the (T, E)-shaped dlogits buffer.
+    valid_mask = k_mask & (idx < E)
+    safe_idx = tl.where(valid_mask, idx, 0)
+
+    # scatter-only: dx[idx] += y_sel * (g_sel - dot)
+    add_vals = g_sel
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+
+    indices = row * stride_dm + idx * stride_dn
+    tl.store(dlogits_full_ptr + indices, add_vals, mask=k_mask)
+
+"""# \
+    with=#"""
+
+    indices = row * stride_dm + safe_idx * stride_dn
+    tl.store(dlogits_full_ptr + indices, add_vals, mask=valid_mask)
+
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+    topk_indices: torch.Tensor,
+    K: int,
+"""# \
+    with=#"""
+    topk_indices: torch.Tensor,
+    E: int,
+    K: int,
+"""#
+replace in="torch-ext/sonic_moe/functional/backward.py" count=1 \
+    find=#"""
+        topk_indices.stride(1),
+        K,
+"""# \
+    with=#"""
+        topk_indices.stride(1),
+        E,
+        K,
+"""#
+
+// functional/reduction_over_k_gather.py
+replace in="torch-ext/sonic_moe/functional/reduction_over_k_gather.py" count=1 \
+    find=#"""
+    T,
+    H: tl.constexpr,
+"""# \
+    with=#"""
+    T,
+    Mtotal,  # int32, total rows in x. Doubles as the EP-sentinel marker: M_perm[slot] == Mtotal → skip.
+    H: tl.constexpr,
+"""#
+replace in="torch-ext/sonic_moe/functional/reduction_over_k_gather.py" count=1 \
+    find=#"""
+
+            # Load x values: [BLOCK_K, BLOCK_H]
+            x_ptrs = x_ptr + perm_idx[:, None] * stride_xM + h_idx[None, :] * stride_xH
+            x_mask = m_k[:, None] & m_h[None, :]
+            x_vals = tl.load(x_ptrs, mask=x_mask, other=0.0).to(tl.float32)
+"""# \
+    with=#"""
+
+            # EP-sentinel skip: routing metadata writes `perm_idx == Mtotal` for sentinel slots.
+            # Drop them — otherwise the bwd path (w_is_None) would read x[0] and silently
+            # corrupt d_hidden_states. `safe_perm_idx` keeps masked-off lanes in-bounds
+            # (Hopper validates addresses even for masked loads).
+            m_valid = m_k & (perm_idx < Mtotal)
+            safe_perm_idx = tl.where(m_valid, perm_idx, 0)
+
+            # Load x values: [BLOCK_K, BLOCK_H]
+            x_ptrs = x_ptr + safe_perm_idx[:, None] * stride_xM + h_idx[None, :] * stride_xH
+            x_mask = m_valid[:, None] & m_h[None, :]
+            x_vals = tl.load(x_ptrs, mask=x_mask, other=0.0).to(tl.float32)
+"""#
+replace in="torch-ext/sonic_moe/functional/reduction_over_k_gather.py" count=1 \
+    find=#"""
+            else:
+                w_vals = tl.load(w_ptr + m_abs, mask=m_k, other=0.0).to(tl.float32)  # [BLOCK_K]
+                acc += tl.sum(x_vals * w_vals[:, None], axis=0)  # [BLOCK_H]
+"""# \
+    with=#"""
+            else:
+                w_vals = tl.load(w_ptr + m_abs, mask=m_valid, other=0.0).to(tl.float32)  # [BLOCK_K]
+                acc += tl.sum(x_vals * w_vals[:, None], axis=0)  # [BLOCK_H]
+"""#
+replace in="torch-ext/sonic_moe/functional/reduction_over_k_gather.py" count=1 \
+    find=#"""
+        T=T,
+        H=H,
+"""# \
+    with=#"""
+        T=T,
+        Mtotal=x.size(0),
+        H=H,
+"""#
+
+// functional/triton_kernels/__init__.py
+replace in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" count=1 \
+    find=#"""
+    #   expert_freq_off[0:E] (= col_offs, a view into expert_freq_off).
+
+    _bitmatrix_metadata_compute_stage1[(E + 2,)](
+        expert_frequency,
+        expert_frequency_offset,
+"""# \
+    with=#"""
+    #   expert_freq_off[0:E] (= col_offs, a view into expert_freq_off).
+
+    _bitmatrix_metadata_compute_stage1[(E + 1,)](
+        expert_frequency,
+        expert_frequency_offset,
+"""#
+replace in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" count=1 \
+    find=#"""
+
+    # Load expert ids for this tile (flat indexing into selected_E).
+    offs = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < TK
+    expert_ids = tl.load(selected_E_ptr + offs, mask=mask, other=-1)
+
+    safe_experts = tl.where(mask, expert_ids, 0)
+"""# \
+    with=#"""
+
+    # Load expert ids for this tile (flat indexing into selected_E). Out-of-tile lanes
+    # default to `E`, so the `< E` mask below catches them and EP sentinels uniformly.
+    offs = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    expert_ids = tl.load(selected_E_ptr + offs, mask=offs < TK, other=E)
+
+    # Drop EP sentinels and out-of-tile lanes (both have `expert_ids >= E`). `safe_experts`
+    # remaps masked-off lanes to expert 0 so even the unused address stays inside `partial_sum`
+    # — past-end pointers can trip `cudaErrorInvalidAddressSpace` before the mask gates the op.
+    mask = expert_ids < E
+    safe_experts = tl.where(mask, expert_ids, 0)
+"""#
+replace in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" count=1 \
+    find=#"""
+    expert_offs_ptr,
+    BLOCK_SIZE: tl.constexpr,
+"""# \
+    with=#"""
+    expert_offs_ptr,
+    E: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+"""#
+replace in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" count=1 \
+    find=#"""
+
+    # Load expert id for each entry in this tile.
+    expert = tl.load(selected_E_ptr + offs_global, mask=mask, other=-1).to(tl.uint32)
+
+"""# \
+    with=#"""
+
+    # Load expert id for each entry in this tile. Out-of-tile lanes default to `E`, so they
+    # share the same `< E` mask path as EP sentinels — no extra check needed below.
+    expert = tl.load(selected_E_ptr + offs_global, mask=mask, other=E).to(tl.uint32)
+
+"""#
+replace in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" count=1 \
+    find=#"""
+    expert = kv_pairs >> 16
+    mask = expert != 0xFFFF
+
+"""# \
+    with=#"""
+    expert = kv_pairs >> 16
+    # Drop EP sentinels and out-of-tile slots (both have `expert >= E` after the load default).
+    # `safe_expert` remaps masked-off lanes to expert 0 so the OOB addresses below stay inside
+    # `partial_sum` / `expert_offs` — masked LDG still validates the address on Hopper.
+    mask = expert < E
+    safe_expert = tl.where(mask, expert, 0)
+
+"""#
+replace in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" count=1 \
+    find=#"""
+    # Output position = expert_offs[e] + partial_sum[tile, e] + within_expert_rank.
+    s_reverse_scatter_val = tl.load(partial_sum_ptr + pid_m + expert * n_tiles, mask=mask)
+    s_reverse_scatter_val += tl.load(expert_offs_ptr + expert, mask=mask)
+    s_reverse_scatter_val += within_expert_rank
+"""# \
+    with=#"""
+    # Output position = expert_offs[e] + partial_sum[tile, e] + within_expert_rank.
+    s_reverse_scatter_val = tl.load(partial_sum_ptr + pid_m + safe_expert * n_tiles, mask=mask)
+    s_reverse_scatter_val += tl.load(expert_offs_ptr + safe_expert, mask=mask)
+    s_reverse_scatter_val += within_expert_rank
+"""#
+replace in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" count=1 \
+    find=#"""
+
+    tl.store(s_reverse_scatter_idx_ptr + entry_idx, s_reverse_scatter_val, mask=mask)
+    tl.store(s_scatter_idx_ptr + s_reverse_scatter_val, entry_idx, mask=mask)
+"""# \
+    with=#"""
+
+    # Sentinel lanes get `TK` written into s_reverse_scatter_idx as an out-of-range marker, so the
+    # bwd reduction (`token_gather_sum_kernel`) skips them via the `< M` bound check. The output-
+    # indexed tail [sum_valid, TK) of s_scatter_idx / x_gather_idx is left untouched — caller
+    # zero-inits those so downstream reads (topk_scores[s_scatter_idx], reverse scatter) are 0.
+    tl.store(s_reverse_scatter_idx_ptr + entry_idx, tl.where(mask, s_reverse_scatter_val, TK), mask=entry_idx < TK)
+    tl.store(s_scatter_idx_ptr + s_reverse_scatter_val, entry_idx, mask=mask)
+"""#
+replace in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" count=1 \
+    find=#"""
+    # ── Kernel 2: stage1 ─────────────────────────────────────────────────
+    _bitmatrix_metadata_compute_stage1[(E + 2,)](
+        expert_frequency,
+"""# \
+    with=#"""
+    # ── Kernel 2: stage1 ─────────────────────────────────────────────────
+    _bitmatrix_metadata_compute_stage1[(E + 1,)](
+        expert_frequency,
+"""#
+replace in="torch-ext/sonic_moe/functional/triton_kernels/__init__.py" count=1 \
+    find=#"""
+        expert_frequency_offset[:E],
+        BLOCK_SIZE=BLOCK_SIZE,
+"""# \
+    with=#"""
+        expert_frequency_offset[:E],
+        E=E,
+        BLOCK_SIZE=BLOCK_SIZE,
+"""#
+
+// functional/triton_kernels/bitmatrix.py
+replace in="torch-ext/sonic_moe/functional/triton_kernels/bitmatrix.py" count=1 \
+    find=#"""
+):
+    # Assume grid size == E + 1
+
+"""# \
+    with=#"""
+):
+    # Assume grid size == E + 1 (E programs for stage1 cumsum + 1 program for expert_offs)
+
+"""#
+replace in="torch-ext/sonic_moe/functional/triton_kernels/bitmatrix.py" count=1 \
+    find=#"""
+        # expert_offs[e] = sum of expert_freq_offset[0..e-1] = global start of expert e.
+        curr_sum = 0
+"""# \
+    with=#"""
+        # expert_offs[e] = sum of expert_freq_offset[0..e-1] = global start of expert e.
+        # expert_offs[E] = sum(expert_freq) = total *valid* entries (= TK without EP sentinels).
+        # The valid-only total is what bounds the downstream GEMM; with sentinels, slot range
+        # `[expert_offs[E], TK)` is left unwritten by stage 2 and zero-init'd by the caller.
+        curr_sum = 0
+"""#
+replace in="torch-ext/sonic_moe/functional/triton_kernels/bitmatrix.py" count=1 \
+    find=#"""
+            tl.store(expert_freq_offs_ptr + offs, excl_cumsum, mask=offs < E)
+    elif pid == E + 1:
+        # expert_freq_off[E] = TK (total number of entries)
+        tl.store(expert_freq_offs_ptr + E, TK)
+
+"""# \
+    with=#"""
+            tl.store(expert_freq_offs_ptr + offs, excl_cumsum, mask=offs < E)
+        tl.store(expert_freq_offs_ptr + E, curr_sum)
+
+"""#
+
+// Kernel-dependency shim, QuACK op prefix, tests, card and kernels.lock.
+overlay from="overlay"
+
+manifest name="sonic-moe" backends="cuda" noarch=#true version=4 edition=6 license="Apache-2.0" \
+    upstream="https://github.com/Dao-AILab/sonic-moe" repo_id="kernels-community/sonic-moe" \
+    python_depends="tvm-ffi" kernel_depends="kernels-community/einops=1" \
+    cuda_minver="12.9" cuda_python_depends="nvidia-cutlass-dsl"

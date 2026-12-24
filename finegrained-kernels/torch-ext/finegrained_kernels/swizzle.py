@@ -105,9 +105,7 @@ def swizzled_scale_descriptor(scale_u8: torch.Tensor) -> TensorDescriptor:
     )
 
 
-def _swizzle_to_blocks(
-    scale: torch.Tensor, gather_idx: torch.Tensor | None
-) -> torch.Tensor:
+def _swizzle_to_blocks(scale: torch.Tensor, gather_idx: torch.Tensor | None) -> torch.Tensor:
     """One ``(rows, cols)`` scale matrix -> its ``(row_blocks, cols//4, 2, 256)``
     SWIZZLE_32_4_4 block stack (single kernel launch)."""
     cols = scale.shape[1]
@@ -130,9 +128,7 @@ def _swizzle_to_blocks(
     return out.view(scale.dtype).reshape(nrb, ncb, 2, 256)
 
 
-def swizzle_mx_scales(
-    scale: torch.Tensor, gather_idx: torch.Tensor | None = None
-) -> torch.Tensor:
+def swizzle_mx_scales(scale: torch.Tensor, gather_idx: torch.Tensor | None = None) -> torch.Tensor:
     """Reorder a block-scale tensor into the ``SWIZZLE_32_4_4`` layout the Blackwell tcgen05
     scaled-MMA consumes, one triton launch per matrix (``_swizzle_scales_kernel`` — no torch
     permute/transpose copies). The scale values are unchanged — this only rearranges them from
@@ -164,7 +160,5 @@ def swizzle_mx_scales(
     if scale.ndim == 3:
         assert gather_idx is None, "gather_idx applies to a single 2D scale, not an expert stack"
         return torch.stack([_swizzle_to_blocks(e, None) for e in scale])
-    assert scale.ndim == 2, (
-            f"expected a 2D (rows, K//group) or 3D (E, rows, K//group) scale, got {tuple(scale.shape)}"
-    )
+    assert scale.ndim == 2, f"expected a 2D (rows, K//group) or 3D (E, rows, K//group) scale, got {tuple(scale.shape)}"
     return _swizzle_to_blocks(scale, gather_idx).unsqueeze(0)

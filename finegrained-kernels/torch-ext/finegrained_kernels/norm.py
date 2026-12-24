@@ -57,11 +57,7 @@ def norm_column_factor(W, offs_h, mask, NORM: tl.constexpr):
 
 
 @bayesian_autotune(
-    [
-        triton.Config({"BLOCK_H": block_h}, num_warps=warps)
-        for block_h in (256, 512, 1024, 2048)
-        for warps in (4, 8)
-    ],
+    [triton.Config({"BLOCK_H": block_h}, num_warps=warps) for block_h in (256, 512, 1024, 2048) for warps in (4, 8)],
     # one program per row, so the tile width trades the row's loop length against occupancy
     ["H", "NORM", "WRITE_ROWS"],
     n_trials=8,
@@ -138,18 +134,14 @@ def _launch_rms_norm(x, weight, eps, norm, write_rows):
     return out if write_rows else inv
 
 
-def rms_norm_rows(
-    x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6, norm: str = "rms_norm"
-) -> torch.Tensor:
+def rms_norm_rows(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6, norm: str = "rms_norm") -> torch.Tensor:
     """RMS-normalize ``(S, H)`` rows in one launch, in the ``get_supported_norms()`` form named by
     ``norm`` (fp32 accumulate, input dtype out). The MoE chain folds this into
     ``weighted_reduce`` instead; this is the standalone form."""
     return _launch_rms_norm(x, weight, eps, norm, write_rows=True)
 
 
-def rms_inv_rows(
-    x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6, norm: str = "rms_norm"
-) -> torch.Tensor:
+def rms_inv_rows(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6, norm: str = "rms_norm") -> torch.Tensor:
     """The ``(S,)`` fp32 ``rsqrt(mean + eps)`` of each row under ``norm`` — the half of
     ``rms_norm_rows`` a consumer that already reads the rows needs, so the rows are never
     written back."""

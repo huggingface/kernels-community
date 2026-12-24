@@ -3,7 +3,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-sage_blackwell = kernels.get_kernel("kernels-community/sage-blackwell", version=1)
+sage_blackwell = kernels.get_kernel("SageAttention/sage-blackwell", version=1)
 
 sageattn3_blackwell = sage_blackwell.sageattn3_blackwell
 
