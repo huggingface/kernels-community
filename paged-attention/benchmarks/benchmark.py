@@ -3,160 +3,60 @@ import torch
 from kernels.benchmark import Benchmark
 
 
-def ref_masked_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    scale: float,
-) -> torch.Tensor:
-    # query: (q, h, d), key: (k, h, d), value: (k, h, d)
-    # Transpose to (h, q, d) and (h, k, d) for batched matmul
-    q = query.transpose(0, 1)  # (h, q, d)
-    k = key.transpose(0, 1)  # (h, k, d)
-    v = value.transpose(0, 1)  # (h, k, d)
-
-    # Compute attention scores: (h, q, d) @ (h, d, k) -> (h, q, k)
-    attn_weights = (scale * torch.matmul(q, k.transpose(-1, -2))).float()
-    attn_weights = torch.softmax(attn_weights, dim=-1).to(value.dtype)
-
-    # Compute output: (h, q, k) @ (h, k, d) -> (h, q, d)
-    out = torch.matmul(attn_weights, v)
-
-    # Transpose back to (q, h, d)
-    return out.transpose(0, 1)
-
-
-def ref_paged_attention(
-    query: torch.Tensor,
-    key_cache: torch.Tensor,
-    value_cache: torch.Tensor,
-    block_tables: torch.Tensor,
-    seq_lens: torch.Tensor,
-    scale: float,
-) -> torch.Tensor:
-    num_seqs = query.shape[0]
-    num_heads = query.shape[1]
-    head_size = query.shape[2]
-    block_size = value_cache.shape[3]
-    max_seq_len = int(seq_lens.max().item())
-
-    # Create position indices for all sequences up to max_seq_len
-    positions = torch.arange(max_seq_len, device=query.device)
-    block_indices = positions // block_size  # (max_seq_len,)
-    block_offsets = positions % block_size  # (max_seq_len,)
-
-    # Gather block numbers for all sequences: (num_seqs, max_seq_len)
-    block_numbers = block_tables[:, block_indices.long()]
-
-    # Flatten for gathering: (num_seqs * max_seq_len,)
-    flat_block_numbers = block_numbers.reshape(-1)
-    flat_offsets = block_offsets.repeat(num_seqs)
-
-    # Gather keys: key_cache is (num_blocks, num_heads, head_size // x, block_size, x)
-    # Index into [block_number, :, :, offset, :] and reshape
-    keys = key_cache[flat_block_numbers, :, :, flat_offsets, :]
-    keys = keys.reshape(num_seqs, max_seq_len, num_heads, head_size)
-    keys = keys.transpose(1, 2)  # (num_seqs, num_heads, max_seq_len, head_size)
-
-    # Gather values: value_cache is (num_blocks, num_heads, head_size, block_size)
-    values = value_cache[flat_block_numbers, :, :, flat_offsets]
-    values = values.reshape(num_seqs, max_seq_len, num_heads, head_size)
-    values = values.transpose(1, 2)  # (num_seqs, num_heads, max_seq_len, head_size)
-
-    # Query: (num_seqs, num_heads, head_size) -> (num_seqs, num_heads, 1, head_size)
-    q = query.unsqueeze(2)
-
-    # Compute attention scores: (num_seqs, num_heads, 1, head_size) @ (num_seqs, num_heads, head_size, max_seq_len)
-    attn_weights = (scale * torch.matmul(q, keys.transpose(-1, -2))).float()
-
-    # Create causal mask for variable sequence lengths
-    # Mask out positions beyond seq_len for each sequence
-    seq_mask = positions.unsqueeze(0) >= seq_lens.unsqueeze(
-        1
-    )  # (num_seqs, max_seq_len)
-    seq_mask = seq_mask.unsqueeze(1).unsqueeze(2)  # (num_seqs, 1, 1, max_seq_len)
-    attn_weights = attn_weights.masked_fill(seq_mask, float("-inf"))
-
-    attn_weights = torch.softmax(attn_weights, dim=-1).to(values.dtype)
-
-    # Compute output: (num_seqs, num_heads, 1, max_seq_len) @ (num_seqs, num_heads, max_seq_len, head_size)
-    out = torch.matmul(attn_weights, values)
-
-    return out.squeeze(2)  # (num_seqs, num_heads, head_size)
-
-
 class PagedAttentionBenchmark(Benchmark):
-    seed: int = 42
+    seed = 42
 
-    def setup(self):
-        num_seqs = 4
-        num_heads = 8
-        head_size = 64
-        block_size = 16
-        max_seq_len = 128
-        num_blocks = 64
-        dtype = torch.float16
-
-        self.num_heads = num_heads
-        self.block_size = block_size
-        self.max_seq_len = max_seq_len
-        self.scale = 1.0 / (head_size**0.5)
-
-        # Query tensor (current token)
-        self.query = torch.randn(
-            num_seqs, num_heads, head_size, device=self.device, dtype=dtype
+    def _setup(self, model, lengths, heads, kv_heads, head_dim, *, blocks=None):
+        batch = len(lengths)
+        self.block_size = 16
+        self.max_seq_len = max(lengths)
+        self.kv_heads = kv_heads
+        self.scale = head_dim**-0.5
+        self.params = dict(
+            phase="decode",
+            batch=batch,
+            seq_len=1,
+            context_lengths=lengths,
+            heads=heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            block_size=self.block_size,
+            dtype="float16",
         )
+        if model:
+            self.params["model"] = model
 
-        # KV cache with proper layout for the kernel
-        # x = 16 // element_size, for float16 x = 8
-        x = 16 // torch.tensor([], dtype=dtype).element_size()
+        pages = (self.max_seq_len + self.block_size - 1) // self.block_size
+        num_blocks = blocks or batch * pages
+        kw = dict(device=self.device, dtype=torch.float16)
+        self.query = torch.randn(batch, heads, head_dim, **kw)
+        # The kernel stores keys in 16-byte vectors.
+        x = 16 // self.query.element_size()
         self.key_cache = torch.randn(
-            num_blocks,
-            num_heads,
-            head_size // x,
-            block_size,
-            x,
-            device=self.device,
-            dtype=dtype,
+            num_blocks, kv_heads, head_dim // x, self.block_size, x, **kw
         )
         self.value_cache = torch.randn(
-            num_blocks,
-            num_heads,
-            head_size,
-            block_size,
-            device=self.device,
-            dtype=dtype,
+            num_blocks, kv_heads, head_dim, self.block_size, **kw
         )
-
-        # Block tables: mapping from sequences to memory blocks
-        max_num_blocks_per_seq = (max_seq_len + block_size - 1) // block_size
-        self.block_tables = torch.randint(
-            0,
-            num_blocks,
-            (num_seqs, max_num_blocks_per_seq),
-            device=self.device,
-            dtype=torch.int32,
-        )
-
-        # Sequence lengths
-        self.seq_lens = torch.tensor(
-            [64, 96, 48, 128], device=self.device, dtype=torch.int32
-        )
-
-        # KV scales
-        self.k_scale = torch.tensor(1.0, dtype=torch.float32, device=self.device)
-        self.v_scale = torch.tensor(1.0, dtype=torch.float32, device=self.device)
-
-        # Output tensor
+        indices = dict(device=self.device, dtype=torch.int32)
+        if blocks is None:
+            # Each request owns distinct, non-contiguous cache pages.
+            self.block_tables = torch.randperm(num_blocks, **indices).view(batch, pages)
+        else:
+            # Original synthetic workloads allow shared pages.
+            self.block_tables = torch.randint(0, num_blocks, (batch, pages), **indices)
+        self.seq_lens = torch.tensor(lengths, **indices)
+        self.k_scale = torch.tensor(1.0, device=self.device)
+        self.v_scale = torch.tensor(1.0, device=self.device)
         self.out = torch.empty_like(self.query)
 
-    def benchmark_base(self):
+    def _run(self):
         self.kernel.paged_attention_v1(
             self.out,
             self.query,
             self.key_cache,
             self.value_cache,
-            num_kv_heads=self.num_heads,
+            num_kv_heads=self.kv_heads,
             scale=self.scale,
             block_tables=self.block_tables,
             seq_lens=self.seq_lens,
@@ -168,96 +68,59 @@ class PagedAttentionBenchmark(Benchmark):
             v_scale=self.v_scale,
         )
 
-    def verify_base(self) -> torch.Tensor:
-        return ref_paged_attention(
-            self.query,
-            self.key_cache,
-            self.value_cache,
-            self.block_tables,
-            self.seq_lens,
-            self.scale,
+    def _reference(self):
+        batch, heads, dim = self.query.shape
+        pos = torch.arange(self.max_seq_len, device=self.device)
+        pages = self.block_tables[:, pos // self.block_size]
+        offsets = pos % self.block_size
+        keys = self.key_cache[pages, :, :, offsets, :].reshape(
+            batch, self.max_seq_len, self.kv_heads, dim
         )
+        values = self.value_cache[pages, :, :, offsets]
+        # Group query heads sharing a KV head instead of expanding the cache.
+        q = self.query.view(batch, self.kv_heads, heads // self.kv_heads, dim)
+        scores = (q @ keys.permute(0, 2, 3, 1)).float() * self.scale
+        mask = pos >= self.seq_lens[:, None]
+        scores.masked_fill_(mask[:, None, None], -torch.inf)
+        weights = scores.softmax(dim=-1).to(values.dtype)
+        return (weights @ values.transpose(1, 2)).reshape_as(self.query)
+
+    def setup_base(self):
+        self._setup(None, [64, 96, 48, 128], 8, 8, 64, blocks=64)
 
     def setup_large(self):
-        num_seqs = 16
-        num_heads = 32
-        head_size = 128
-        block_size = 16
-        max_seq_len = 512
-        num_blocks = 256
-        dtype = torch.float16
+        # Keep cache lengths identical across GPUs. A CUDA RNG seed alone
+        # does not guarantee the same draws on devices with different SM counts.
+        lengths = [
+            64,
+            425,
+            96,
+            512,
+            207,
+            310,
+            131,
+            287,
+            470,
+            175,
+            381,
+            96,
+            252,
+            338,
+            413,
+            194,
+        ]
+        self._setup(None, lengths, 32, 32, 128, blocks=256)
 
-        self.num_heads = num_heads
-        self.block_size = block_size
-        self.max_seq_len = max_seq_len
-        self.scale = 1.0 / (head_size**0.5)
+    def setup_qwen3_0_6b(self):
+        self._setup("Qwen3-0.6B", [512], 16, 8, 128)
 
-        self.query = torch.randn(
-            num_seqs, num_heads, head_size, device=self.device, dtype=dtype
-        )
+    def setup_qwen3_8b(self):
+        self._setup("Qwen3-8B", [512, 1024, 1536, 2048], 32, 8, 128)
 
-        x = 16 // torch.tensor([], dtype=dtype).element_size()
-        self.key_cache = torch.randn(
-            num_blocks,
-            num_heads,
-            head_size // x,
-            block_size,
-            x,
-            device=self.device,
-            dtype=dtype,
-        )
-        self.value_cache = torch.randn(
-            num_blocks,
-            num_heads,
-            head_size,
-            block_size,
-            device=self.device,
-            dtype=dtype,
-        )
+    def setup_qwen3_32b(self):
+        self._setup("Qwen3-32B", [2048, 4096], 64, 8, 128)
 
-        max_num_blocks_per_seq = (max_seq_len + block_size - 1) // block_size
-        self.block_tables = torch.randint(
-            0,
-            num_blocks,
-            (num_seqs, max_num_blocks_per_seq),
-            device=self.device,
-            dtype=torch.int32,
-        )
-
-        # Variable sequence lengths
-        self.seq_lens = torch.randint(
-            64, max_seq_len + 1, (num_seqs,), device=self.device, dtype=torch.int32
-        )
-
-        self.k_scale = torch.tensor(1.0, dtype=torch.float32, device=self.device)
-        self.v_scale = torch.tensor(1.0, dtype=torch.float32, device=self.device)
-
-        self.out = torch.empty_like(self.query)
-
-    def benchmark_large(self):
-        self.kernel.paged_attention_v1(
-            self.out,
-            self.query,
-            self.key_cache,
-            self.value_cache,
-            num_kv_heads=self.num_heads,
-            scale=self.scale,
-            block_tables=self.block_tables,
-            seq_lens=self.seq_lens,
-            block_size=self.block_size,
-            max_seq_len=self.max_seq_len,
-            alibi_slopes=None,
-            kv_cache_dtype="auto",
-            k_scale=self.k_scale,
-            v_scale=self.v_scale,
-        )
-
-    def verify_large(self) -> torch.Tensor:
-        return ref_paged_attention(
-            self.query,
-            self.key_cache,
-            self.value_cache,
-            self.block_tables,
-            self.seq_lens,
-            self.scale,
-        )
+    benchmark_base = benchmark_large = _run
+    verify_base = verify_large = _reference
+    benchmark_qwen3_0_6b = benchmark_qwen3_8b = benchmark_qwen3_32b = _run
+    verify_qwen3_0_6b = verify_qwen3_8b = verify_qwen3_32b = _reference
