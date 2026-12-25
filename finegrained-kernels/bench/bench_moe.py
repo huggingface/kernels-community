@@ -11,42 +11,40 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""finegrained-kernels bench — local build vs upstream finegrained-fp8 (rev v4) + reference impls.
+"""finegrained-kernels bench — the local build against every third-party kernel that runs each
+checkpoint format, and against transformers main (the integration finegrained-kernels replaces).
 
-The **finegrained-kernels** arm is the local kernel; **finegrained-fp8** is the upstream hub
-build (``kernels-community/finegrained-fp8`` @ ``v4``, which has the fused MoE + MX paths).
 By default the finegrained-kernels arm feeds PRE-SWIZZLED (SWIZZLE_32_4_4) MX weight scales, so
-its numbers reflect the tcgen05 fast path (set ``PRESWIZZLE=0`` for the affine path). Writes
+its numbers reflect the tcgen05 fast path (pass ``--no-preswizzle`` for the affine path). Writes
 ``bench/bench_moe.csv`` (all 3 modes) + ``bench/bench_moe.png`` beside this file.
 
-Rows (each row = decode | prefill subplot pair in the figure):
-  quantized           moe_fused_*    finegrained-kernels vs finegrained-fp8 vs transformers@main vs DeepGEMM
-                                     — every impl at its best: fused where it has one, and
-                                     transformers@main contributes its two-GEMM experts dispatch
-  unquantized (BF16)  finegrained-kernels fused vs transformers grouped_mm/batched_mm vs SonicMoE
-                      vs DeepGEMM grouped BF16
-  linear quantized      matmul_2d, one qkv-proj-shaped linear (N=3H, K=H) per model in
-                      its deployment format — FP8 128x128 (finegrained-kernels/finegrained-fp8/DeepGEMM), MXFP4
-                      W4A4 (finegrained-kernels W4A4, finegrained-fp8 W4A8, DeepGEMM FP4), NVFP4
-                      (finegrained-kernels only),
-                      MXFP8 (finegrained-kernels/finegrained-fp8)
+Rows, each a decode and a prefill panel in the figure (activation-quantized and weight-only
+recipes get separate panels):
+  quantized           moe_fused_*: MoE experts per checkpoint format, every arm at its best (fused
+                      where it has a fused path; transformers@main runs its experts dispatch)
+  unquantized (BF16)  the same roster in BF16
+  linear quantized    matmul_2d: one qkv-proj-shaped linear per model in its deployment format
 
-MoE problems (real model shapes; one base model per format, same roster BF16'd for
-the unquantized row; baselines per problem):
-  deepseek-ai/DeepSeek-V4  MXFP4 W4A8         finegrained-fp8, DeepGEMM FP4, TRT-LLM (MxFP4xMxFP8)
-  openai/GPT-OSS-120B      full MXFP4 (W4A4)  OpenAI triton_kernels, TRT-LLM (MxFP4xBf16) —
-                                              finegrained-fp8 lacks W4A4 AND its kernels
-                                              can't run K=2880 (no BK-divides-K guard)
-  nvidia/GLM-5.2-NVFP4     NVFP4 (W4A4)       TRT-LLM (NvFP4xNvFP4), torch.scaled_grouped_mm
-  deepseek-ai/DeepSeek-V3  FP8 W8A8 (128x128) finegrained-fp8, DeepGEMM FP8, vLLM, TRT-LLM — UE8M0
-                                              block scales (the B200 deployment format;
-                                              DeepGEMM SM100 rejects fp32 scales by design)
-  MiniMaxAI/MiniMax-M3     MXFP8 W8A8         finegrained-fp8 (no TRT-LLM: clamped SwiGLU)
+Rivals, one module per library under ``arms/`` (each quantizes/prepares with its own stack; parity is checked
+against ours; bench/README.md lists every library's arms and formats):
+  arms/deepgemm.py         DeepGEMM FP8 / FP4 / BF16 (transformers' integration)
+  arms/vllm.py             vLLM fused_moe, Marlin, CUTLASS GEMMs
+  arms/humming.py          humming (vLLM's Humming backend)
+  arms/flashinfer.py       FlashInfer TRT-LLM routed MoE, CUTLASS fused MoE, mm_fp4 / mm_mxfp8
+  arms/pytorch.py          torch.nn.functional.scaled_(grouped_)mm, runtime dequant + BF16 GEMM
+  arms/hf_transformers.py  transformers@main (finegrained_fp8) and BF16 grouped_mm / batched_mm
+  arms/triton_kernels.py   OpenAI triton_kernels (MXFP4)
+  arms/sonicmoe.py, arms/megablocks.py, arms/fbgemm.py
+  arms/finegrained.py      ours, plus the dequantize + BF16 GEMM reference arms
+Every rival is import-guarded: a missing package skips its arm.
 
-The TRT-LLM arms are FlashInfer's ``trtllm_*_routed_moe`` kernels — the backends vLLM's
+The FP8/FP4 TRT-LLM arms are FlashInfer's ``trtllm_*_routed_moe`` kernels — the backends vLLM's
 serving path dispatches to on Blackwell for these quant modes (its own triton fused-MoE
-covers only bf16 and block-FP8). Weight prep and activation quant come from THEIR stack,
+covers bf16 and FP8). Weight prep and activation quant come from THEIR stack,
 so each bar is that integration end-to-end.
+
+Normal runs tune FlashInfer tactics before timing; --smoke uses its default tactic. These are layer
+microbenchmarks, not downloaded-checkpoint accuracy or serving throughput.
 
 Every (row, problem, regime, impl) cell runs in THREE modes:
   eager      do_bench on the plain call
@@ -56,19 +54,15 @@ Every (row, problem, regime, impl) cell runs in THREE modes:
 CUDA modes rotate banks (MoE: rerouted experts of one stack; dense: weight copies) whose active weights exceed twice L2.
 Elapsed latency is normalized per invocation; cache eviction is never timed.
 
-Regimes: decode T=1 and prefill T=8192 (routed through top_k experts; attn row: M=T).
+Regimes: decode T=1 and prefill T=8192 (routed through top_k experts; linear rows: M=T).
 
 --smoke: fast everything-compiles pass — FINEGRAINED_AUTOTUNE_CONFIG=fast (unless one is already set)
 and a 256-token prefill.
 
-Baselines ("all kinds"): finegrained-fp8 (upstream), DeepGEMM (fp8/fp4/bf16), transformers
-grouped_mm/batched_mm (torch._grouped_mm / torch.bmm, the BF16 torch path), SonicMoE, OpenAI
-triton_kernels (MXFP4), and torch.scaled_grouped_mm (the cuBLAS quantized-prefill path). Each
-is import-guarded; a missing dependency skips that baseline.
-
 Run: python bench/bench_moe.py                         (all rows, single GPU)
-     python bench/bench_moe.py --gpus 8                (shard problems across 8 GPUs, one process per GPU)
-     python bench/bench_moe.py --gpus 5 --devices 3,4,5,6,7  (pin those shards to GPUs 3-7)
+     python bench/bench_moe.py --gpus 8                (8 GPUs take cases from one shared queue, a fresh process
+     per case)
+     python bench/bench_moe.py --gpus 5 --devices 3,4,5,6,7  (the same queue on GPUs 3-7)
      python bench/bench_moe.py --smoke                 (fast compile check)
      python bench/bench_moe.py --no-preswizzle         (affine MX scales instead of the fast path)
      python bench/bench_moe.py gpt-oss                 (substring filter on row/problem names)
@@ -78,204 +72,83 @@ Run: python bench/bench_moe.py                         (all rows, single GPU)
 """
 
 import csv
+
 import os
 import random
+import re
+import statistics
 import subprocess
+import threading
 import sys
-from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 
-import argparse
+from textwrap import fill
 
-_parser = argparse.ArgumentParser(
-    description="MoE bench: finegrained-kernels vs finegrained-fp8 + references, on real model shapes.",
-    epilog="Outputs land beside the script: bench_moe.csv + bench_moe.png (a filtered run writes "
-    "bench_moe_partial.*; --mock writes bench_moe_mock.*).",
+import torch
+
+from torch.nn.functional import ScalingType, SwizzleType
+
+from common import (
+    ACCELERATOR,
+    ARGS,
+    DEVICE,
+    DEVICE_MASK_ENV,
+    FILTERS,
+    GPUS,
+    MOCK,
+    ONLY_ARMS,
+    PRESWIZZLE,
+    REPLOT,
+    SMOKE,
+    TRUSTED,
+    _HERE,
+    _MX_WEIGHTS,
+    _SHARD,
+    _activation_format,
+    _dequant_weight,
+    _glu,
+    _mark_static,
+    _quantized_acts,
+    _static_act_kwargs,
+    hubs,
 )
-_parser.add_argument(
-    "filters",
-    nargs="*",
-    metavar="FILTER",
-    help="substring filter(s) on row/problem names (e.g. gpt-oss, 'linear quantized')",
+import finegrained_kernels as fgm
+from finegrained_kernels.autotune.timing import active_experts, do_bench, free_device_bytes, rotation_count
+from kernels import get_kernel
+from utils import WEIGHTS, make_weights
+from arms.finegrained import _fg_dequant, loadtime_dequant_arm, moe_fused_arm, moe_unfused_arm, runtime_dequant_arm
+from arms.pytorch import torch_arm
+from arms.hf_transformers import transformers_arm, transformers_main_arm
+from arms.deepgemm import deepgemm_arm, deepgemm_bf16_arm, deepgemm_fp8_fp4_linear
+from arms.sonicmoe import sonicmoe_arm
+from arms.triton_kernels import _tfmx, triton_kernels_arm
+from arms.megablocks import megablocks_arm
+from arms.vllm import (
+    _vllm_linear_arm,
+    _vllm_swigluoai,
+    fused_marlin_moe,
+    marlin_moe_arm,
+    vllm_fused_experts,
+    vllm_moe_arm,
 )
-_parser.add_argument(
-    "--gpus",
-    type=int,
-    default=1,
-    help="shard the problems across this many GPUs, one process per GPU; the "
-    "coordinator merges the shard CSVs and plots (default 1: run inline)",
+from arms.humming import _humming, _humming_linear_arm, humming_moe_arm
+from arms.flashinfer import (
+    _fi_cutlass_moe,
+    _fi_mm_fp4,
+    _flashinfer_linear_arm,
+    flashinfer_cutlass_moe_arm,
+    trtllm_fp8_block_scale_routed_moe,
+    trtllm_moe_arm,
+    trtllm_per_tensor_arm,
 )
-_parser.add_argument(
-    "--devices",
-    default="",
-    help="comma-separated physical GPUs for the shards (default 0..gpus-1); shard g "
-    "still owns tasks where i %% gpus == g, only the device it runs on changes",
-)
-_parser.add_argument(
-    "--smoke", action="store_true", help="fast everything-compiles pass: fast-mode tunes and a 256-token prefill"
-)
-_parser.add_argument(
-    "--mock",
-    action="store_true",
-    help="no GPU, no kernels: random-but-plausible latencies and parity so the figure "
-    "(layout, crash markers, hatching) can be validated in seconds",
-)
-_parser.add_argument(
-    "--replot", action="store_true", help="skip benching, rebuild the figure from the existing bench_moe.csv"
-)
-_parser.add_argument(
-    "--no-preswizzle",
-    dest="preswizzle",
-    action="store_false",
-    help="bench the affine (row-major) MX scale path instead of the pre-swizzled SWIZZLE_32_4_4 tcgen05 fast path",
-)
-_parser.add_argument(
-    "--suffix",
-    default=None,
-    help="output-name suffix (bench_moe<suffix>.csv/png) so filtered rows can run "
-    "concurrently on separate GPUs without racing for the same partial files",
-)
-ARGS = _parser.parse_args()
-FILTERS = ARGS.filters
-GPUS = ARGS.gpus
-SMOKE = ARGS.smoke
-MOCK = ARGS.mock
-REPLOT = ARGS.replot
-# BENCH_SHARD="g/n" marks a worker subprocess spawned by the --gpus coordinator (owns tasks where
-# i % n == g); it is the one switch that stays in the environment because the coordinator sets it.
-_SHARD = os.environ.get("BENCH_SHARD")
-if SMOKE:
-    os.environ.setdefault("FINEGRAINED_AUTOTUNE_CONFIG", "fast")
-
-import torch  # noqa: E402
-
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_ROOT = os.path.dirname(_HERE)
-sys.path.insert(0, os.path.join(_ROOT, "torch-ext"))
-sys.path.insert(0, os.path.join(_ROOT, "tests"))
-import finegrained_kernels as fgm  # noqa: E402  local branch
-from finegrained_kernels.autotune.timing import active_experts, do_bench, free_device_bytes, rotation_count  # noqa: E402
-from kernels import get_kernel  # noqa: E402
-
-# kernels-community IS a trusted publisher, so the check passes whenever it can reach the Hub
-# — but it verifies by calling get_organization_overview once per load and turns ANY exception
-# from that call into a hard failure, and eight shards starting at once get 429ed. The flag
-# skips the round-trip; it is not a claim about the repos, which the Hub already vouches for.
-TRUSTED = True  # `get_kernel(..., trust_remote_code=)`: True, or an allowlist of repo ids
-
-# --no-preswizzle benches the affine (row-major) MX scale path instead of the pre-swizzled
-# SWIZZLE_32_4_4 tcgen05 fast path. Default on: the finegrained-kernels arm feeds pre-swizzled
-# weight scales so the numbers reflect the max-perf path (the guard rejects non-128 gate/N,
-# so we only swizzle MX weights on 128-aligned dims; everything else stays affine).
-PRESWIZZLE = ARGS.preswizzle
-_MX_WEIGHTS = {"mxfp8", "mxfp8_u8", "mxfp4", "nvfp4"}
 
 
-def _can_preswizzle(cfg):
-    # Deployment feeds ONE pre-swizzled checkpoint to both prefill (grouped) and decode (batched):
-    # the interleaved gate|up + non-gate swizzle round-trips bit-exact on every fused op. Only MX
-    # weights on 128-aligned dims swizzle (the descriptor reads whole 128-row blocks), and only on
-    # CUDA — SWIZZLE_32_4_4 is the tcgen05 layout, so elsewhere the arms take their affine path.
-    return (
-        PRESWIZZLE
-        and torch.accelerator.current_accelerator().type == "cuda"
-        and cfg["weights"] in _MX_WEIGHTS
-        and cfg["H"] % 128 == 0
-        and cfg["I"] % 128 == 0
-    )
+def _torch_arm_enlisted(cfg):
+    """Whether a MoE row runs the ``torch`` (``F.scaled_grouped_mm``) arm: same-family MX weights and
+    quantized activations, the only forms scaled_grouped_mm expresses (see the MoE row's arm list)."""
+    return _quantized_acts(cfg) and cfg["weights"] in _MX_WEIGHTS and cfg["activation_format"] is None
 
 
-# the activation format fed to the forwards, in the kernels' public vocabulary: None follows the
-# weight family (the op resolves it off the weight dtypes), "bf16" is weight-only (raw bf16
-# activations), an explicit format pins a chain (DeepSeek-V4 W4A8 pins "mxfp8").
-def _activation_format(cfg):
-    return cfg["activation_format"]
-
-
-def _quantized_acts(cfg):
-    """Whether the activations are quantized at all (weight-only chains read affine scales and
-    have no quantized-activation baselines)."""
-    return cfg["activation_format"] != "bf16"
-
-
-_NVFP4_GLOBALS = {}
-
-
-def _nvfp4_input_globals(cfg, hidden, gu, gus, gu_g):
-    """Calibrated NVFP4 activation globals ``(act, intermediate)`` — the offline PTQ step every
-    NVFP4 deployment ships. Without the intermediate one the fused requant clips: the SwiGLU
-    output's block amax divided by 6 overruns e4m3's 448 ceiling, the intermediate collapses,
-    and the row measures a saturated forward (measured: rel 1.0 / cos 0.64 vs the bf16 master,
-    0.16 / 0.99 once calibrated). Both stacks read the same pair, so parity stays meaningful.
-    The activation amax is exact; the intermediate one comes from a 64-token / 4-expert
-    sample, cached per problem."""
-    key = (cfg["E"], cfg["H"], cfg["I"], hidden.shape[0])
-    if key not in _NVFP4_GLOBALS:
-        sample = hidden[:64].float()
-        weights = dq_nvfp4_two_level(gu[:4], gus[:4], gu_g[:4]).float()
-        gate_up = torch.einsum("th,eih->eti", sample, weights)
-        inter = _glu(gate_up[..., : cfg["I"]], gate_up[..., cfg["I"] :], cfg)
-
-        def amax(t):
-            return (t.abs().amax() / (6.0 * 448.0)).clamp(min=1e-30).float().reshape(1)
-
-        _NVFP4_GLOBALS[key] = (amax(hidden), amax(inter))
-        _mark_static(*_NVFP4_GLOBALS[key])
-    return _NVFP4_GLOBALS[key]
-
-
-def _nvfp4_kwargs(cfg, hidden, gu, gus, gu_g):
-    """The calibrated globals as forward kwargs (empty for non-NVFP4 rows)."""
-    if cfg["weights"] != "nvfp4":
-        return {}
-    act_g, inter_g = _nvfp4_input_globals(cfg, hidden, gu, gus, gu_g)
-    return dict(gate_up_proj_input_global_scale=act_g, down_proj_input_global_scale=inter_g)
-
-
-def _preswizzle_moe_scale(scale):
-    """Per-expert SWIZZLE_32_4_4 of a grouped MX weight scale ``(E, rows, K//G)`` -> the swizzled
-    artifact the tcgen05 fast path reads (the library helper owns the expert-stack and byte-view
-    contracts). Done once at arm setup (not timed).
-
-    No ``gate`` argument: the interleaved gate|up layout made a gated scale slab just the ungated
-    one at doubled extent, so the 6-D gate-interleaved artifact is gone. The parameter outlived it
-    as a REQUIRED arg that two of four call sites did not pass, which took the finegrained-kernels
-    arm out of every preswizzle row with a setup TypeError."""
-    return fgm.swizzle_mx_scales(scale)
-
-
-from utils import WEIGHTS, dq_nvfp4_two_level, make_weights  # noqa: E402  tests/utils.py registry
-from transformers.integrations.deepgemm import (  # noqa: E402
-    deepgemm_bf16_experts_forward,
-    deepgemm_fp8_fp4_experts_forward,
-    deepgemm_fp8_fp4_linear,
-)
-from transformers.integrations.moe import (  # noqa: E402
-    batched_mm_experts_forward,
-    grouped_mm_experts_forward,
-)
-from transformers.integrations.finegrained_fp8 import (  # noqa: E402
-    fp8_batched_mm_experts_forward,
-    fp8_grouped_mm_experts_forward,
-)
-from transformers.integrations.sonicmoe import sonicmoe_experts_forward  # noqa: E402
-
-# vLLM's triton fused-MoE kernel — its bf16 serving path (DeepGEMM/CUTLASS/FlashInfer are its
-# quantized backends). Soft import off the local checkout; the arm is enlisted only when it
-# resolves. Tuned tile configs for the roster's shapes ship in bench/vllm_configs — vLLM has
-# no B200 bf16 JSONs for them and would silently fall back to heuristic defaults (measured
-# 12-23% slow at prefill).
-os.environ.setdefault("VLLM_TUNED_CONFIG_FOLDER", os.path.join(_HERE, "vllm_configs"))
-sys.path.insert(0, os.path.expanduser("~/vllm"))
-try:
-    from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts as vllm_fused_experts  # noqa: E402
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation as _VllmAct  # noqa: E402
-    from vllm.model_executor.layers.fused_moe.config import fp8_w8a8_moe_quant_config as _vllm_fp8_qc  # noqa: E402
-
-    # noqa: E402
-    from vllm.model_executor.layers.quantization.utils.fp8_utils import per_token_group_quant_fp8 as _vllm_group_quant
-    from vllm._custom_ops import scaled_fp8_quant as _vllm_tensor_quant  # noqa: E402
-except ImportError:
-    vllm_fused_experts = None
 # kernels-community/nvfp4-gemm — the dense NVFP4 GEMM behind transformers' `NVFP4Linear`
 # (upstream #47883). Linear-only: it never sees an MoE, because experts are fused 3-D
 # parameters rather than nn.Linear. Benched here two ways — as a 2D GEMM against our
@@ -284,16 +157,9 @@ except ImportError:
 try:
     from transformers.integrations.hub_kernels import lazy_load_kernel as _hub_kernel  # noqa: E402
 
-    _nvfp4_gemm = _hub_kernel("nvfp4")
+    hubs.nvfp4_gemm = None  # loaded only by an NVFP4 dense task
 except Exception:
-    _nvfp4_gemm = None
-# megablocks dropless-MoE (dMoE) — the hub build, NOT a local pip install: megablocks pins an
-# older torch, so installing it from source downgrades the environment out from under every other
-# arm. Loaded like the rest of the roster.
-try:
-    _megablocks = get_kernel("kernels-community/megablocks", version=1, trust_remote_code=TRUSTED)
-except Exception:
-    _megablocks = None
+    hubs.nvfp4_gemm = None
 
 
 # FlashInfer TRT-LLM fused MoE (NVIDIA's Blackwell serving kernels) — installed --no-deps
@@ -333,72 +199,35 @@ def _check_cuda_home():
 if not (MOCK or REPLOT):
     _check_cuda_home()
 
-
-try:
-    # the JIT'd module dlopens libcudart.so.12 by name — preload it into global scope
-    # (torch keeps its copy private)
-    import ctypes
-    import glob  # noqa: E402
-
-    _cudart = glob.glob(os.path.join(os.environ.get("CUDA_HOME", ""), "lib64/libcudart.so.12*")) or glob.glob(
-        os.path.join(os.path.dirname(torch.__file__), "../nvidia/cuda_runtime/lib/libcudart.so.12*")
-    )
-    ctypes.CDLL(_cudart[0], mode=ctypes.RTLD_GLOBAL)
-    from flashinfer.fused_moe import Fp8QuantizationType as _FiQuantType  # noqa: E402
-    from flashinfer.fused_moe import WeightLayout as _FiWeightLayout  # noqa: E402
-    from flashinfer.fused_moe import RoutingMethodType as _FiRouting  # noqa: E402
-    from flashinfer.fused_moe import trtllm_fp8_block_scale_routed_moe  # noqa: E402
-    from flashinfer.fused_moe import trtllm_fp8_per_tensor_scale_moe  # noqa: E402
-    from flashinfer import mxfp8_quantize as _fi_mxfp8_quantize  # noqa: E402
-    from flashinfer import reorder_rows_for_gated_act_gemm as _fi_reorder  # noqa: E402
-    from flashinfer import shuffle_matrix_a as _fi_shuffle_a  # noqa: E402
-    from flashinfer import shuffle_matrix_sf_a as _fi_shuffle_sf_a  # noqa: E402
-    from flashinfer import fp4_quantize as _fi_fp4_quantize  # noqa: E402
-    from flashinfer.fp4_quantization import block_scale_interleave as _fi_sf_interleave  # noqa: E402
-    from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe  # noqa: E402
-    from flashinfer.fused_moe.core import (  # noqa: E402
-        _maybe_get_cached_w3_w1_permute_indices as _fi_w13_permute,
-        get_w2_permute_indices_with_cache as _fi_w2_permute,
-    )
-except Exception:
-    trtllm_fp8_block_scale_routed_moe = None
-
-
-UPSTREAM_FP8_LABEL = "v4"  # the legend suffix: the hub tag the pinned snapshot was published under
-# The `v4` tag was rebuilt on 2026-09-13 with a new op-namespace id (same kernel source). That
-# re-keys the upstream tuner's caches, and its cold search on the MX grouped rows (DeepSeek-V4
-# W4A8, MiniMax-M3 MXFP8) hits a config that traps with a misaligned address on this stack; the
-# upstream tuner has no trap fences, so the fault poisons the shard's CUDA context and blanks every
-# later cell. Pin the snapshot the committed figure measured (identical source, warm crowns).
-UPSTREAM_FP8_REV = "29083040812e244b390757d6198e2889fe551d13"
-upstream_fp8 = (
-    None
-    if (MOCK or REPLOT)
-    else get_kernel("kernels-community/finegrained-fp8", revision=UPSTREAM_FP8_REV, trust_remote_code=TRUSTED)
-)
-
-# OpenAI triton_kernels (matmul_ogs) — the MXFP4 experts path transformers uses for
-# GPT-OSS. Loaded like finegrained-fp8; its module-level handle drives the mxfp4 swizzle helpers.
-if not (MOCK or REPLOT):
-    import transformers.integrations.mxfp4 as _tfmx
-
-    triton_kernels_hub = get_kernel("kernels-community/gpt-oss-triton-kernels", version=1, trust_remote_code=TRUSTED)
-    _tfmx.triton_kernels_hub = triton_kernels_hub
-
-DEVICE = torch.accelerator.current_accelerator().type if hasattr(torch, "accelerator") else "cuda"
-if DEVICE not in ("cuda", "xpu"):
-    raise RuntimeError(f"unsupported accelerator {DEVICE!r}; this benchmark needs cuda or xpu")
-# Only the device-visibility knob for the sharded runner is backend-specific; every other
-# accelerator call goes through torch.accelerator.
-DEVICE_MASK_ENV = {"cuda": "CUDA_VISIBLE_DEVICES", "xpu": "ZE_AFFINITY_MASK"}[DEVICE]
-ACCELERATOR = torch.get_device_module(DEVICE)
 DECODE_TOKENS = 1
+BATCH_TOKENS = 64
 PREFILL_TOKENS = 256 if SMOKE else 8192
+# (regime, tokens, MoE through the grouped kernels). "batch" is serving decode at a batch of 64: a few
+# routed rows per expert, where re-reading an expert's weights per row (the batched kernels) loses
+# to tiling its rows together.
+REGIMES = tuple(
+    r
+    for r in (("decode", DECODE_TOKENS, False), ("batch", BATCH_TOKENS, True), ("prefill", PREFILL_TOKENS, True))
+    if ARGS.regimes is None or r[0] in ARGS.regimes.split(",")
+)
+REGIME_TOKENS = {"decode": DECODE_TOKENS, "batch": BATCH_TOKENS, "prefill": PREFILL_TOKENS}
 
 # fixed left-to-right model order for every figure row (matched by base-model prefix,
 # so GLM-5.2-NVFP4 and GLM-5.2 both land in the GLM-5.2 slot). Roughly most-baseline-
 # support first, finegrained-kernels-only (GPT-OSS, GLM-NVFP4) last.
-CANONICAL_MODEL_ORDER = ["DeepSeek-V4", "DeepSeek-V3", "MiniMax-M3", "GPT-OSS-120B", "GLM-5.2", "Mistral-4"]
+CANONICAL_MODEL_ORDER = [
+    "DeepSeek-V4",
+    "DeepSeek-V3",
+    "MiniMax-M3",
+    "GPT-OSS-120B",
+    "GLM-5.2",
+    "Mistral-4",
+    "Qwen3-30B-A3B",
+    "Qwen2.5-7B",
+    "Gemma-4-31B",
+    "nemotron-diff",  # yury-kapoyko/nemotron-diff-vlm-8b-w4a8_awq (ModelOpt W4A8 AWQ)
+    "unknown model",  # synthetic shapes with no published checkpoint
+]
 
 # Low-VRAM parts run the same recipes and baselines at /8 experts, /2 dims, INSTEAD OF the
 # full roster rather than alongside it. Selected off the device, not a knob, so a small part
@@ -429,7 +258,7 @@ FULL_MOE_PROBLEMS = {
         top_k=6,
         weights="fp8_128x128_ue8m0",
         activation_format=None,
-        baselines=("finegrained-fp8", "deepgemm", "vllm", "trtllm"),
+        baselines=("transformers@main", "deepgemm", "vllm", "trtllm", "humming"),
         fp8_block=[128, 128],
         block_size=(128, 128),
         act="silu",
@@ -443,7 +272,7 @@ FULL_MOE_PROBLEMS = {
         top_k=6,
         weights="mxfp4",
         activation_format="mxfp8",
-        baselines=("finegrained-fp8", "deepgemm", "trtllm"),
+        baselines=("transformers@main", "deepgemm", "trtllm", "humming"),
         fp8_block=None,
         block_size=None,
         act="silu",
@@ -455,15 +284,13 @@ FULL_MOE_PROBLEMS = {
         # a bf16-act x mxfp4-weight matmul (fp4 weight upcast in-MMA). fgm runs the SAME format via the
         # dedicated weight-only kernels (activation_format="bf16": raw bf16 acts, mxfp4 weight upcast to bf16
         # per-group in-loop, plain bf16 dot). The triton_kernels baseline is the reference W4A16.
-        # (finegrained-fp8 lacks W4A16 AND its MX kernels have no BK-divides-K guard — BK {128,256}
-        # doesn't divide 2880 -> NaN.)
         E=128,
         H=2880,
         I=2880,
         top_k=4,
         weights="mxfp4",
         activation_format="bf16",
-        baselines=("trtllm",),
+        baselines=("trtllm", "vllm_marlin", "humming"),
         fused_extra=("triton_kernels",),
         fp8_block=None,
         block_size=None,
@@ -478,7 +305,7 @@ FULL_MOE_PROBLEMS = {
         top_k=8,
         weights="nvfp4",
         activation_format=None,
-        baselines=("trtllm",),
+        baselines=("trtllm", "flashinfer_cutlass_moe"),
         fp8_block=None,
         block_size=None,
         act="silu",
@@ -494,7 +321,7 @@ FULL_MOE_PROBLEMS = {
         top_k=8,
         weights="fp8_128x128",
         activation_format=None,
-        baselines=("finegrained-fp8", "vllm", "trtllm"),
+        baselines=("transformers@main", "vllm", "trtllm", "humming"),
         fp8_block=[128, 128],
         block_size=(128, 128),
         act="silu",
@@ -505,8 +332,7 @@ FULL_MOE_PROBLEMS = {
         # The only shipped STATIC scheme: its conversion script asserts qscheme_act == "TENSOR"
         # and writes weight_block_size None, so both levels are per tensor — per-expert weight
         # scales and a calibrated activation scale per expert in place of the runtime one.
-        # finegrained-fp8 has no static path and the rest take block scales, so vLLM is the one
-        # comparable arm (parity 4e-3 against us).
+        # vLLM and TRT-LLM's per-tensor entry point are the comparable arms (vLLM parity 4e-3).
         E=128,
         H=4096,
         I=2048,
@@ -518,7 +344,7 @@ FULL_MOE_PROBLEMS = {
         # routes internally — it rejects the packed precomputed routing the block-scale arms
         # pass (it asserts routing_logits dim1 == num_experts), so it takes the logits and
         # Default routing to match the bench's.
-        baselines=("vllm", "trtllm"),
+        baselines=("vllm", "trtllm", "humming"),
         fp8_block=None,
         block_size=None,
         act="silu",
@@ -529,13 +355,14 @@ FULL_MOE_PROBLEMS = {
         # No TRT-LLM arm: this row's activation is the clamped/scaled SwiGLU (alpha 1.702,
         # limit 7.0) and their fp8-block kernel answers a different function with those scalars
         # (see the gate in _run_task) — their fp4 kernel implements them, so GPT-OSS keeps its arm.
+        # Re-checked on FlashInfer 0.6.18: its MXFP8 setup also rejects this shape.
         E=128,
         H=6144,
         I=3072,
         top_k=4,
         weights="mxfp8",
         activation_format=None,
-        baselines=("finegrained-fp8",),
+        baselines=("transformers@main", "humming"),
         fp8_block=None,
         block_size=None,
         act="silu",
@@ -543,7 +370,7 @@ FULL_MOE_PROBLEMS = {
         swiglu_limit=7.0,
     ),
 }
-# the same base-model roster, run as if dequantized to BF16 (one shape per model)
+# BF16 reference roster: one shape per base model.
 FULL_BF16_PROBLEMS = {
     "deepseek-ai/DeepSeek-V4 BF16 (E256 H4096 I2048 top6)": dict(
         E=256,
@@ -626,7 +453,7 @@ SMALL_MOE_PROBLEMS = {
         top_k=6,
         weights="fp8_128x128_ue8m0",
         activation_format=None,
-        baselines=("finegrained-fp8", "deepgemm", "vllm", "trtllm"),
+        baselines=("transformers@main", "deepgemm", "vllm", "trtllm", "humming"),
         fp8_block=[128, 128],
         block_size=(128, 128),
         act="silu",
@@ -640,7 +467,7 @@ SMALL_MOE_PROBLEMS = {
         top_k=6,
         weights="mxfp4",
         activation_format="mxfp8",
-        baselines=("finegrained-fp8", "deepgemm", "trtllm"),
+        baselines=("transformers@main", "deepgemm", "trtllm", "humming"),
         fp8_block=None,
         block_size=None,
         act="silu",
@@ -657,7 +484,7 @@ SMALL_MOE_PROBLEMS = {
         top_k=4,
         weights="mxfp4",
         activation_format="bf16",
-        baselines=("trtllm",),
+        baselines=("trtllm", "humming"),
         fused_extra=("triton_kernels",),
         fp8_block=None,
         block_size=None,
@@ -675,7 +502,7 @@ SMALL_MOE_PROBLEMS = {
         top_k=8,
         weights="fp8_128x128",
         activation_format=None,
-        baselines=("finegrained-fp8", "vllm", "trtllm"),
+        baselines=("transformers@main", "vllm", "trtllm", "humming"),
         fp8_block=[128, 128],
         block_size=(128, 128),
         act="silu",
@@ -689,7 +516,7 @@ SMALL_MOE_PROBLEMS = {
         top_k=4,
         weights="mxfp8",
         activation_format=None,
-        baselines=("finegrained-fp8",),
+        baselines=("transformers@main", "humming"),
         fp8_block=None,
         block_size=None,
         act="silu",
@@ -780,129 +607,143 @@ print(
     f"({len(MOE_PROBLEMS)} quantized + {len(BF16_PROBLEMS)} bf16 rows)"
 )
 
-ATTN_PROBLEMS = {
-    "deepseek-ai/DeepSeek-V4 attn FP8 W8A8 ue8m0 qkv-shaped (N=12288 K=4096)": dict(
+LINEAR_PROBLEMS = {
+    "deepseek-ai/DeepSeek-V4 qkv FP8 W8A8 ue8m0 (N=12288 K=4096)": dict(
         # DeepSeek-V4's attention deploys block-FP8 W8A8 with UE8M0 (power-of-two) scales
         # (only the EXPERTS are mixed W4A8) — routes through the tcgen05 dot_scaled arm.
-        # K=4096 is on the 128 grid, so finegrained-fp8 (block-dyn) and DeepGEMM FP8 both run it.
+        # K=4096 is on the 128 grid, so DeepGEMM FP8 runs it.
         N=12288,
         K=4096,
         weights="fp8_128x128_ue8m0",
         activation_format=None,
         block=[128, 128],
-        baselines=("finegrained-fp8", "deepgemm"),
+        baselines=("deepgemm", "vllm_mm", "humming"),
     ),
-    # (No standalone dense 2D W4A16 row: no prominent model ships dense mxfp4 — gpt-oss's only mxfp4
-    # is its experts (benchmarked as the MoE W4A16 row), and dense 4-bit-weight LLMs deploy GPTQ/AWQ
-    # int4, not mxfp4. The 2D weight-only kernel stays covered by test_ops + the unfused MoE path.)
-    "nvidia/GLM-5.2-NVFP4 attn W4A4 qkv-shaped (N=18432 K=6144)": dict(
+    # GPT-OSS deploys MXFP4 in experts; dense GPTQ/AWQ examples follow below.
+    "nvidia/GLM-5.2-NVFP4 qkv W4A4 (N=18432 K=6144)": dict(
         N=18432,
         K=6144,
         weights="nvfp4",
         activation_format=None,
+        # vLLM's CUTLASS FP4 GEMM and FlashInfer's mm_fp4 (CUTLASS backend), each quantizing the
+        # BF16 weight with its own NVFP4 quantizer (FlashInfer's trtllm backend wants pre-shuffled weights)
         block=None,
-        baselines=(),  # no baseline supports NVFP4
+        baselines=("vllm_mm", "flashinfer_mm"),
     ),
-    "deepseek-ai/DeepSeek-V3 attn FP8 W8A8 fp32 128x128 qkv-shaped (N=21504 K=7168)": dict(
+    "deepseek-ai/DeepSeek-V3 qkv FP8 W8A8 fp32 128x128 (N=21504 K=7168)": dict(
         # DeepSeek-V3 deploys fp32 block scales everywhere (software rescale, not dot_scaled).
         # No deepgemm baseline, for the same reason the V3 MoE row has none: its SM100 path can
         # only consume UE8M0, so the linear rounds each fp32 block scale to a power of two — up to
         # 2x per block, measured 0.53 relative vs every other arm (0.001 on the UE8M0 row below).
         # That is a different computation, so timing it here would compare unlike work; the honest
-        # UE8M0 deepgemm comparison is the DeepSeek-V4 attn row.
+        # UE8M0 deepgemm comparison is the DeepSeek-V4 qkv row.
         N=21504,
         K=7168,
         weights="fp8_128x128",
         activation_format=None,
+        # vLLM's CUTLASS block-FP8 GEMM reads the fp32 block scales as they are
         block=[128, 128],
-        baselines=("finegrained-fp8",),
+        baselines=("vllm_mm", "humming"),
     ),
-    # the dense half of the same per-tensor STATIC export as the Mistral-4 MoE row: its attn
+    # the dense half of the same per-tensor STATIC export as the Mistral-4 MoE row: its qkv
     # linears carry per-tensor weights and a calibrated activation scale, on the 2D op. N is the
     # fused qkv width from the model config (32 q heads + 32 kv heads, all 128-wide, hidden 4096).
-    # finegrained-fp8 has no static path and DeepGEMM's fp8 arms here are block-scaled, but
-    # torch's TensorWise scaled_mm is exactly this quantization granularity, so `torch_mm` bars
+    # DeepGEMM's fp8 arms are block-scaled, but torch's TensorWise scaled_mm is exactly this quantization
+    # granularity, so `torch_mm` bars
     # it. The local arm ROUTES to that same cuBLAS call, so the two are expected to coincide —
     # their diverging is the regression signal.
-    "mistralai/Mistral-4 attn FP8 per-tensor W8A8 static qkv-shaped (N=12288 K=4096)": dict(
+    "mistralai/Mistral-4 qkv FP8 per-tensor W8A8 static (N=12288 K=4096)": dict(
         N=12288,
         K=4096,
         weights="fp8_tensor",
         activation_format=None,
         block=None,
-        baselines=(),
-        static=True,
+        baselines=("vllm_mm", "humming"),
+        static=True,  # vLLM: cutlass_scaled_mm, per-tensor scales
     ),
-    "MiniMaxAI/MiniMax-M3 attn MXFP8 W8A8 qkv-shaped (N=18432 K=6144)": dict(
+    "MiniMaxAI/MiniMax-M3 qkv MXFP8 W8A8 (N=18432 K=6144)": dict(
         N=18432,
         K=6144,
         weights="mxfp8",
         activation_format=None,
+        # DeepGEMM FP8 is 128-block, not group-32 MX; FlashInfer's mm_mxfp8 (CUTLASS) is
         block=None,
-        baselines=("finegrained-fp8",),  # DeepGEMM FP8 is 128-block, not group-32 MX
+        baselines=("flashinfer_mm", "humming"),
     ),
 }
 MODES = ["eager", "cudagraph", "compile"]
 CACHE_POLICY = "rotating_gt_2l2" if DEVICE == "cuda" else "backend_default"
 
+# Picked for separation, not by vendor: a 10-color palette (greedy max-min OKLab distance) assigned so
+# that arms sharing a panel never share a color (every panel's all-pairs dE >= 15.6, colorblind dE
+# >= 11.4). finegrained-kernels is the fixed blue and the most distinct color in every panel: every
+# other color stays >= 22 dE from it. A color may name different arms in different panels, so each
+# panel carries its own legend.
 IMPL_COLORS = {
-    "finegrained-kernels": "#1f77b4",
-    "finegrained-fp8": "#bbbbbb",
-    "deepgemm": "#2ca02c",
-    "deepgemm_bf16": "#2ca02c",
-    "transformers": "#9467bd",
-    "transformers@main": "#7f7f7f",  # transformers main on a quantized checkpoint (status quo)
-    "sonicmoe": "#ff7f0e",
-    "vllm": "#17becf",  # vLLM triton fused-MoE (its bf16 serving kernel)
-    "trtllm": "#76b900",  # FlashInfer TRT-LLM fused MoE (NVIDIA Blackwell serving kernels)
-    "triton_kernels": "#8c564b",  # OpenAI mxfp4 (GPT-OSS) reference
-    "nvfp4_gemm": "#d62728",  # transformers NVFP4Linear kernel (dense 2D row only)
-    "megablocks": "#7f7f7f",  # databricks dropless-MoE (bf16 reference)
-    "torch": "#e377c2",  # torch/cuBLAS F.scaled_grouped_mm (quantized prefill reference)
-    "torch_mm": "#e377c2",  # torch/cuBLAS F.scaled_mm (the attn-row sibling)
+    "finegrained-kernels": "#1f63c6",
+    "deepgemm": "#77ee00",
+    "deepgemm_bf16": "#77ee00",
+    "vllm": "#00aa99",
+    "trtllm": "#dd0000",
+    "trtllm_per_tensor": "#dd0000",
+    "transformers@main": "#dd8800",
+    "torch": "#aa88ff",
+    "flashinfer_cutlass_moe": "#aa0066",
+    "finegrained-kernels-unfused": "#00aa99",
+    "vllm_marlin": "#ffaaff",
+    "triton_kernels": "#aa88ff",
+    "torch_mm": "#dd0000",
+    "nvfp4_gemm": "#00aa99",
+    "vllm_mm": "#dd8800",
+    "flashinfer_mm": "#aa88ff",
+    "sonicmoe": "#dd0000",
+    "transformers": "#ffaaff",
+    "megablocks": "#660044",
+    # an 11th color: humming shares panels with every palette color somewhere (OKLab dE >= 36
+    # from all ten, 54 from finegrained-kernels)
+    "humming": "#000000",
+    # the two reference arms: greys, so the measured stacks keep the palette
+    "runtime_dequant": "#999999",
+    "loadtime_dequant": "#cccccc",
 }
 
 
-def _impl_label(impl, regime):
-    """Legend name. The reference forwards ARE plain torch ops — name them by the op:
-    transformers batched_mm -> torch.bmm (decode) / grouped_mm -> torch._grouped_mm (bf16);
-    ``torch`` -> torch.scaled_grouped_mm (the quantized cuBLAS path). Every other impl
-    (finegrained-kernels, finegrained-fp8, deepgemm, ...) is its own label."""
+_IMPL_LABELS = {
+    "finegrained-kernels-unfused": "finegrained-kernels unfused",
+    "torch": "torch.nn.functional.scaled_grouped_mm",
+    "torch_mm": "torch.nn.functional.scaled_mm",
+    "nvfp4_gemm": "nvfp4-gemm",
+    "vllm_marlin": "vLLM Marlin",
+    "vllm": "vLLM fused_moe",
+    "vllm_mm": "vLLM CUTLASS",
+    "trtllm": "FlashInfer TRT-LLM",
+    "flashinfer_mm": "FlashInfer",
+    "flashinfer_cutlass_moe": "FlashInfer CUTLASS",
+    "humming": "humming (vLLM)",
+    "runtime_dequant": "runtime dequant + BF16 GEMM",
+    "loadtime_dequant": "loadtime dequant + BF16 GEMM",
+}
+# transformers' BF16 experts forward is batched_mm at decode, grouped_mm from a batch up
+_TRANSFORMERS_LABELS = {
+    "decode": "torch.bmm",
+    "batch": "torch.nn.functional.grouped_mm",
+    "prefill": "torch.nn.functional.grouped_mm",
+}
+
+
+def _impl_label(impl, regime=None):
+    """Legend name. The reference forwards ARE plain torch ops, so they are named by the op; every other impl
+    (finegrained-kernels, deepgemm, ...) not in ``_IMPL_LABELS`` is its own label."""
     if impl == "transformers":
-        return "torch.bmm" if regime == "decode" else "torch._grouped_mm"
-    if impl == "torch":
-        return "torch.scaled_grouped_mm"
-    if impl == "torch_mm":
-        return "torch.scaled_mm"
-    # transformers' NVFP4Linear kernel (kernels-community/nvfp4-gemm). One name in both rows:
-    # this label function only sees the regime, not the row, and "(per-expert)" — true of the MoE
-    # rows, where it is looped because that integration has no MoE kernel — is wrong on the dense
-    # attn row. The per-expert framing lives in the row docs instead of a misapplied suffix.
-    if impl == "nvfp4_gemm":
-        return "nvfp4-gemm"
-    if impl == "vllm":
-        return "vLLM fused_moe"
-    if impl == "trtllm":
-        return "TRT-LLM (FlashInfer)"
-    if impl == "finegrained-fp8":
-        return f"finegrained-fp8@{UPSTREAM_FP8_LABEL}"
-    return impl
-
-
-def _mark_static(*tensors):
-    for t in tensors:
-        if t is not None:
-            # a real model holds weights as Parameters (cudagraph-static); closure
-            # tensors would be re-copied into the cudagraph buffers EVERY compiled
-            # call (~150us/GB DtoD, measured 95% of compiled decode) — mark static.
-            # Captured views need their own mark; it is not inherited from their base.
-            torch._dynamo.mark_static_address(t)
+        return _TRANSFORMERS_LABELS.get(regime, "torch.bmm / torch.nn.functional.grouped_mm")
+    return _IMPL_LABELS.get(impl, impl)
 
 
 def build(cfg):
     """Quantized weights for one MoE problem, shared by every impl and row. The GLM-FP8
-    problem uses UE8M0 block scales (finegrained-fp8/finegrained-kernels decode them natively; DeepGEMM SM100
+    problem uses UE8M0 block scales (finegrained-kernels decodes them natively; DeepGEMM SM100
     requires them)."""
+    torch.manual_seed(0)
     E, H, inter = cfg["E"], cfg["H"], cfg["I"]
     if cfg["weights"] == "fp8_128x128_ue8m0":
 
@@ -914,753 +755,53 @@ def build(cfg):
     # single-level FP8/MX formats). Thread it through — dropping it silently ran nvfp4 at global=1.
     gu, gus, gu_g = make(2 * inter, H, E)
     dn, dns, dn_g = make(H, inter, E)
+    if "weight_std" in cfg:
+        gus, dns = gus * cfg["weight_std"], dns * cfg["weight_std"]
     _mark_static(gu, gus, dn, dns)
     return gu, gus, dn, dns, gu_g, dn_g
 
 
 def routing(cfg, tokens):
     torch.manual_seed(0)
-    hidden = torch.randn(tokens, cfg["H"], device=DEVICE, dtype=torch.bfloat16)
+    hidden = torch.randn(tokens, cfg["H"], device=DEVICE, dtype=cfg.get("dtype", torch.bfloat16))
     logits = torch.randn(tokens, cfg["E"], device=DEVICE)
-    w, idx = torch.topk(torch.softmax(logits, -1), cfg["top_k"], dim=-1)
+    if cfg.get("router_weight_on_input"):
+        # Llama4's top-1 sigmoid weight multiplies the expert input, before SwiGLU.
+        assert cfg["top_k"] == 1
+        scores, idx = torch.topk(logits, cfg["top_k"], dim=-1)
+        hidden = (hidden * scores.sigmoid()).to(hidden.dtype)
+        w = torch.ones_like(scores)
+    else:
+        w, idx = torch.topk(torch.softmax(logits, -1), cfg["top_k"], dim=-1)
+    if cfg.get("renormalize"):
+        w = w / w.sum(-1, keepdim=True)
     return hidden, idx.to(torch.int32), w, logits
-
-
-def _glu(gate, up, cfg):
-    a, lim = cfg["swiglu_alpha"], cfg["swiglu_limit"]
-    if lim is not None:
-        gate, up = gate.clamp(max=lim), up.clamp(-lim, lim)
-    if a is not None:
-        return (up + 1.0) * (gate * torch.sigmoid(a * gate))
-    return torch.nn.functional.silu(gate) * up
-
-
-class _Experts:
-    """Duck-typed experts module for the transformers-integration forwards
-    (grouped_mm/batched_mm, SonicMoE, DeepGEMM): our (E, out, in) layout is their
-    ``is_transposed=False``; gate|up rows are stacked (concatenated), not interleaved."""
-
-    def __init__(self, cfg, gu, dn, gus=None, dns=None):
-        self.num_experts = cfg["E"]
-        self.has_gate, self.has_bias = True, False
-        self.is_transposed, self.is_concatenated = False, True
-        # the reference forwards read this like `act_fn`: a name when the model normalizes each
-        # expert application before the routing weights, None when it does not
-        self.post_expert_norm_name = None
-        self.has_post_expert_norm = False
-        self._is_expert_parallel = False
-        self.gate_up_proj, self.down_proj = gu, dn
-        self.gate_up_proj_scale_inv, self.down_proj_scale_inv = gus, dns
-        self.block_size = cfg["block_size"]
-        self.activation_scheme = "dynamic"
-        self._deepgemm_disabled = False
-        self.act_fn = torch.nn.functional.silu
-        self.config = SimpleNamespace(hidden_act="silu")
-        self.swiglu_alpha = cfg["swiglu_alpha"]
-        self.swiglu_limit = cfg["swiglu_limit"]
-        self._cfg = cfg
-
-    def _apply_gate(self, gate_up_out):
-        gate, up = gate_up_out.chunk(2, dim=-1)
-        return _glu(gate, up, self._cfg).to(gate_up_out.dtype)
-
-
-# ── MoE impl arms: each returns a no-arg closure computing the full forward ──
-
-
-def _interleave_rows(t):
-    """``[gate rows; up rows]`` -> ``[g0, u0, g1, u1, ...]`` along dim -2; a scale grid follows the
-    same rule at its own row count (128x128 block scales per 128-row block, MX per row). Byte-level
-    for 1-byte float8 dtypes."""
-    if t is None or t.shape[-2] < 2:
-        # a per-tensor scale is ONE value covering the whole gate|up stack: no rows to reorder
-        return t
-    byte_view = t.element_size() == 1 and t.dtype.is_floating_point
-    src = t.view(torch.uint8) if byte_view else t
-    n = src.shape[-2] // 2
-    out = torch.stack((src[..., :n, :], src[..., n:, :]), dim=-2).reshape(src.shape)
-    return out.view(t.dtype) if byte_view else out
-
-
-def _interleave_gate_up(gu, gus):
-    """The bench's gate|up is stacked; the finegrained-kernels arms read it interleaved."""
-    return _interleave_rows(gu), _interleave_rows(gus)
-
-
-# Arm signature lexicon: `hidden` (T, H) tokens, `idx`/`w` (T, top_k) routing; `gu`/`gus`/`gu_g` the
-# gate|up weight stack (E, 2I, H), its block-scale grid and its NVFP4 per-expert global; `dn`/`dns`/
-# `dn_g` the same for down (E, H, I). Scales are None for BF16, globals None outside NVFP4.
-def _static_act_kwargs(cfg, hidden):
-    """The calibrated activation scales a static row runs with: one per expert, the shape a
-    static MoE checkpoint carries (each expert is its own quantized module). The VALUES only set
-    the quantization grid — timing does not depend on them — and both arms get the same ones, so
-    the parity print stays meaningful. ``{}`` on a dynamic row, which quantizes per call."""
-    if not cfg.get("static"):
-        return {}
-    scale = (hidden.float().abs().amax() / 448.0).clamp(min=1e-12)
-    # one calibrated value, held per expert: the shape the kernels index, and the only form a
-    # row with a TRT-LLM per-tensor baseline can use (their API quantizes the hidden once)
-    per_expert = scale.expand(cfg["E"]).contiguous()
-    _mark_static(per_expert)
-    return {"gate_up_proj_activation_scale": per_expert, "down_proj_activation_scale": per_expert}
-
-
-def moe_fused_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, *_):
-    """``activation_format`` sets the activation precision; None follows the weight format
-    (mxfp4/nvfp4 -> the all-fp4 W4A4 chain, bf16 weights -> unquantized). dsv4 deploys
-    W4A8, so it pins activation_format="mxfp8". Under ``PRESWIZZLE`` the MX weight scales are
-    pre-swizzled into SWIZZLE_32_4_4 so the forward takes the tcgen05 fast path."""
-    fn = fgm.moe_fused_grouped if grouped else fgm.moe_fused_batched
-    nvfp4_kw = _nvfp4_kwargs(cfg, hidden, gu, gus, gu_g)  # raw scales: before any preswizzle
-    static_kw = _static_act_kwargs(cfg, hidden)
-    gu, gus = _interleave_gate_up(gu, gus)  # our kernels read gate|up interleaved
-    if _can_preswizzle(cfg):
-        gus = _preswizzle_moe_scale(gus)  # fused gate GEMM reads the interleaved layout
-        dns = _preswizzle_moe_scale(dns)
-    _mark_static(gu, gus, dns)  # derived closure tensors: unmarked, cudagraph trees re-copy them every compiled call
-    kw = dict(
-        act_fn=cfg["act"],
-        swiglu_alpha=cfg["swiglu_alpha"],
-        swiglu_limit=cfg["swiglu_limit"],
-        activation_format=_activation_format(cfg),
-        gate_up_proj_weight_global_scale=gu_g,
-        down_proj_weight_global_scale=dn_g,
-        **nvfp4_kw,
-        **static_kw,
-    )
-    return lambda: fn(hidden, idx, w, gu, dn, gus, dns, **kw)
-
-
-def moe_unfused_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, *_):
-    fn = fgm.moe.moe_unfused_grouped if grouped else fgm.moe.moe_unfused_batched
-    nvfp4_kw = _nvfp4_kwargs(cfg, hidden, gu, gus, gu_g)  # raw scales: before any preswizzle
-    static_kw = _static_act_kwargs(cfg, hidden)
-    gu, gus = _interleave_gate_up(gu, gus)  # our kernels read gate|up interleaved
-    if _can_preswizzle(cfg):
-        # ONE checkpoint layout: gate_up scales are always the gate-interleaved artifact; the
-        # unfused plain 2N GEMM reads it via the in-kernel INTERLEAVED_SCALES block remap.
-        gus = _preswizzle_moe_scale(gus)
-        dns = _preswizzle_moe_scale(dns)
-    _mark_static(gu, gus, dns)  # derived closure tensors: unmarked, cudagraph trees re-copy them every compiled call
-    kw = dict(
-        act_fn=cfg["act"],
-        swiglu_alpha=cfg["swiglu_alpha"],
-        swiglu_limit=cfg["swiglu_limit"],
-        activation_format=_activation_format(cfg),
-        gate_up_proj_weight_global_scale=gu_g,
-        down_proj_weight_global_scale=dn_g,
-        **nvfp4_kw,
-        **static_kw,
-    )
-    return lambda: fn(hidden, idx, w, gu, dn, gus, dns, **kw)
-
-
-def _torch_preblock_weight_scale(ws):
-    """Block-rearrange a WEIGHT scale ONCE (torchao's SWIZZLE_32_4_4 builder — the exact op+layout
-    ``moe_torch_grouped`` feeds ``scaled_grouped_mm``), so the timed forward uses it as-is instead of
-    re-running the rearrange every call. A real deployment blocks weight scales offline; leaving it in
-    the loop added a per-call kernel to the torch baseline and inflated its latency. Bit-identical
-    (same deterministic transform); the activation scale stays per-forward inside ``moe_torch_grouped``
-    (it changes each call)."""
-    from torchao.prototype.moe_training.kernels.mxfp8 import (  # optional dep: only this arm needs it
-        triton_mx_block_rearrange_per_group_3d,
-    )
-
-    return triton_mx_block_rearrange_per_group_3d(ws.view(torch.uint8)).view(ws.dtype)  # keep dtype (E4M3=NVFP4)
-
-
-def torch_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, *_):
-    """torch / cuBLAS reference: ``moe_torch_grouped`` over the PUBLIC ``F.scaled_grouped_mm``
-    (two scaled grouped GEMMs + host GLU + weighted reduce) — the quantized-path torch baseline
-    (the ``transformers`` grouped_mm arm is the BF16 one). Runs BOTH regimes: it groups routed
-    tokens by expert regardless of token count, so decode works too. Weight scales are pre-blocked
-    ONCE (``_torch_preblock_weight_scale``) so the timed forward doesn't re-swizzle them each call;
-    the per-expert NVFP4 global rides alongside."""
-    nvfp4_kw = _nvfp4_kwargs(cfg, hidden, gu, gus, gu_g)
-    gu, gus = _interleave_gate_up(gu, gus)  # moe_torch_grouped shares our interleaved convention
-    kw = dict(
-        act_fn=cfg["act"],
-        swiglu_alpha=cfg["swiglu_alpha"],
-        swiglu_limit=cfg["swiglu_limit"],
-        activation_format=_activation_format(cfg),
-        gate_up_proj_weight_global_scale=gu_g,
-        down_proj_weight_global_scale=dn_g,
-        **nvfp4_kw,
-    )
-    gus_b, dns_b = _torch_preblock_weight_scale(gus), _torch_preblock_weight_scale(dns)
-    _mark_static(gu, gus_b, dns_b)
-    return lambda: fgm.moe.moe_torch_grouped(hidden, idx, w, gu, dn, gus_b, dns_b, **kw)
-
-
-def _fp8_scales(t, block):
-    """finegrained-fp8's BLOCK-FP8 path predates UE8M0 scales (KeyError on e8m0) — hand it the
-    exact fp32 values instead (UE8M0 holds pure exponents: lossless, same math).
-    Its MX path reads UE8M0 natively, so MX scales (block None) pass through."""
-    if block is not None and t is not None and t.dtype == torch.float8_e8m0fnu:
-        t = t.float()
-        _mark_static(t)
-    return t
-
-
-def fp8_fused_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
-    """Hub finegrained-fp8 fused forward (block_size positional; None = MX, [128,128] = block FP8)."""
-    fn = upstream_fp8.moe_fused_grouped if grouped else upstream_fp8.moe_fused_batched
-    gus = _fp8_scales(gus, cfg["fp8_block"])
-    dns = _fp8_scales(dns, cfg["fp8_block"])
-    kw = dict(act_fn=cfg["act"], swiglu_alpha=cfg["swiglu_alpha"], swiglu_limit=cfg["swiglu_limit"])
-    return lambda: fn(hidden, idx, w, gu, dn, gus, dns, cfg["fp8_block"], **kw)
-
-
-def fp8_unfused_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
-    """finegrained-fp8 unfused: two plain finegrained-fp8 GEMMs + host GLU + weighted reduce. finegrained-fp8's
-    grouped op
-    wants A expert-sorted with per-expert cumulative row-ends (``offsets``) and counts;
-    its batched op wants pre-expanded A + flat expert ids."""
-    E, top_k, T = cfg["E"], cfg["top_k"], hidden.shape[0]
-    gus = _fp8_scales(gus, cfg["fp8_block"])
-    dns = _fp8_scales(dns, cfg["fp8_block"])
-    flat = idx.reshape(-1).long()
-    if grouped:
-        order = torch.argsort(flat, stable=True)
-        src = order // top_k
-        counts = torch.histc(flat.float(), bins=E, min=0, max=E - 1).to(torch.int32)
-        offsets = torch.cumsum(counts, 0).to(torch.int32)
-
-        def run():
-            a_sorted = hidden[src]
-            gu_out = upstream_fp8.matmul_grouped(a_sorted, gu, gus, offsets, counts, cfg["fp8_block"], torch.bfloat16)
-            gate, up = gu_out.chunk(2, dim=-1)
-            inter = _glu(gate, up, cfg).to(torch.bfloat16)
-            down = upstream_fp8.matmul_grouped(inter, dn, dns, offsets, counts, cfg["fp8_block"], torch.bfloat16)
-            routed = torch.empty_like(down)
-            routed[order] = down
-            return (routed.view(T, top_k, -1) * w[..., None]).sum(1)
-    else:
-        src = torch.arange(T, device=hidden.device).repeat_interleave(top_k)
-        flat_i32 = flat.to(torch.int32)
-
-        def run():
-            a = hidden[src]
-            gu_out = upstream_fp8.matmul_batched(a, gu, gus, flat_i32, cfg["fp8_block"], torch.bfloat16)
-            gate, up = gu_out.chunk(2, dim=-1)
-            inter = _glu(gate, up, cfg).to(torch.bfloat16)
-            down = upstream_fp8.matmul_batched(inter, dn, dns, flat_i32, cfg["fp8_block"], torch.bfloat16)
-            return (down.view(T, top_k, -1) * w[..., None]).sum(1)
-
-    return run
-
-
-def transformers_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
-    """transformers.integrations.moe reference: grouped_mm (prefill) / batched_mm (decode)."""
-    mod = _Experts(cfg, gu, dn)
-    fwd = grouped_mm_experts_forward if grouped else batched_mm_experts_forward
-    return lambda: fwd(mod, hidden, idx, w)
-
-
-def transformers_main_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
-    """``transformers`` main on a quantized checkpoint — its ``finegrained_fp8`` integration
-    (fp8_grouped_mm / fp8_batched_mm experts dispatch), which loads the finegrained-fp8 hub kernel
-    behind a Python wrapper. This is the status quo an fgm integration would replace, so it is the
-    reference for what integrating fgm buys end-to-end; the bare ``finegrained-fp8`` arm is the
-    same kernel WITHOUT the wrapper, which separates integration overhead from kernel speed."""
-    mod = _Experts(cfg, gu, dn, gus, dns)
-    fwd = fp8_grouped_mm_experts_forward if grouped else fp8_batched_mm_experts_forward
-    return lambda: fwd(mod, hidden, idx, w)
-
-
-def sonicmoe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
-    mod = _Experts(cfg, gu, dn)
-    return lambda: sonicmoe_experts_forward(mod, hidden, idx, w)
-
-
-def _trtllm_mxfp8_prep(gu, gus, dn, dns):
-    """TRT-LLM MxFp8 weight prep, verbatim from flashinfer's passing reference tests
-    (v0.6.15.post1): halves swapped to their [up; gate] convention, gate|up rows
-    reordered for the fused gated GEMM (weights AND scales), then the epilogue-tile-128
-    shuffles — ``shuffle_matrix_a`` on values, ``shuffle_matrix_sf_a`` on scale bytes."""
-    E, I2, _ = gu.shape
-    inter = I2 // 2
-    gu_u8, gus_u8 = gu.view(torch.uint8), gus.view(torch.uint8)
-    gu_ug = torch.cat([gu_u8[:, inter:], gu_u8[:, :inter]], dim=1).contiguous()
-    gus_ug = torch.cat([gus_u8[:, inter:], gus_u8[:, :inter]], dim=1).contiguous()
-    g1 = torch.stack([_fi_shuffle_a(_fi_reorder(gu_ug[i].reshape(I2, -1)), 128) for i in range(E)]).view(
-        torch.float8_e4m3fn
-    )
-    g1s = torch.stack([_fi_shuffle_sf_a(_fi_reorder(gus_ug[i].reshape(I2, -1)), 128) for i in range(E)]).reshape(
-        gus.shape[0], I2, -1
-    )
-    d1 = torch.stack([_fi_shuffle_a(dn.view(torch.uint8)[i], 128) for i in range(E)]).view(torch.float8_e4m3fn)
-    d1s = torch.stack(
-        [_fi_shuffle_sf_a(dns.view(torch.uint8)[i].reshape(dn.shape[1], -1), 128) for i in range(E)]
-    ).reshape(dns.shape[0], dn.shape[1], -1)
-    return g1, g1s, d1, d1s
-
-
-def _trtllm_gated_scalars(cfg, num_experts, device):
-    """Per-expert ``(alpha, beta, clamp_limit)`` for TRT-LLM's gated activation. Their form is
-    ``x2*sigmoid(alpha*x2)*(x1+beta)`` with x1 clamped to [-limit, limit] and x2 to limit — the
-    GPT-OSS/MiniMax SwiGLU our ``_glu`` computes, so a row with a clamp limit MUST pass these
-    (dropping them silently computes plain SwiGLU and the arm answers a different function)."""
-    if cfg["swiglu_alpha"] is None and cfg["swiglu_limit"] is None:
-        return None, None, None
-
-    def full(v):
-        return torch.full((num_experts,), v, device=device, dtype=torch.float32)
-
-    return (
-        full(cfg["swiglu_alpha"]) if cfg["swiglu_alpha"] is not None else None,
-        full(1.0) if cfg["swiglu_alpha"] is not None else None,
-        full(cfg["swiglu_limit"]) if cfg["swiglu_limit"] is not None else None,
-    )
-
-
-def _trtllm_fp4_pad(t, rows, cols, gated):
-    """Zero-pad an fp4 byte/scale tensor to the padded expert geometry. Gated tensors pad
-    each half separately (the [up; gate] halves stay contiguous); zero e2m1 bytes and zero
-    scale bytes both decode to 0, so the padded lanes contribute nothing."""
-    if gated:
-        half = t.shape[1] // 2
-        up, gate = t[:, :half], t[:, half:]
-        zeros = torch.zeros(t.shape[0], rows // 2 - half, t.shape[2], dtype=t.dtype, device=t.device)
-        t = torch.cat([up, zeros, gate, zeros], dim=1)
-    return torch.nn.functional.pad(t, (0, cols - t.shape[2], 0, rows - t.shape[1])).contiguous()
-
-
-def _trtllm_fp4_prep(w13_bytes, w13_scale_bytes, w2_bytes, w2_scale_bytes):
-    """TRT-LLM fp4 weight prep, verbatim from FP4Moe.prepare_static_weights_for_kernel
-    (flashinfer v0.6.15.post1): per-expert gated-activation row reorder fused into the
-    epilogue-tile-128 permutation (weights AND scales), then block_scale_interleave on
-    the scale bytes. Inputs are already-quantized bytes — the SAME checkpoint our arm
-    reads, so the two stacks run identical weights."""
-    cache = {}
-    dev = w13_bytes.device
-    w13, w13s, w2, w2s = [], [], [], []
-    for i in range(w13_bytes.shape[0]):
-        p = _fi_w13_permute(cache, w13_bytes[i], 128, is_gated_act_gemm=True)
-        w13.append(w13_bytes[i][p.to(dev)].contiguous())
-        p = _fi_w13_permute(cache, w13_scale_bytes[i], 128, num_elts_per_sf=16, is_gated_act_gemm=True)
-        w13s.append(_fi_sf_interleave(w13_scale_bytes[i][p.to(dev)].contiguous()))
-        p = _fi_w2_permute(cache, w2_bytes[i], 128)
-        w2.append(w2_bytes[i][p.to(dev)].contiguous())
-        p = _fi_w2_permute(cache, w2_scale_bytes[i], 128, num_elts_per_sf=16)
-        w2s.append(_fi_sf_interleave(w2_scale_bytes[i][p.to(dev)].contiguous()))
-    return (
-        torch.stack(w13),
-        torch.stack(w13s).view(torch.float8_e4m3fn),
-        torch.stack(w2),
-        torch.stack(w2s).view(torch.float8_e4m3fn),
-    )
-
-
-def _trtllm_fp4_arm(cfg, hidden, idx, packed, gu, gus, dn, dns, gu_g, dn_g):
-    """FlashInfer TRT-LLM fp4 routed MoE: NVFP4xNVFP4 (W4A4), MXFP4xMXFP8 (W4A8) and
-    MXFP4xBF16 (W4A16) all run this kernel, differing only in the activation quant inside
-    the timed call and in the scalars. Their gate|up order is [up; gate] (halves swapped);
-    hidden/intermediate are rounded up to 256 the way vLLM's TRT-LLM MoE path pads GPT-OSS,
-    since the kernel has no config below that granularity."""
-    E, H, inter = cfg["E"], cfg["H"], cfg["I"]  # gu/dn store PACKED fp4: last dim is half the logical K
-    I2 = 2 * inter
-    nvfp4 = cfg["weights"] == "nvfp4"
-    group = 16 if nvfp4 else 32
-    Hp, Ip = -(-H // 256) * 256, -(-inter // 256) * 256
-
-    def swap(t):
-        return torch.cat([t[:, inter:], t[:, :inter]], dim=1).contiguous()
-
-    w13 = _trtllm_fp4_pad(swap(gu.view(torch.uint8).reshape(E, I2, H // 2)), 2 * Ip, Hp // 2, True)
-    w13s = _trtllm_fp4_pad(swap(gus.view(torch.uint8).reshape(E, I2, H // group)), 2 * Ip, Hp // group, True)
-    w2 = _trtllm_fp4_pad(dn.view(torch.uint8).reshape(E, H, inter // 2), Hp, Ip // 2, False)
-    w2s = _trtllm_fp4_pad(dns.view(torch.uint8).reshape(E, H, inter // group), Hp, Ip // group, False)
-    g1, g1s, d1, d1s = _trtllm_fp4_prep(w13, w13s, w2, w2s)
-
-    ones = torch.ones(E, device=hidden.device, dtype=torch.float32)
-    if nvfp4:
-        # their globals are the reciprocal of ours (they scale INTO fp4, we scale out), so their
-        # dequant scalars — c_global/(w_global*a_global) and its FC2 mirror — reduce to products
-        act_g, inter_g = _nvfp4_input_globals(cfg, hidden, gu, gus, gu_g)
-        hidden_g = (1.0 / act_g).float().reshape(())
-        scale_gate1 = gu_g.float() * act_g
-        scale_c1 = scale_gate1 / inter_g
-        scale_c2 = dn_g.float() * inter_g
-    else:
-        hidden_g = None
-        scale_c1 = scale_gate1 = scale_c2 = ones
-    alpha, beta, limit = _trtllm_gated_scalars(cfg, E, hidden.device)
-    act_format = _activation_format(cfg)
-    _mark_static(g1, g1s, d1, d1s, hidden_g, scale_c1, scale_gate1, scale_c2, alpha, beta, limit)
-
-    def run():
-        x = torch.nn.functional.pad(hidden, (0, Hp - H)) if Hp != H else hidden
-        # the activation quant is THEIR kernel, inside the timed call
-        if nvfp4:
-            hq, hsf = _fi_fp4_quantize(x, hidden_g, 16, False, False)
-        elif act_format == "mxfp8":
-            hq, hsf = _fi_mxfp8_quantize(x, False)
-        else:
-            hq, hsf = x, None
-        if hsf is not None:
-            hsf = hsf.view(torch.float8_e4m3fn).reshape(x.shape[0], -1)
-        out = trtllm_fp4_block_scale_routed_moe(
-            packed,
-            None,
-            hq,
-            hsf,
-            g1,
-            g1s,
-            None,
-            alpha,
-            beta,
-            limit,
-            d1,
-            d1s,
-            None,
-            scale_c1,
-            scale_gate1,
-            scale_c2,
-            num_experts=E,
-            top_k=idx.shape[1],
-            n_group=None,
-            topk_group=None,
-            intermediate_size=Ip,
-            local_expert_offset=0,
-            local_num_experts=E,
-            routed_scaling_factor=None,
-            routing_method_type=1,
-            do_finalize=True,
-        )
-        out = out[0] if isinstance(out, (list, tuple)) else out
-        return out[:, :H]
-
-    return run
-
-
-def trtllm_per_tensor_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, logits):
-    """TRT-LLM (FlashInfer) ``trtllm_fp8_per_tensor_scale_moe`` — the entry point their serving
-    path uses for the W8A8 scheme Mistral-4 ships: one FP8 scale per expert on each weight, one
-    calibrated activation scale. Their gate|up order is [up; gate], so the halves swap offline.
-
-    The three per-expert scalars fold the dequant of each GEMM into the next stage's input
-    scale, which is how TRT-LLM keeps the chain in FP8: gemm1's output carries ``a1 * w1``
-    divided by the intermediate's own scale, and gemm2's carries ``a2 * w2`` out to BF16 —
-    the fold vLLM's `TrtLlmFp8ExpertsMonolithic` builds. The bench's parity column is what says
-    whether that folding matches ours — a wrong convention here is fast and silently wrong, so
-    the row is only worth reading while parity holds."""
-    E, inter = cfg["E"], cfg["I"]
-    a1 = (hidden.float().abs().amax() / 448.0).clamp(min=1e-12)
-    # TRT-LLM's own weight prep, as vLLM's `rotate_weights_for_fi_trtllm_fp8_per_tensor_moe`
-    # does it: `reorder_rows_for_gated_act_gemm` interleaves the halves for their fused gated
-    # act and `shuffle_matrix_a` lays the rows out for their GEMM. Their stack is [up; gate],
-    # so the halves swap FIRST — their reorder interleaves, it does not reorder the halves, and
-    # feeding it ours lands at rel 0.97 (cos 0.53): fast, and a different function.
-    fp8 = torch.float8_e4m3fn
-    gu_upgate = torch.cat([gu[:, inter:], gu[:, :inter]], dim=1).contiguous()
-    w13 = torch.stack([_fi_shuffle_a(_fi_reorder(gu_upgate.view(torch.uint8)[i]), 128) for i in range(E)]).view(fp8)
-    w2 = torch.stack([_fi_shuffle_a(dn.view(torch.uint8)[i], 128) for i in range(E)]).view(fp8)
-    w1s = gus.reshape(E).float()
-    w2s = dns.reshape(E).float()
-    a2 = a1.expand(E).contiguous()  # the intermediate's calibrated scale (same fixture value)
-    # the UP half is requantized for gemm2 (divide by the intermediate's scale); the GATE half is
-    # dequantized so SiLU sees real magnitudes — the same scalar for both is what put parity at 1.0
-    out1 = (a1 * w1s / a2).contiguous()
-    out1_gate = (a1 * w1s).contiguous()
-    out2 = (a2 * w2s).contiguous()
-    _mark_static(w13, w2, out1, out1_gate, out2, a1)
-
-    # Default = softmax over ALL experts then top-k, matching the bench's routing(). Their
-    # Renormalize rescales the top-k weights to sum to 1 (rel 4.17, exactly 1/sum(w) off) —
-    # same experts, a per-token rescale of the combine weights.
-    def run():
-        # the act quant is INSIDE the timed call and is the STACK'S OWN kernel, as on the
-        # block-scale arm: a static scheme still quantizes the hidden every forward, and every
-        # other arm here (ours, vLLM's) is charged for it
-        hq, _ = _vllm_tensor_quant(hidden, scale=a1)
-        return trtllm_fp8_per_tensor_scale_moe(
-            logits,
-            None,
-            hq,
-            w13,
-            out1,
-            out1_gate,
-            w2,
-            out2,
-            E,
-            cfg["top_k"],
-            None,
-            None,
-            inter,
-            0,
-            E,
-            None,
-            False,
-            routing_method_type=int(_FiRouting.Default),
-        )
-
-    return run
-
-
-def trtllm_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g=None, dn_g=None, logits=None, *_):
-    """FlashInfer TRT-LLM fp8-block routed MoE (the DeepSeek format on SM100). Weight prep
-    (offline): TRT-LLM's gate|up order is [up; gate] — the halves swap; UE8M0 scales ride
-    as fp32 (same values). Routing rides packed ``(expert_id << 16) | bf16-weight`` ids;
-    the activation quant (1x128, TRANSPOSED [K/128, T] scale layout) is inside the timed
-    call and is the STACK'S OWN kernel (vLLM's per_token_group_quant_fp8 — what their
-    TRT-LLM integration runs), so the bar is the integration end-to-end. Numerics caveat (oracle-checked 2026-08-06):
-    ~4.8e-2 from the exact block format vs our 2.8e-3 — looser than vLLM-triton's 1.7e-2."""
-    E, I2, H = gu.shape
-    inter = I2 // 2
-    packed = (idx.to(torch.int32) << 16) | (w.to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF)
-    if cfg["weights"] in ("mxfp4", "nvfp4"):
-        return _trtllm_fp4_arm(cfg, hidden, idx, packed, gu, gus, dn, dns, gu_g, dn_g)
-    if cfg["fp8_block"] is None:  # per-tensor W8A8: their per_tensor entry point, not the block one
-        return trtllm_per_tensor_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, logits)
-    if cfg["weights"] == "mxfp8":
-        g1, g1s, dn_s, d1s = _trtllm_mxfp8_prep(gu, gus, dn, dns)
-        alpha, beta, limit = _trtllm_gated_scalars(cfg, E, hidden.device)
-        _mark_static(g1, g1s, dn_s, d1s, alpha, beta, limit)
-
-        def run():
-            hq, hsr = _fi_mxfp8_quantize(hidden, False)
-            hs = hsr.view(torch.uint8).reshape(hidden.shape[0], -1)
-            out = trtllm_fp8_block_scale_routed_moe(
-                packed,
-                None,
-                hq,
-                hs,
-                g1,
-                g1s.view(torch.uint8),
-                dn_s,
-                d1s.view(torch.uint8),
-                num_experts=E,
-                top_k=idx.shape[1],
-                n_group=None,
-                topk_group=None,
-                intermediate_size=inter,
-                local_expert_offset=0,
-                local_num_experts=E,
-                routed_scaling_factor=None,
-                routing_method_type=1,
-                use_shuffled_weight=True,
-                weight_layout=_FiWeightLayout.MajorK,
-                fp8_quantization_type=_FiQuantType.MxFp8,
-                gemm1_alpha=alpha,
-                gemm1_beta=beta,
-                gemm1_clamp_limit=limit,
-            )
-            return out[0] if isinstance(out, (list, tuple)) else out
-
-        return run
-    g1 = torch.cat([gu[:, inter:], gu[:, :inter]], dim=1).contiguous()
-    gus_f = gus.float()  # UE8M0 first: cat has no e8m0 kernel
-    g1s = torch.cat([gus_f[:, inter // 128 :], gus_f[:, : inter // 128]], dim=1).contiguous()
-    dns_f = dns.float().contiguous()
-    _mark_static(g1, g1s, dns_f)
-
-    def run():
-        # the STACK's own act quant (vLLM's TRT-LLM integration runs this exact kernel) —
-        # the arm is the integration end-to-end, never our kernels feeding theirs
-        hq, hs = _vllm_group_quant(hidden, 128, column_major_scales=False)
-        out = trtllm_fp8_block_scale_routed_moe(
-            packed,
-            None,
-            hq,
-            hs.t().contiguous(),
-            g1,
-            g1s,
-            dn,
-            dns_f,
-            num_experts=E,
-            top_k=idx.shape[1],
-            n_group=None,
-            topk_group=None,
-            intermediate_size=inter,
-            local_expert_offset=0,
-            local_num_experts=E,
-            routed_scaling_factor=None,
-            routing_method_type=1,
-        )
-        return out[0] if isinstance(out, (list, tuple)) else out
-
-    return run
-
-
-def vllm_moe_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
-    """vLLM triton fused-MoE — the kernel its serving path runs for bf16, for
-    block-fp8 W8A8 (the DeepSeek scheme; dynamic per-token-group act quant inside) and for
-    per-tensor W8A8 against calibrated scales (the static scheme Mistral-4 ships),
-    tuned tiles from bench/vllm_configs. UE8M0 weight scales ride as fp32 (same values —
-    vLLM stores block scales fp32). Plain SwiGLU only: the functional API doesn't thread
-    clamp_limit/alpha (vLLM's class-based serving path takes them from the quant config).
-    MX/NVFP4 rows are out of reach here: the functional API refuses ocp_mx_scheme
-    (emulation-only); vLLM's native paths are its class-based FlashInfer/CUTLASS/Marlin
-    backends, each with its own weight interleaving."""
-    tki = idx.to(torch.int32)
-    tkw = w.to(torch.float32)
-    qc = None
-    if cfg["fp8_block"] is not None:
-        qc = _vllm_fp8_qc(w1_scale=gus.float(), w2_scale=dns.float(), block_shape=list(cfg["fp8_block"]))
-    elif cfg.get("static"):
-        # per-tensor W8A8 against CALIBRATED activation scales: no block_shape, no per-token
-        # quant. vLLM takes ONE activation scale per projection, so the row's per-expert scales
-        # collapse to their max — a scale only sets the quantization grid, and this row's are
-        # one calibrated value held per expert anyway.
-        a = _static_act_kwargs(cfg, hidden)
-        qc = _vllm_fp8_qc(
-            w1_scale=gus.reshape(cfg["E"]).float(),
-            w2_scale=dns.reshape(cfg["E"]).float(),
-            a1_scale=a["gate_up_proj_activation_scale"].max().reshape(1).float(),
-            a2_scale=a["down_proj_activation_scale"].max().reshape(1).float(),
-            per_act_token_quant=False,
-            block_shape=None,
-        )
-    if qc is not None:
-        _mark_static(qc.w1_scale, qc.w2_scale, qc.a1_scale, qc.a2_scale)
-    return lambda: vllm_fused_experts(hidden, gu, dn, tkw, tki, activation=_VllmAct.SILU, quant_config=qc)
-
-
-def deepgemm_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
-    """DeepGEMM M-grouped experts (transformers integration): FP8 128-block (UE8M0
-    scales on SM100) or FP4 (int8-packed weights, group-32 UE8M0) with FP8 acts."""
-    mod = _Experts(cfg, gu, dn, gus, dns)
-    return lambda: deepgemm_fp8_fp4_experts_forward(mod, hidden, idx, w)
-
-
-def deepgemm_bf16_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
-    mod = _Experts(cfg, gu, dn)
-    return lambda: deepgemm_bf16_experts_forward(mod, hidden, idx, w)
-
-
-def triton_kernels_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g, logits):
-    """OpenAI triton_kernels MXFP4 experts (transformers' GPT-OSS path): fused
-    ``matmul_ogs`` gate_up+SwiGLU → down over a swizzled MXFP4 weight layout. The
-    quantize+swizzle is load-time weight prep (done here, before the timed closure —
-    same as our offline packing); the timed call is routing + the two matmuls. One
-    fused forward handles any T, so it serves both decode and prefill."""
-    import transformers.integrations.mxfp4 as tfmx  # pulls the OAI triton_kernels hub build
-
-    E, H, inter = cfg["E"], cfg["H"], cfg["I"]
-    pc = triton_kernels_hub.matmul_ogs.PrecisionConfig
-    flex = triton_kernels_hub.matmul_ogs.FlexCtx
-    inflex = triton_kernels_hub.matmul_ogs.InFlexData
-
-    def prep(bf16_w):  # (E, out, in) bf16 -> swizzled mxfp4 weight + precision config
-        tw, ws = tfmx.quantize_to_mxfp4(bf16_w.transpose(-1, -2).contiguous(), triton_kernels_hub)
-        tw, ws = tfmx.swizzle_mxfp4(tw, ws, triton_kernels_hub)
-        _mark_static(tw.storage.data, ws.storage.data)
-        return tw, pc(weight_scale=ws, flex_ctx=flex(rhs_data=inflex()))
-
-    experts = tfmx.Mxfp4GptOssExperts(
-        SimpleNamespace(
-            num_local_experts=E, intermediate_size=inter, hidden_size=H, swiglu_limit=cfg["swiglu_limit"] or 7.0
-        )
-    ).to(DEVICE)
-    # dequantize the SHARED mxfp4 weights to bf16 and re-quantize through their prep: the
-    # values are already on the E2M1 grid, so the round-trip is exact and both impls run
-    # bit-identical weights (drawing fresh randn here made parity meaningless).
-    dq = WEIGHTS[cfg["weights"]]["dequant"]
-    gu_stacked = dq(gu, gus).to(torch.bfloat16)  # (E, 2I, H) = [all gate rows; all up rows]
-    # GPT-OSS INTERLEAVES gate/up (modeling_gpt_oss: gate_up[..., ::2] / [..., 1::2]) while our
-    # layout stacks them — feeding stacked rows pairs the wrong halves in their SwiGLU.
-    gu_bf16 = torch.empty_like(gu_stacked)
-    gu_bf16[:, 0::2] = gu_stacked[:, :inter]
-    gu_bf16[:, 1::2] = gu_stacked[:, inter:]
-    dn_bf16 = dq(dn, dns).to(torch.bfloat16)
-    for p in ("gate_up_proj", "down_proj", "gate_up_proj_bias", "down_proj_bias"):
-        experts._parameters.pop(p, None)
-    experts.gate_up_proj, experts.gate_up_proj_precision_config = prep(gu_bf16)
-    experts.down_proj, experts.down_proj_precision_config = prep(dn_bf16)
-    experts.gate_up_proj_bias = torch.zeros(E, 2 * inter, device=DEVICE)
-    experts.down_proj_bias = torch.zeros(E, H, device=DEVICE)
-    _mark_static(experts.gate_up_proj_bias, experts.down_proj_bias)
-    # sm_first=True = softmax over ALL experts then top-k, matching the bench's routing().
-    # Their default top-ks first then softmaxes over the k (weights sum to 1, the GPT-OSS
-    # convention) — same experts either way (softmax is monotonic), but a per-token rescale
-    # of the combine weights that left parity at ~1.1.
-    rd, gi, si = triton_kernels_hub.routing.routing(logits, cfg["top_k"], sm_first=True)
-    return lambda: experts(hidden, rd, gi, si)
-
-
-def megablocks_arm(cfg, grouped, hidden, idx, w, gu, gus, dn, dns, *_):
-    """megablocks dropless-MoE: block-sparse grouped GEMM over the routed rows, its own
-    permute/histogram/gather ops inside the timed call. Driven through
-    ``ParallelDroplessMLP.forward(x, scores, expert_weights, top_experts)`` so the bench's OWN
-    routing is used, matching every other arm — ``dMoE`` would run its internal router instead
-    and measure a different problem.
-
-    bf16 only: megablocks has no quantized path, so this is the unquantized MoE reference —
-    compare it against ``deepgemm_bf16`` and the bf16 row, not against the quantized arms."""
-    E, I2, H = gu.shape
-    inter = I2 // 2
-    args = _megablocks.Arguments(
-        hidden_size=H,
-        ffn_hidden_size=inter,
-        moe_num_experts=E,
-        moe_top_k=cfg["top_k"],
-        bf16=True,
-        fp16=False,
-        device=hidden.device,
-        moe_capacity_factor=0,
-        # sparse (stk block-sparse) is refused on triton >= 3.2; "grouped" is the grouped-GEMM
-        # backend, which is the path megablocks actually recommends on current stacks anyway
-        # sparse (stk block-sparse) is refused on triton >= 3.2; "grouped" is the grouped-GEMM
-        # backend megablocks recommends on current stacks. mlp_type="glu" is required for SwiGLU
-        # models — the default MLP is UNGATED and sizes w1 as [E*I, H], so a gate|up stack cannot
-        # load into it.
-        mlp_impl="grouped",
-        mlp_type="glu",
-        # forward returns (out, bias) unless this is off, and a tuple breaks the parity check
-        return_bias=False,
-        # megablocks defaults to tanh-approx GELU; the roster's models are SiLU, and the mismatch
-        # reads as a plausible-looking 3.7e-2 parity rather than as an error
-        activation_fn=torch.nn.functional.silu,
-    )
-    mlp = _megablocks.ParallelDroplessMLP(args).to(hidden.device, torch.bfloat16)
-    # the bench's gate|up is INTERLEAVED (gate at even rows, up at odd); megablocks wants the
-    # [gate; up] halves, so de-interleave once, offline
-    with torch.no_grad():
-        # the GLU MLP holds gate and up as separate w1/v1 tensors: split the stacked halves
-        gate, up = gu[..., :inter, :], gu[..., inter:, :]
-        # every megablocks GLU buffer is [E*I, H]. gate/up already are (E, I, H), but the bench's
-        # down is (E, H, I) — it must be TRANSPOSED, not reshaped: the element count matches either
-        # way, so a bare reshape silently scrambles it (parity 1.4e+00, not a crash).
-        for name, src in (("w1", gate), ("v1", up), ("w2", dn.transpose(1, 2))):
-            buf = getattr(mlp.mlp, name, None)
-            if buf is None:
-                raise RuntimeError(f"megablocks GLU MLP has no {name}; API changed")
-            if buf.numel() != src.numel():
-                raise RuntimeError(
-                    f"megablocks {name} wants {tuple(buf.shape)} ({buf.numel()} elems), "
-                    f"source has {tuple(src.shape)} ({src.numel()})"
-                )
-            buf.copy_(src.contiguous().reshape(buf.shape).to(torch.bfloat16))
-            _mark_static(buf)
-    scores = torch.zeros(hidden.shape[0], E, device=hidden.device, dtype=torch.bfloat16)
-    scores.scatter_(1, idx.long(), w.to(torch.bfloat16))
-
-    # belt and braces: some builds still hand back (out, bias)
-    def run():
-        out = mlp(hidden, scores, w.to(torch.bfloat16), idx.long())
-        return out[0] if isinstance(out, tuple) else out
-
-    return run
 
 
 ARMS = {
     "finegrained-kernels": moe_fused_arm,
     "finegrained-kernels_unfused": moe_unfused_arm,
-    "finegrained-fp8": fp8_fused_arm,
-    "finegrained-fp8_unfused": fp8_unfused_arm,
+    "finegrained-kernels-unfused": moe_unfused_arm,
     "transformers": transformers_arm,
     "transformers@main": transformers_main_arm,
     "sonicmoe": sonicmoe_arm,
     "trtllm_per_tensor": trtllm_per_tensor_arm,
     "vllm": vllm_moe_arm,
+    "vllm_marlin": marlin_moe_arm,
+    "flashinfer_cutlass_moe": flashinfer_cutlass_moe_arm,
     "trtllm": trtllm_moe_arm,
     "deepgemm": deepgemm_arm,
     "deepgemm_bf16": deepgemm_bf16_arm,
     "triton_kernels": triton_kernels_arm,
     "torch": torch_arm,
     "megablocks": megablocks_arm,
+    "humming": humming_moe_arm,
+    "runtime_dequant": runtime_dequant_arm,
+    "loadtime_dequant": loadtime_dequant_arm,
 }
+# Reference arms on every quantized row (MoE and linear), both through our own dequant and fused BF16 kernels: the
+# weights dequantized every call (runtime) or once at load (loadtime, the BF16 ceiling).
+REFERENCE_ARMS = ("runtime_dequant", "loadtime_dequant")
 
 
 # ── timing: one warmed process, each mode measured on the same closure ──
@@ -1747,7 +888,55 @@ def _weight_banks(weights, active_experts=None):
     return banks
 
 
-def bench_modes(runs, tag):
+class _Res(dict):
+    """``{mode: latency_us | None}`` (the min over samples, as every figure reads it) carrying ``q``:
+    ``{mode: (p10, p50, p90)}`` in us, the spread the summary draws around each point."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.q = {}
+        self.timers = {}  # mode -> (fn, count, do_bench kwargs): re-timed by _round_robin
+        self.rounds = {}  # mode -> [(min, p10, p50, p90), ...] one per timing round
+
+
+def _timed(fn, count, res, mode, **kwargs):
+    """Time ``fn`` once for min / p10 / p50 / p90 per launch: the min goes in ``res[mode]``, the rest in ``res.q``;
+    the callable is kept for the later round-robin rounds."""
+    sample = tuple(v * 1e3 / count for v in do_bench(fn, quantiles=[0.0, 0.1, 0.5, 0.9], **kwargs))
+    res.timers[mode] = (fn, count, kwargs)
+    res.rounds.setdefault(mode, []).append(sample)
+    res[mode], res.q[mode] = sample[0], sample[1:]
+    return sample[0]
+
+
+# Timing rounds per cell. Arms timed one after another each meet the L2 / clock state the previous one left (ours,
+# timed first, paid ~1 us at decode against an identical cuBLAS call), so the rounds after the first visit every
+# arm in turn: a cell's min is the lowest over rounds, its p10 / p50 / p90 the median over rounds.
+ROUNDS = 3
+
+
+def _round_robin(results):
+    """Re-time every arm of one cell ``ROUNDS - 1`` more times, interleaved across arms, and fold the rounds into
+    each result. An arm that fails in a later round keeps what it measured before."""
+    live = [r for r in results if isinstance(r, _Res) and r.timers]
+    for _ in range(ROUNDS - 1):
+        for res in live:
+            for mode, (fn, count, kwargs) in list(res.timers.items()):
+                try:
+                    sample = tuple(v * 1e3 / count for v in do_bench(fn, quantiles=[0.0, 0.1, 0.5, 0.9], **kwargs))
+                except Exception as e:
+                    print(f"      [round-robin {mode} failed: {type(e).__name__}: {str(e)[:80]}]", flush=True)
+                    res.timers.pop(mode)
+                    continue
+                res.rounds[mode].append(sample)
+    for res in live:
+        for mode, rounds in res.rounds.items():
+            res[mode] = min(r[0] for r in rounds)
+            res.q[mode] = tuple(statistics.median(r[i] for r in rounds) for i in (1, 2, 3))
+        res.timers.clear()  # release the callables (and the weights they hold)
+
+
+def bench_modes(runs, tag, reference=None):
     """{mode: latency_us | None}, plus the eager output for parity. A mode that raises
     is a red CRASH cell — the other modes still run (fresh error printed inline)."""
 
@@ -1756,24 +945,36 @@ def bench_modes(runs, tag):
         return tuple(fn() for fn in runs)
 
     count = len(runs)
-    res = {}
+    res = _Res()
     out = None
     try:
         out = run()
         torch.accelerator.synchronize()  # warm + tune before ANY timing/capture
-        res["eager"] = do_bench(run, return_mode="min") * 1e3 / count
+        if reference is not None:
+            error = _reference_error(out, reference)
+            if error > 0.05:
+                print(f"      [{tag} dequant reference mismatch (rel {error:.2e}); skipping timings]", flush=True)
+                return {m: None for m in MODES}, None
+        _timed(run, count, res, "eager")
         print(f"      {tag:14s} eager      {res['eager']:9.1f}us", flush=True)
     except Exception as e:
         print(f"      [{tag} eager crashed: {type(e).__name__}: {str(e)[:90]}]", flush=True)
         res["eager"] = None
-    _context_poisoned(tag, "eager")
+    if _context_poisoned(tag, "eager"):
+        return dict.fromkeys(MODES), None
     try:
-        res["cudagraph"] = do_bench(run, cudagraph=True, return_mode="min") * 1e3 / count
+        _timed(run, count, res, "cudagraph", cudagraph=True)
         print(f"      {tag:14s} cudagraph  {res['cudagraph']:9.1f}us", flush=True)
     except Exception as e:
         print(f"      [{tag} cudagraph crashed: {type(e).__name__}: {str(e)[:90]}]", flush=True)
         res["cudagraph"] = None
-    _context_poisoned(tag, "cudagraph")
+    if _context_poisoned(tag, "cudagraph"):
+        return dict.fromkeys(MODES), None
+    if tag in REFERENCE_ARMS:
+        # the references are read as CUDA graph timings only, and max-autotuning their grouped_mm at decode trips
+        # a sticky device assert in torch's prepare_grouped_gemm_data that would take the case's later arms with it
+        res["compile"] = None
+        return res, None if out is None else out[0]
     try:
         # This wrapper is shared across every arm and regime; isolate its Dynamo guards.
         torch._dynamo.reset_code(run.__code__)
@@ -1795,12 +996,17 @@ def bench_modes(runs, tag):
                 drift = rel_diff(compiled, eager)
                 if drift > 0.25:
                     raise RuntimeError(f"compiled output diverges from eager (rel {drift:.2e})")
-        res["compile"] = do_bench(crun, return_mode="min") * 1e3 / count
+        if reference is not None:
+            error = _reference_error(cout, reference)
+            if error > 0.05:
+                raise RuntimeError(f"compiled dequant reference mismatch (rel {error:.2e})")
+        _timed(crun, count, res, "compile")
         print(f"      {tag:14s} compile    {res['compile']:9.1f}us", flush=True)
     except Exception as e:
         print(f"      [{tag} compile crashed: {type(e).__name__}: {str(e)[:90]}]", flush=True)
         res["compile"] = None
-    _context_poisoned(tag, "compile")
+    if _context_poisoned(tag, "compile"):
+        return dict.fromkeys(MODES), None
     return res, None if out is None else out[0]
 
 
@@ -1809,18 +1015,53 @@ def rel_diff(a, b):
     return ((a - b).abs().max() / (b.abs().max() + 1e-6)).item()
 
 
+def _reference_error(outs, reference):
+    """``rel_diff`` of the first bank's output (the one the reference routes like; the other banks route to other
+    experts) against the dequant reference, ``inf`` when any bank's output is not finite."""
+    if not all(torch.isfinite(output).all() for output in outs):
+        return float("inf")
+    return rel_diff(outs[0][: reference.shape[0]], reference)
+
+
 def _mock_rows(row, pname, arms, rows_out):
     """Figure-validation stand-in: plausible random latencies/parities through the
-    exact plotting path — decode vs prefill scales, a crashed finegrained-fp8 prefill-compile
-    cell (red X), and one wild parity (hatched bar) per row."""
+    exact plotting path, including decode/prefill scales and missing compiled measurements."""
     rng = random.Random(hash((row, pname)) & 0xFFFF)
-    for regime, scale in (("decode", 100.0), ("prefill", 2000.0)):
+    for regime, scale in (("decode", 100.0), ("batch", 300.0), ("prefill", 2000.0)):
         for i, name in enumerate(arms):
-            res = {m: scale * rng.uniform(0.5, 3.0) for m in MODES}
-            if "finegrained-fp8" in name and regime == "prefill":
-                res["compile"] = None  # finegrained-fp8's sm_count fullgraph skip
+            res = _Res({m: scale * rng.uniform(0.5, 3.0) for m in MODES})
+            res.q = {
+                m: (v * rng.uniform(1.0, 1.03), v * rng.uniform(1.02, 1.06), v * rng.uniform(1.05, 1.2))
+                for m, v in res.items()
+            }
             parity = None if i == 0 else rng.choice([1e-3, 3e-2, 0.12, float("nan")])
             rows_out.append((row, pname, regime, _impl(name), res, parity))
+
+
+def _dequant_moe_reference(cfg, hidden, idx, w, gu, gus, dn, dns, gu_g, dn_g):
+    """Plain-torch decode MoE on the dequantized experts (the routed ones only), the parity check
+    for rivals when our arm is not run. Activation quantization is not modeled, so FP8/MX-activation
+    rows land near the format's error (a few 1e-2), not at zero."""
+
+    def dq(W, Ws, W_g, e):
+        return _dequant_weight(cfg, W[e : e + 1], Ws[e : e + 1], None if W_g is None else W_g[e : e + 1])[0].float()
+
+    static = _static_act_kwargs(cfg, hidden)
+
+    def act(v, name):  # a static row's calibrated FP8 activation grid, which clips the GLU output too
+        if not static:
+            return v
+        scale = static[name][0].float()
+        return (v / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * scale
+
+    out = torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32)
+    for t in range(hidden.shape[0]):
+        for j in range(cfg["top_k"]):
+            e = int(idx[t, j])
+            gate, up = (act(hidden[t].float(), "gate_up_proj_activation_scale") @ dq(gu, gus, gu_g, e).t()).chunk(2)
+            inter = act(_glu(gate, up, cfg).to(hidden.dtype).float(), "down_proj_activation_scale")
+            out[t] += float(w[t, j]) * (inter @ dq(dn, dns, dn_g, e).t())
+    return out.to(hidden.dtype)
 
 
 def bench_problem_row(row, pname, cfg, arms, weights, rows_out):
@@ -1833,7 +1074,7 @@ def bench_problem_row(row, pname, cfg, arms, weights, rows_out):
     # state so shapes don't go automatic-dynamic across problems and the shared
     # frames can't hit the fullgraph recompile limit
     torch._dynamo.reset()
-    for regime, tokens, grouped in (("decode", DECODE_TOKENS, False), ("prefill", PREFILL_TOKENS, True)):
+    for regime, tokens, grouped in REGIMES:
         print(f"   -- {regime}")
         hidden, idx, w, logits = routing(cfg, tokens)
         inputs = _routing_banks(cfg, weights, hidden, idx, w, logits)
@@ -1842,17 +1083,38 @@ def bench_problem_row(row, pname, cfg, arms, weights, rows_out):
         else:
             banks = _weight_banks(weights, idx.unique().numel())
             inputs = [(hidden, idx, w, logits)] + [_clone_tensors((hidden, idx, w, logits)) for _ in banks[1:]]
+        # activations too: a model produces them inside its graph, so cudagraph trees would otherwise copy
+        # them in per call
+        for bank in inputs:
+            _mark_static(*bank)
+        reference = None
+        # without our arm as the parity anchor, a decode dequant reference checks the others
+        # (unquantized weights carry no scales to dequantize: the plain reference already checks them)
+        dequant_check = (
+            None
+            if "finegrained-kernels" in arms or grouped or banks[0][1] is None
+            else _dequant_moe_reference(cfg, hidden, idx, w, *banks[0][:6])
+        )
         anchor_res, anchor_out = None, None
         for name in arms:
             try:
-                runs = [ARMS[name](cfg, grouped, h, i, rw, *bank, rl) for bank, (h, i, rw, rl) in zip(banks, inputs)]
+                runs = [
+                    ARMS[name](cfg, grouped, h, i, rw, *bank[:6], rl) for bank, (h, i, rw, rl) in zip(banks, inputs)
+                ]
             except Exception as e:
                 print(f"      [{name} setup failed: {type(e).__name__}: {str(e)[:90]}]", flush=True)
                 rows_out.append((row, pname, regime, _impl(name), {m: None for m in MODES}, None))
                 continue
-            res, out = bench_modes(runs, name)
+            res, out = bench_modes(runs, name, reference)
             parity = None
-            if anchor_res is None:
+            if "finegrained-kernels" not in arms:
+                check = dequant_check if dequant_check is not None else reference
+                if check is not None and out is not None:
+                    print(
+                        f"      {name:14s} vs dequant reference {rel_diff(out[: check.shape[0]], check):.1e}",
+                        flush=True,
+                    )
+            elif anchor_res is None:
                 anchor_res, anchor_out = res, out
             elif anchor_out is not None and out is not None:
                 parity = rel_diff(anchor_out, out)
@@ -1863,6 +1125,7 @@ def bench_problem_row(row, pname, cfg, arms, weights, rows_out):
                 )
             rows_out.append((row, pname, regime, _impl(name), res, parity))
             del runs
+        _round_robin([r[4] for r in rows_out if r[:3] == (row, pname, regime)])
         del banks, inputs
     print()
 
@@ -1872,13 +1135,12 @@ def _impl(arm_name):
     return arm_name.replace("_unfused", "").replace("_bf16", "")
 
 
-def _attn_arms(cfg, x, weights):
+def _linear_arms(cfg, x, weights):
     N, K, block = cfg["N"], cfg["K"], cfg["block"]
     W, Ws, W_g = weights
-    Ws_fp8 = _fp8_scales(Ws, block)
     dg_block = tuple(block) if block else None
     # deployment layout for the LOCAL arm only (every baseline reads the raw row-major scale):
-    # dense attn weights ship pre-swizzled like the MoE arms, so the 2D op benches the tcgen05
+    # dense linear weights ship pre-swizzled like the MoE arms, so the 2D op benches the tcgen05
     # fast path (weight-only formats stay affine — no swizzled read)
     Ws_fgm = Ws
     if PRESWIZZLE and DEVICE == "cuda" and cfg["weights"] in _MX_WEIGHTS and _quantized_acts(cfg) and N % 128 == 0:
@@ -1889,28 +1151,26 @@ def _attn_arms(cfg, x, weights):
     # at load (same as the fused arm); latency-only (its own weights).
     if "triton_kernels" in cfg["baselines"]:
         tw_bf = torch.randn(1, K, N, device=DEVICE, dtype=torch.bfloat16) * 0.05
-        tw, tws = _tfmx.quantize_to_mxfp4(tw_bf, triton_kernels_hub)
-        tw, tws = _tfmx.swizzle_mxfp4(tw, tws, triton_kernels_hub)
+        tw, tws = _tfmx.quantize_to_mxfp4(tw_bf, hubs.triton_kernels)
+        tw, tws = _tfmx.swizzle_mxfp4(tw, tws, hubs.triton_kernels)
         _mark_static(tw.storage.data, tws.storage.data)
-        tk_pc = triton_kernels_hub.matmul_ogs.PrecisionConfig(
+        tk_pc = hubs.triton_kernels.matmul_ogs.PrecisionConfig(
             weight_scale=tws,
-            flex_ctx=triton_kernels_hub.matmul_ogs.FlexCtx(rhs_data=triton_kernels_hub.matmul_ogs.InFlexData()),
+            flex_ctx=hubs.triton_kernels.matmul_ogs.FlexCtx(rhs_data=hubs.triton_kernels.matmul_ogs.InFlexData()),
         )
-        tk_ogs = triton_kernels_hub.matmul_ogs.matmul_ogs
-    # torch.nn.functional.scaled_mm (cuBLAS) reference on the MX-family attn rows (mxfp8 /
+        tk_ogs = hubs.triton_kernels.matmul_ogs.matmul_ogs
+    # torch.nn.functional.scaled_mm (cuBLAS) reference on the MX-family linear rows (mxfp8 /
     # nvfp4) — the same layouts scaled_grouped_mm consumes: torchao-blocked SWIZZLE_32_4_4
     # scales, weight scale blocked once offline, act quant + its blocking inside the timed call
     # (they change per call, the local arm's inline-quant rule). NVFP4 is two-level (block e4m3
     # + TensorWise fp32 globals; dynamic acts ride identity).
-    # Per-tensor static FP8 gets a TensorWise bar. No torch bar on the BLOCK-FP8 attn
+    # Per-tensor static FP8 gets a TensorWise bar. No torch bar on the BLOCK-FP8 linear
     # rows: torch HAS the DeepSeek scheme (BlockWise1x128 + 128x128) but its CUDA impl is
     # Hopper-only, and RowWise is a different quantization granularity (measured ~20 relative) —
     # timing unlike work on a shared axis is worse than an absent bar.
     torch_mm = None
     if cfg["weights"] in _MX_WEIGHTS and _quantized_acts(cfg) and not (MOCK or REPLOT):
-        # both are version-gated: scaled_mm's scaling enums land in recent torch only, and
-        # torchao is an optional dep — importing either at module scope would gate the whole bench
-        from torch.nn.functional import ScalingType, SwizzleType
+        # torchao is an optional dep: importing it at module scope would gate the whole bench
         from torchao.prototype.mx_formats.utils import to_blocked
 
         nvfp4_row = cfg["weights"] == "nvfp4"
@@ -1950,7 +1210,6 @@ def _attn_arms(cfg, x, weights):
         # has a like-for-like cuBLAS bar after all. The calibrated activation scale is passed in
         # rather than derived, so neither arm pays an amax pass the other doesn't.
         from finegrained_kernels.quant import quantize_rows_static
-        from torch.nn.functional import ScalingType
 
         mat_b = W.t()
         _mark_static(mat_b)
@@ -1968,36 +1227,34 @@ def _attn_arms(cfg, x, weights):
 
     # a STATIC row's calibrated activation scale replaces the inline quant: one value, since a
     # dense module is one quantized module (the MoE's per-expert form has no dense analogue)
-    attn_act_scale = (x.float().abs().amax() / 448.0).clamp(min=1e-12).reshape(1) if cfg.get("static") else None
-    if attn_act_scale is not None:
-        _mark_static(attn_act_scale)
+    linear_act_scale = (x.float().abs().amax() / 448.0).clamp(min=1e-12).reshape(1) if cfg.get("static") else None
+    if linear_act_scale is not None:
+        _mark_static(linear_act_scale)
     # act is inline-quantized (As=None) unless the row is static; Ws is the weight scale (Bs); activation_format is the
     # activation precision (None follows the weight format).
-    attn_arms = {
+    linear_arms = {
         "finegrained-kernels": lambda: fgm.matmul_2d(
             x,
             W,
-            attn_act_scale,
+            linear_act_scale,
             Ws_fgm,
             activation_format=_activation_format(cfg),
-            output_dtype=torch.bfloat16,
+            output_dtype=x.dtype,
             b_global_scale=W_g,
         ),
     }
     if torch_mm is not None:
-        attn_arms["torch_mm"] = lambda: torch_mm(x, attn_act_scale)
-    if "finegrained-fp8" in cfg["baselines"]:
-        attn_arms["finegrained-fp8"] = lambda: upstream_fp8.matmul_2d(x, W, Ws_fp8, block, torch.bfloat16)
+        linear_arms["torch_mm"] = lambda: torch_mm(x, linear_act_scale)
     if "deepgemm" in cfg["baselines"]:
-        attn_arms["deepgemm"] = lambda: deepgemm_fp8_fp4_linear(
+        linear_arms["deepgemm"] = lambda: deepgemm_fp8_fp4_linear(
             x, W, Ws, block_size=dg_block, output_dtype=torch.bfloat16
         )
     if "triton_kernels" in cfg["baselines"]:
-        attn_arms["triton_kernels"] = lambda: tk_ogs(x, tw, None, None, precision_config=tk_pc)
+        linear_arms["triton_kernels"] = lambda: tk_ogs(x, tw, None, None, precision_config=tk_pc)
     # The dense GEMM is where transformers' NVFP4 path actually lives, so this is the
     # apples-to-apples cell: same weight, its packer, its kernel. Packing is offline (the
     # checkpoint conversion does it), so only `gemm` is timed.
-    if _nvfp4_gemm is not None and cfg["weights"] == "nvfp4":
+    if hubs.nvfp4_gemm is not None and cfg["weights"] == "nvfp4":
         # their packer takes a bf16 weight and produces its OWN layout, so feed it the
         # dequantized tensor — `W` is already packed E2M1 (uint8, two values per byte), and
         # casting those bytes to bf16 hands it a K/2-wide matrix ("expected 3072 input
@@ -2006,18 +1263,37 @@ def _attn_arms(cfg, x, weights):
         _w_bf16 = WEIGHTS["nvfp4"]["dequant"](
             W[None], Ws[None], (W_g if W_g is not None else torch.ones(1, device=W.device))
         )[0].to(torch.bfloat16)
-        _pw = _nvfp4_gemm.pack(_w_bf16, device=x.device)
+        _pw = hubs.nvfp4_gemm.pack(_w_bf16, device=x.device)
         _mark_static(_pw.qweight, _pw.sf, _pw.global_scale, _pw.sf_rowmajor)
-        attn_arms["nvfp4_gemm"] = lambda: _nvfp4_gemm.gemm(_pw, x)
-    return attn_arms
+        linear_arms["nvfp4_gemm"] = lambda: hubs.nvfp4_gemm.gemm(_pw, x)
+    if "vllm_mm" in cfg["baselines"] and vllm_fused_experts is not None:
+        linear_arms["vllm_mm"] = _vllm_linear_arm(cfg, x, W, Ws, W_g, linear_act_scale)
+    if "flashinfer_mm" in cfg["baselines"] and _fi_mm_fp4 is not None:
+        linear_arms["flashinfer_mm"] = _flashinfer_linear_arm(cfg, x, W, Ws, W_g)
+    # reference arms (REFERENCE_ARMS) through our dequant kernels and our BF16 GEMM: every call, or once at load
+    W_bf16 = _fg_dequant(cfg, W, Ws, W_g, K, x.dtype)
+    _mark_static(W_bf16)
+    linear_arms["runtime_dequant"] = lambda: fgm.matmul_2d(x, _fg_dequant(cfg, W, Ws, W_g, K, x.dtype), None, None)
+    linear_arms["loadtime_dequant"] = lambda: fgm.matmul_2d(x, W_bf16, None, None)
+    if "humming" in cfg["baselines"] and _humming is not None:
+        try:
+            linear_arms["humming"] = _humming_linear_arm(cfg, x, W, Ws, W_g, linear_act_scale)
+        except Exception as e:
+            print(f"      [humming setup failed: {type(e).__name__}: {str(e)[:90]}]", flush=True)
+
+            def _humming_setup_failed(err=e):  # a crash cell, like a MoE arm whose setup raises
+                raise err
+
+            linear_arms["humming"] = _humming_setup_failed
+    return linear_arms
 
 
-def bench_attn_row(row, pname, cfg, rows_out):
-    """One attn linear per model, in its deployment format (same weights across
+def bench_linear_row(row, pname, cfg, rows_out):
+    """One linear per model, in its deployment format (same weights across
     impls; the finegrained-kernels arm's ``activation_format`` follows the model — GPT-OSS runs W4A4)."""
     print(f"== [{row}] {pname}")
     if MOCK:
-        _mock_rows(row, pname, ("finegrained-kernels",) + cfg["baselines"], rows_out)
+        _mock_rows(row, pname, ("finegrained-kernels",) + cfg["baselines"] + REFERENCE_ARMS, rows_out)
         return
     torch._dynamo.reset()
     N, K = cfg["N"], cfg["K"]
@@ -2031,22 +1307,42 @@ def bench_attn_row(row, pname, cfg, rows_out):
         W, Ws, W_g = WEIGHTS[cfg["weights"]]["make"](N, K, 1)
         W, Ws = W[0], Ws[0]
         W_g = W_g if W_g is None else W_g[0]
+    if "weight_std" in cfg:
+        Ws = Ws * cfg["weight_std"]
     _mark_static(W, Ws)
     weights = (W, Ws, W_g)
 
-    for regime, tokens in (("decode", DECODE_TOKENS), ("prefill", PREFILL_TOKENS)):
+    for regime, tokens, _ in REGIMES:
         print(f"   -- {regime}")
         torch.manual_seed(0)
-        x = torch.randn(tokens, K, device=DEVICE, dtype=torch.bfloat16)
+        x = torch.randn(tokens, K, device=DEVICE, dtype=cfg.get("dtype", torch.bfloat16))
         banks = _weight_banks(weights)
         inputs = [x] + [x.clone() for _ in banks[1:]]
-        bank_arms = [_attn_arms(cfg, hidden, bank) for bank, hidden in zip(banks, inputs)]
+        # activations too: a model produces them inside its graph, so cudagraph trees would otherwise copy
+        # them in per call
+        _mark_static(*inputs)
+        bank_arms = [_linear_arms(cfg, hidden, bank) for bank, hidden in zip(banks, inputs)]
+        reference = None
+        if ONLY_ARMS is not None:
+            bank_arms = [{k: v for k, v in arms.items() if k in ONLY_ARMS} for arms in bank_arms]
+            if reference is None and not _quantized_acts(cfg):
+                # our arm is not the parity anchor here: check a weight-only arm against x @ dequant(W)^T on a
+                # few rows (quantized activations would need the arm's own activation quantization)
+                dequant = _dequant_weight(cfg, W, Ws, W_g).float().reshape(N, K)
+                reference = (x[:32].float() @ dequant.t()).to(x.dtype)
         anchor_res, anchor_out = None, None
+        runs = None  # an --arms filter can leave a row's bank with no arm to run
         for name in bank_arms[0]:
             runs = [arms[name] for arms in bank_arms]
-            res, out = bench_modes(runs, name)
+            res, out = bench_modes(runs, name, reference)
             parity = None
-            if anchor_res is None:
+            if ONLY_ARMS is not None and "finegrained-kernels" not in ONLY_ARMS:
+                if reference is not None and out is not None:
+                    print(
+                        f"      {name:14s} vs dequant reference {rel_diff(out[: reference.shape[0]], reference):.1e}",
+                        flush=True,
+                    )
+            elif anchor_res is None:
                 anchor_res, anchor_out = res, out
             elif anchor_out is not None and out is not None:
                 parity = rel_diff(anchor_out, out)
@@ -2056,30 +1352,27 @@ def bench_attn_row(row, pname, cfg, rows_out):
                     flush=True,
                 )
             rows_out.append((row, pname, regime, name, res, parity))
+        _round_robin([r[4] for r in rows_out if r[:3] == (row, pname, regime)])
         del runs, bank_arms, banks, inputs
     print()
 
 
 device_name = "MOCK (random values)" if MOCK else ACCELERATOR.get_device_name(0)
 print(f"device: {device_name}  torch {torch.__version__}  cache={CACHE_POLICY}{'  [SMOKE]' if SMOKE else ''}")
-print(
-    "finegrained-kernels = local build; baselines: finegrained-fp8 (upstream), DeepGEMM, "
-    "vLLM fused MoE, FlashInfer's TRT-LLM routed MoE, transformers grouped_mm/batched_mm, "
-    "SonicMoE, OpenAI triton_kernels, torch.scaled_grouped_mm, "
-    "nvfp4-gemm (transformers' NVFP4Linear kernel), megablocks (bf16 dMoE)"
-    f"{f'  |  {GPUS} GPUs' if GPUS > 1 else ''}\n"
-)
 
 
 def wanted(*names):
     return not FILTERS or any(f in n for f in FILTERS for n in names)
 
 
-# ── multi-GPU: GPUS>1 shards the per-problem tasks across GPUs, one process per GPU (each
-# owning one device via CUDA_VISIBLE_DEVICES). The coordinator spawns GPUS workers, each
-# writes a shard CSV, then the coordinator merges + plots. A single GPU (GPUS=1) runs inline. ──
-_CSV = os.path.join(_HERE, "bench_moe.csv")
-_CSV_HEADER = "category,problem,regime,impl,mode,latency_us,parity_vs_finegrained_kernels,cache_policy\n"
+# ── the coordinator: GPUS devices take cases from one shared queue, each case in a fresh worker
+# process pinned to its device (CUDA_VISIBLE_DEVICES), even on one GPU. Each worker writes a
+# shard CSV, then the coordinator merges + plots. ──
+suffix = ARGS.suffix if ARGS.suffix is not None else ("_mock" if MOCK else ("_partial" if FILTERS else ""))
+_CSV = os.path.join(_HERE, f"bench_moe{suffix}.csv")
+_CSV_HEADER = (
+    "category,problem,regime,impl,mode,latency_us,parity_vs_finegrained_kernels,cache_policy,p10_us,p50_us,p90_us\n"
+)
 
 
 def _write_rows_csv(path, rows_out):
@@ -2088,10 +1381,12 @@ def _write_rows_csv(path, rows_out):
         for rr, p, reg, i, res, par in rows_out:
             for mode in MODES:
                 v = res.get(mode)
+                q = getattr(res, "q", {}).get(mode) if v is not None else None
+                spread = ",".join(f"{x:.2f}" for x in q) if q else ",,"
                 f.write(
                     f'"{rr}","{p}",{reg},{i},{mode},'
                     f"{'' if v is None else f'{v:.2f}'},"
-                    f"{'' if par is None else par},{CACHE_POLICY}\n"
+                    f"{'' if par is None else par},{CACHE_POLICY},{spread}\n"
                 )
 
 
@@ -2110,12 +1405,12 @@ def _load_rows_csv(path):
     allowed = {}
     for pn, c in MOE_PROBLEMS.items():
         allowed["quantized", pn] = (
-            _allowed(c) | {_impl(b) for b in c.get("fused_extra", ())} | {"torch", "transformers@main"}
+            _allowed(c) | {_impl(b) for b in c.get("fused_extra", ())} | {"torch", "transformers@main", *REFERENCE_ARMS}
         )
     for pn, c in BF16_PROBLEMS.items():
         allowed["unquantized", pn] = _allowed(c) | {"megablocks"}
-    for pn, c in ATTN_PROBLEMS.items():
-        allowed["linear quantized", pn] = _allowed(c) | {"torch_mm", "nvfp4_gemm"}
+    for pn, c in LINEAR_PROBLEMS.items():
+        allowed["linear quantized", pn] = _allowed(c) | {"torch_mm", "nvfp4_gemm", *REFERENCE_ARMS}
     acc = {}  # (cat, problem, regime, impl) -> (res dict, parity)
     for r in csv.DictReader(open(path)):
         if r.get("cache_policy") != CACHE_POLICY:
@@ -2125,8 +1420,10 @@ def _load_rows_csv(path):
         if r["impl"] not in allowed.get((r["category"], r["problem"]), {"finegrained-kernels"}):
             continue
         key = (r["category"], r["problem"], r["regime"], r["impl"])
-        res, par = acc.setdefault(key, ({}, None))
+        res, par = acc.setdefault(key, (_Res(), None))
         res[r["mode"]] = float(r["latency_us"]) if r["latency_us"] else None
+        if r.get("p50_us"):  # CSVs written before the spread columns have none
+            res.q[r["mode"]] = tuple(float(r[c]) for c in ("p10_us", "p50_us", "p90_us"))
         if r["parity_vs_finegrained_kernels"]:
             acc[key] = (res, float(r["parity_vs_finegrained_kernels"]))
     return [(cat, p, reg, impl, res, par) for (cat, p, reg, impl), (res, par) in acc.items()]
@@ -2134,6 +1431,22 @@ def _load_rows_csv(path):
 
 def _run_task(kind, pname, cfg, rows_out):
     """Run one problem's row(s) into rows_out (build its weights once, bench its arms)."""
+    if not (MOCK or REPLOT):
+        if "triton_kernels" in cfg.get("fused_extra", ()) + cfg["baselines"] and hubs.triton_kernels is None:
+            hubs.triton_kernels = get_kernel(
+                "kernels-community/gpt-oss-triton-kernels", version=1, trust_remote_code=TRUSTED
+            )
+            _tfmx.triton_kernels_hub = hubs.triton_kernels
+        if kind == "bf16" and hubs.megablocks is None:
+            try:
+                hubs.megablocks = get_kernel("kernels-community/megablocks", version=1, trust_remote_code=TRUSTED)
+            except Exception:
+                pass
+        if kind == "linear" and cfg["weights"] == "nvfp4" and hubs.nvfp4_gemm is None:
+            try:
+                hubs.nvfp4_gemm = _hub_kernel("nvfp4")
+            except Exception:
+                pass
     if kind in ("moe", "bf16"):
         try:
             weights = None if MOCK else build(cfg)
@@ -2150,11 +1463,7 @@ def _run_task(kind, pname, cfg, rows_out):
         # (single-forward impls with no unfused form).
         # ... and same-family only: scaled_grouped_mm has no mixed-family form (the W4A8
         # mxfp4-weight x mxfp8-act row raises a contraction-dim mismatch on the packed rhs).
-        torch_arm_t = (
-            ("torch",)
-            if (_quantized_acts(cfg) and cfg["weights"] in _MX_WEIGHTS and cfg["activation_format"] is None)
-            else ()
-        )
+        torch_arm_t = ("torch",) if _torch_arm_enlisted(cfg) else ()
         # the status quo an fgm integration replaces: transformers@main on this checkpoint, via its
         # finegrained_fp8 experts dispatch. It belongs on the UNFUSED row — it applies the GLU in
         # Python between two GEMMs (`self._apply_gate`), so it has no fused epilogue; comparing it
@@ -2166,13 +1475,14 @@ def _run_task(kind, pname, cfg, rows_out):
         # quantized: its forward hands `block_size` straight to grouped_matmul (None = MX), so
         # MXFP4/MXFP8 checkpoints work, not just block-scale FP8. It cannot express bf16
         # activations (W4A16) — it always quantizes — and feeding it those faults the CUDA context.
-        tfm_arm_t = ("transformers@main",) if "finegrained-fp8" in cfg["baselines"] and _quantized_acts(cfg) else ()
         # nvfp4-gemm is NOT enlisted on the MoE rows. That integration has no MoE kernel, so the
         # only way to run it here is a dense GEMM per expert — 8.8ms against our 47us, which is a
         # statement about the missing kernel rather than a comparison of kernels, and one bar that
-        # tall flattens every other bar in the panel. It stays on the attn row, where the two are
+        # tall flattens every other bar in the panel. It stays on the linear row, where the two are
         # doing the same job.
-        quant_arms = ("finegrained-kernels",) + cfg["baselines"] + cfg.get("fused_extra", ()) + tfm_arm_t + torch_arm_t
+        quant_arms = (
+            ("finegrained-kernels",) + cfg["baselines"] + cfg.get("fused_extra", ()) + torch_arm_t + REFERENCE_ARMS
+        )
         # soft-imported arms drop out where their package is absent; the TRT-LLM fp8-block
         # kernel additionally drops on clamped/scaled SwiGLU rows — passing its gemm1_alpha/
         # beta/clamp_limit there still answers a different function (measured rel 4.4e-1 vs
@@ -2184,19 +1494,22 @@ def _run_task(kind, pname, cfg, rows_out):
         unavailable = (("vllm",) if vllm_fused_experts is None else ()) + (
             ("trtllm",) if trtllm_fp8_block_scale_routed_moe is None or trtllm_gated_gap else ()
         )
+        unavailable += ("vllm_marlin",) if fused_marlin_moe is None else ()
+        unavailable += ("flashinfer_cutlass_moe",) if _fi_cutlass_moe is None else ()
+        unavailable += ("humming",) if _humming is None else ()
+        for name in cfg["baselines"]:
+            if name in unavailable:
+                print(f"      [{name} unavailable on this installation]", flush=True)
         quant_arms = tuple(a for a in quant_arms if a not in unavailable)
-        # Arms whose kernel is known to TRAP asynchronously go LAST: a trap poisons the CUDA
-        # context, which is unrecoverable in-process, so every arm benched after it blanks
-        # through no fault of its own (that is how finegrained-fp8's v4 int32 expert-offset
-        # overflow — fixed in a5cf637f, awaiting the hub rebuild — took out the deepgemm/trtllm/
-        # transformers@main prefill cells on DeepSeek-V4 W4A8). Ordering does not change any
-        # measurement (each arm is benched independently in the same warmed process); it only
-        # changes who a trap can hurt. Drop an arm from this set once its fixed build ships.
-        _TRAP_RISK = ("finegrained-fp8",)
+        # transformers@main runs the legacy finegrained-fp8 hub kernel: keep it last so an
+        # unexpected CUDA fault there preserves the other timings
+        _TRAP_RISK = ("transformers@main",)
         quant_arms = tuple(a for a in quant_arms if a not in _TRAP_RISK) + tuple(
             a for a in quant_arms if a in _TRAP_RISK
         )
-        if wanted("quantized", pname):
+        if ONLY_ARMS is not None:
+            quant_arms = tuple(a for a in quant_arms if a in ONLY_ARMS)
+        if wanted("quantized", pname) and quant_arms:
             bench_problem_row("quantized", pname, cfg, quant_arms, weights, rows_out)
     elif kind == "bf16":
         # sonic's kernel computes plain SwiGLU only — its integration raises on the clamped/scaled
@@ -2206,30 +1519,51 @@ def _run_task(kind, pname, cfg, rows_out):
         arms = tuple(
             a
             for a in cfg["baselines"]
-            if (a not in ("sonicmoe", "vllm") or plain_glu) and (a != "vllm" or vllm_fused_experts is not None)
+            if (a != "sonicmoe" or plain_glu)
+            and (a != "vllm" or plain_glu or _vllm_swigluoai(cfg))
+            and (a != "vllm" or vllm_fused_experts is not None)
         )
         # megablocks is bf16-only (no quantized path), so it belongs on this row and nowhere else
-        if _megablocks is not None and plain_glu:
+        if hubs.megablocks is not None and plain_glu:
             arms = arms + ("megablocks",)
-        bench_problem_row("unquantized", pname, cfg, ("finegrained-kernels",) + arms, weights, rows_out)
-    else:  # attn
-        bench_attn_row("linear quantized", pname, cfg, rows_out)
+        arms = ("finegrained-kernels",) + arms
+        if ONLY_ARMS is not None:
+            arms = tuple(a for a in arms if a in ONLY_ARMS)
+        if arms:
+            bench_problem_row("unquantized", pname, cfg, arms, weights, rows_out)
+    else:  # linear
+        bench_linear_row("linear quantized", pname, cfg, rows_out)
 
 
 # flat, deterministic task list (one entry per problem × row-group), filtered by the CLI substrings
 TASKS = (
     [("moe", p, c) for p, c in MOE_PROBLEMS.items() if wanted("quantized", p)]
     + [("bf16", p, c) for p, c in BF16_PROBLEMS.items() if wanted("unquantized", p)]
-    + [("attn", p, c) for p, c in ATTN_PROBLEMS.items() if wanted("linear quantized", p)]
+    + [("linear", p, c) for p, c in LINEAR_PROBLEMS.items() if wanted("linear quantized", p)]
 )
+
+
+def _row_arms(task) -> set:
+    """Every arm a bench row enlists: ours, its baselines and extras, the torch and reference arms where they run."""
+    kind, _, cfg = task
+    arms = {"finegrained-kernels"} | set(cfg.get("baselines", ())) | set(cfg.get("fused_extra", ()))
+    if kind == "moe" and _torch_arm_enlisted(cfg):
+        arms.add("torch")
+    if kind in ("moe", "linear"):
+        arms |= set(REFERENCE_ARMS)
+    return arms
+
+
+if ONLY_ARMS is not None:  # only the rows that enlist a requested arm
+    TASKS = [t for t in TASKS if set(ONLY_ARMS) & _row_arms(t)]
 
 rows = []
 if REPLOT:
     rows = _load_rows_csv(_CSV)
-elif GPUS > 1 and _SHARD is None and not MOCK:
-    # COORDINATOR: fan the tasks across GPUS subprocesses (one device each), merge, then plot.
+elif _SHARD is None and not MOCK:
+    # A fresh process per case keeps a faulting optional baseline from poisoning later cases.
 
-    shard_paths = [os.path.join(_HERE, f"bench_moe.shard{g}.csv") for g in range(GPUS)]
+    shard_paths = [os.path.join(_HERE, f"bench_moe{suffix}.shard{i}.csv") for i in range(len(TASKS))]
     for sp in shard_paths:  # a leftover shard from a prior run must never merge as fresh data
         if os.path.exists(sp):
             os.unlink(sp)
@@ -2239,18 +1573,42 @@ elif GPUS > 1 and _SHARD is None and not MOCK:
     if devices and len(devices) != GPUS:
         raise SystemExit(f"--devices lists {len(devices)} device(s) but --gpus is {GPUS}")
     worker_flags = (["--smoke"] if SMOKE else []) + ([] if PRESWIZZLE else ["--no-preswizzle"])
-    procs = [
-        subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "--gpus", "1", *worker_flags, *FILTERS],
-            env={**os.environ, DEVICE_MASK_ENV: devices[g] if devices else str(g), "BENCH_SHARD": f"{g}/{GPUS}"},
-        )
-        for g in range(GPUS)
+    if ARGS.suffix is not None:
+        worker_flags += ["--suffix", ARGS.suffix]
+    if ARGS.arms is not None:
+        worker_flags += ["--arms", ARGS.arms]
+    if ARGS.regimes is not None:
+        worker_flags += ["--regimes", ARGS.regimes]
+
+    # one shared queue: a device takes the next case when it frees up, so a slow case (a cold
+    # 100-trial tune) holds one GPU instead of the fixed i % GPUS list queued behind it
+    pending = iter(range(len(TASKS)))
+    pending_lock = threading.Lock()
+
+    def _run_device(g):
+        device = devices[g] if devices else (os.environ.get(DEVICE_MASK_ENV, "0") if GPUS == 1 else str(g))
+        failed = 0
+        while True:
+            with pending_lock:
+                i = next(pending, None)
+            if i is None:
+                return failed
+            failed += (
+                subprocess.run(
+                    [sys.executable, os.path.abspath(__file__), "--gpus", "1", *worker_flags, *FILTERS],
+                    env={**os.environ, DEVICE_MASK_ENV: device, "BENCH_SHARD": f"{i}/{len(TASKS)}"},
+                ).returncode
+                != 0
+            )
+
+    with ThreadPoolExecutor(max_workers=GPUS) as pool:
+        nfail = sum(pool.map(_run_device, range(GPUS)))
+    missing = [
+        g for g, sp in enumerate(shard_paths) if not os.path.exists(sp) or os.path.getsize(sp) <= len(_CSV_HEADER)
     ]
-    nfail = sum(p.wait() != 0 for p in procs)
-    missing = [g for g, sp in enumerate(shard_paths) if not os.path.exists(sp)]
     if nfail or missing:
         raise SystemExit(
-            f"{nfail}/{GPUS} shard worker(s) exited non-zero; shards missing: {missing} — "
+            f"{nfail}/{len(TASKS)} task worker(s) exited non-zero; shards missing/empty: {missing} — "
             "results are incomplete, not merging (rerun; a partial figure misreads as a full one)"
         )
     with open(_CSV, "w") as out:  # merge shard CSVs (skip repeated headers)
@@ -2261,209 +1619,638 @@ elif GPUS > 1 and _SHARD is None and not MOCK:
                 out.writelines(f)
     rows = _load_rows_csv(_CSV)
 else:
-    # single process (GPUS=1) OR one shard worker (BENCH_SHARD="g/n")
+    # Mock run or a worker assigned one case by the coordinator.
     shard, nshards = (int(x) for x in _SHARD.split("/")) if _SHARD else (0, 1)
-    for i, (kind, pname, cfg) in enumerate(TASKS):
-        if i % nshards == shard:
-            _run_task(kind, pname, cfg, rows)
-    if _SHARD is not None:  # WORKER: write only this shard, then exit (coordinator merges+plots)
-        _write_rows_csv(os.path.join(_HERE, f"bench_moe.shard{shard}.csv"), rows)
+    try:
+        for i, (kind, pname, cfg) in enumerate(TASKS):
+            if i % nshards == shard:
+                _run_task(kind, pname, cfg, rows)
+    finally:
+        if _SHARD is not None:  # Preserve completed measurements even if this case fails.
+            _write_rows_csv(os.path.join(_HERE, f"bench_moe{suffix}.shard{shard}.csv"), rows)
+    if _SHARD is not None:  # The coordinator merges and plots.
         sys.exit(0)
 
 
-# ── figure: ONE png — 4 rows x (decode | prefill), linear axes, red CRASH markers ──
+# ── Shared figure: categories × (decode | prefill) ──
 
 import matplotlib  # noqa: E402
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.ticker  # noqa: E402
 
 # ONE quantized row. Impls with a fused path are benched fused (their best); transformers@main
 # has only the two-GEMM shape, so that is what it contributes. No fused/unfused split in the
 # figure — it is an internal distinction of ours that most baselines do not have.
-ROW_ORDER = ["quantized", "linear quantized", "unquantized"]
+# Weight-only recipes (W*A16) and activation-quantized ones meet almost disjoint rival sets, so they
+# get their own panels: no panel carries more arms than a palette can keep apart.
+ROW_ORDER = ["quantized", "quantized weight-only", "linear quantized", "linear weight-only", "unquantized"]
+ROW_LABELS = {
+    "quantized": "MoE quantized activations",
+    "quantized weight-only": "MoE weight-only",
+    "linear quantized": "Linear quantized activations",
+    "linear weight-only": "Linear weight-only",
+    "unquantized": "MoE unquantized (BF16)",
+}
+
+
+def _panel_row(category, problem):
+    if category in ("quantized", "linear quantized") and re.search(r"\bW\d+A16\b", problem):
+        return "quantized weight-only" if category == "quantized" else "linear weight-only"
+    return category
+
+
+rows = [(_panel_row(rr, p), p, *rest) for rr, p, *rest in rows]
 present_rows = [r for r in ROW_ORDER if any(rr == r for rr, *_ in rows)]
 
-# bars must be PHYSICALLY identical across every subplot of every figure: one slot
-# width (sized by the fullest impl set) and one x data-range on every axis (sparse
-# rows centered) — a data-unit width on a stretched sparse axis renders fat bars
-GLOBAL_WIDTH = 0.9 / max(
-    (
-        len({i for rr, _, reg, i, *_ in rows if rr == r and reg == reg2})
-        for r in present_rows
-        for reg2 in ("decode", "prefill")
-    ),
-    default=1,
-)
-GLOBAL_SPAN = (
-    max(
-        (
-            len({p for rr, p, reg, *_ in rows if rr == r and reg == reg2})
-            for r in present_rows
-            for reg2 in ("decode", "prefill")
-        ),
-        default=1,
-    )
-    - 1
-)
 
-# every (row, problem, regime, impl) x mode -> CSV, so the full 3-mode numbers survive even
-# though the figure shows one deployment mode per regime. REPLOT reads this CSV as its source
-# (no write), and the multi-GPU coordinator already merged the shard CSVs into it — so only the
-# single-process run writes here.
+# Measured runs already merged their per-case CSVs; replot only reads them.
+# Mock timings still need their CSV written here.
 # --suffix lets filtered rows run concurrently on separate GPUs without racing for the same
 # partial CSV/PNG (splice the pieces into bench_moe.csv afterwards)
-suffix = ARGS.suffix if ARGS.suffix is not None else ("_mock" if MOCK else ("_partial" if FILTERS else ""))
-_via_coordinator = GPUS > 1 and _SHARD is None and not MOCK  # merged the CSV already
-if not REPLOT and _SHARD is None and not _via_coordinator:
+if MOCK and not REPLOT:
     _write_rows_csv(os.path.join(_HERE, f"bench_moe{suffix}.csv"), rows)
 
-# ONE figure, 8 panels: rows = the 4 categories, cols = (decode | prefill). Each
-# bar is colored by impl (finegrained-kernels leftmost, fixed slots). DECODE superposes its two
-# graph-captured modes — cudagraph as the solid fill, compile as a black hatched
-# outline over the same slot — so the gap between them is visible per impl. PREFILL
-# is eager only (single solid) — prefill is not compiled in deployment, so a compile
-# bar there would show a mode nobody ships. Red X = crashed (no latency). This chart is latency
-# only; parity vs finegrained-kernels lives in the bench log + the CSV beside this png.
+# Each implementation uses the same modes in every category and format. The compiled
+# measurement is an outline over its eager/pure-graph counterpart when compilation wins.
 import matplotlib.patches as mpatches  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
 
-# (solid_mode, overlay_mode) per regime
-REGIME_MODES = {"decode": ("cudagraph", "compile"), "prefill": ("eager", None)}
-fig, axes = plt.subplots(max(len(present_rows), 1), 2, figsize=(18, 4.6 * max(len(present_rows), 1)), squeeze=False)
-for ri, row in enumerate(present_rows):
-    for ci, regime in enumerate(("decode", "prefill")):
-        ax = axes[ri][ci]
-        solid_mode, overlay_mode = REGIME_MODES[regime]
-        cells = [(p, i, r, par) for (rr, p, reg, i, r, par) in rows if rr == row and reg == regime]
-        problems = list(dict.fromkeys(p for p, *_ in cells))
+REGIME_MODES = {"decode": ("cudagraph", "compile"), "batch": ("cudagraph", "compile"), "prefill": ("eager", "compile")}
+# One full-width panel per (category, regime), stacked, each with its own legend of the arms it
+# draws: side-by-side decode/prefill squeezed ~14 model groups into half the width, and a single
+# legend over ~30 arms made every panel a lookup.
+panels = [
+    (row, regime)
+    for row in present_rows
+    for regime in REGIME_TOKENS
+    if any(rr == row and reg == regime for rr, _, reg, *_ in rows)
+]
+fig, axes = plt.subplots(max(len(panels), 1), 1, figsize=(18, 3.9 * max(len(panels), 1)), squeeze=False)
+legend_order = list(dict.fromkeys(impl for _, _, _, impl, *_ in rows))
 
-        # ONE fixed model order across every row (was per-panel support-sort, which
-        # reordered models between rows and read as confusing). Roughly most-supported
-        # first, finegrained-kernels-only (GPT-OSS, GLM-NVFP4) last; keyed on the base model so the
-        # quantized/attn (GLM-5.2-NVFP4) and unquantized (GLM-5.2) rows line up.
-        def _model_rank(p):
-            name = p.split(" ")[0].split("/")[-1]
-            for i, m in enumerate(CANONICAL_MODEL_ORDER):
-                if name.startswith(m):
-                    return i
-            return len(CANONICAL_MODEL_ORDER)
 
-        problems.sort(key=_model_rank)
-        # legend order stays canonical; the BARS are speed-ranked per group below
-        row_impls = list(dict.fromkeys(i for _, i, *_ in cells))
-        labeled = set()
-        overlay_drawn = False  # any compile-beats-cudagraph overlay in this panel?
-        eager_only_drawn = False  # any bar shown as eager because cudagraph is unsupported?
-        ticks, ticklabels = [], []
-        for gi, pname in enumerate(problems):
-            ticks.append(gi)
-            # compact 2-line tick: model short-name + format (full ids in the log)
-            short = pname.split(" (")[0]
-            model, _, rest = short.partition(" ")
-            model = model.split("/")[-1]
-            rest = rest.removeprefix("attn ").removesuffix(" qkv-shaped")
-            ticklabels.append(f"{model}\n{rest}" if rest else model)
-            # bars speed-ranked within the group (fastest leftmost, crashed last),
-            # centered on the group's own arm count — colors identify the impls
-            group = [(i, r) for p, i, r, _par in cells if p == pname]
+def _panel_shape(row, regime):
+    """(model groups, arms in the most crowded group) of one panel."""
+    groups = {}
+    for rr, p, reg, *_ in rows:
+        if rr == row and reg == regime:
+            groups[p] = groups.get(p, 0) + 1
+    return len(groups), max(groups.values(), default=1)
 
-            def _drawn(res):
-                """The value this impl will actually show: its solid mode, else — on decode —
-                its eager number. An impl that cannot be graph-captured still HAS a latency,
-                and a red X hides it behind something that reads as total failure."""
-                v = res.get(solid_mode)
-                return v if v is not None else (res.get("eager") if regime == "decode" else None)
 
-            group.sort(key=lambda t: (_drawn(t[1]) is None, _drawn(t[1]) or 0.0))
-            for slot, (impl, res) in enumerate(group):
-                off = (slot - (len(group) - 1) / 2) * GLOBAL_WIDTH
-                sval = res.get(solid_mode)
-                eager_fb = res.get("eager") if sval is None and regime == "decode" else None
-                if sval is not None:
-                    ax.bar(
-                        gi + off,
-                        sval,
-                        GLOBAL_WIDTH,
-                        color=IMPL_COLORS[impl],
-                        label=impl if impl not in labeled else None,
-                        zorder=2,
-                    )
-                    labeled.add(impl)
-                elif eager_fb is not None:
-                    # Cannot be graph-captured (megablocks' routing does a device->host copy;
-                    # nvfp4_gemm's per-expert loop has data-dependent shapes) but DOES run. Show
-                    # the eager cost, dot-hatched so it is never read as a cudagraph number —
-                    # a red X here would say "broken" about something merely 5x slower.
-                    ax.bar(
-                        gi + off,
-                        eager_fb,
-                        GLOBAL_WIDTH,
-                        color=IMPL_COLORS[impl],
-                        alpha=0.55,
-                        edgecolor="black",
-                        hatch="..",
-                        linewidth=0.7,
-                        zorder=2,
-                        label=impl if impl not in labeled else None,
-                    )
-                    labeled.add(impl)
-                    eager_only_drawn = True
-                else:
-                    # nothing ran in any mode -> red X at the baseline
-                    ax.plot(gi + off, 0, "x", color="red", markersize=9, clip_on=False, zorder=4)
-                # compile overlay (decode): hatched outline — shown ONLY when compile
-                # beats cudagraph (a real win); dropped otherwise (compile's usual
-                # decode regression is the fixed per-call wrapper overhead, which
-                # amortizes at model scale — see notes, not worth cluttering the bar)
-                oval = res.get(overlay_mode) if overlay_mode else None
-                if oval is not None and sval is not None and oval < sval:
-                    ax.bar(
-                        gi + off,
-                        oval,
-                        GLOBAL_WIDTH,
-                        facecolor="none",
-                        edgecolor="black",
-                        hatch="////",
-                        linewidth=0.8,
-                        zorder=3,
-                    )
-                    overlay_drawn = True
-        # dotted separators between model groups (so adjacent models' edge bars
-        # don't read as one cluster)
-        for sep in range(len(problems) - 1):
-            ax.axvline(sep + 0.5, color="0.7", linestyle=":", linewidth=0.8, zorder=0)
-        # same x data-range on every axis; sparse rows sit centered
-        extent = max(ticks) if ticks else 0
-        margin = (GLOBAL_SPAN - extent) / 2
-        ax.set_xlim(-0.6 - margin, extent + 0.6 + margin)
-        ax.set_xticks(ticks)
-        ax.set_xticklabels(ticklabels, fontsize=7)
-        ax.set_ylabel("latency (us)")
-        tok = DECODE_TOKENS if regime == "decode" else PREFILL_TOKENS
-        mode_note = (
-            "solid=cudagraph, hatch=compile-if-faster"
-            if overlay_drawn
-            else (solid_mode if not overlay_mode else "cudagraph")
-        )
-        ax.set_title(f"{row} — {regime} (T={tok}; {mode_note})")
-        # legend: impl colors + the mode/marker key (compile entry only if any
-        # panel bar actually had a compile win to show)
-        handles = [mpatches.Patch(color=IMPL_COLORS[i], label=_impl_label(i, regime)) for i in row_impls]
-        if overlay_drawn:
-            handles.append(mpatches.Patch(facecolor="none", edgecolor="black", hatch="////", label="compile (faster)"))
-        if eager_only_drawn:
-            handles.append(
-                mpatches.Patch(facecolor="none", edgecolor="black", hatch="..", label="eager (no cudagraph)")
-            )
-        ax.legend(handles=handles, loc="upper left", fontsize=8)
+# One PHYSICAL bar width in every panel, the widest the most crowded panel fits: an axis spanning
+# n groups draws a data unit at width / (n + 1.1), so a panel's bars are sized in its own units.
+bar_phys = min((0.88 / m) / (n + 1.1) for n, m in map(lambda pr: _panel_shape(*pr), panels) if n)
+for (row, regime), (ax,) in zip(panels, axes):
+    panel_impls = set()
+    panel_refs = set()
+    missing_drawn = False
+    solid_mode, overlay_mode = REGIME_MODES[regime]
+    cells = [(p, i, r, par) for (rr, p, reg, i, r, par) in rows if rr == row and reg == regime]
+    floor = min((v for _, _, res, _ in cells for v in res.values() if v is not None and v > 0), default=1) / 2
+    ax.set_yscale("log")
+    ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())  # decade labels only
+    ax.grid(axis="y", alpha=0.2, zorder=0)
+    problems = list(dict.fromkeys(p for p, *_ in cells))
+
+    # ONE fixed model order across every row (was per-panel support-sort, which
+    # reordered models between rows and read as confusing). Roughly most-supported
+    # first, finegrained-kernels-only (GPT-OSS, GLM-NVFP4) last; keyed on the base model so the
+    # quantized/linear (GLM-5.2-NVFP4) and unquantized (GLM-5.2) rows line up.
+    def _model_rank(p):
+        name = p.split("/")[-1]
+        for i, m in enumerate(CANONICAL_MODEL_ORDER):
+            if name.startswith(m):
+                return i
+        return len(CANONICAL_MODEL_ORDER)
+
+    problems.sort(key=_model_rank)
+    # each panel spans only its own models; a slot is sized by its most crowded group, so a
+    # sparse panel gets wide bars instead of a fullest-panel width stranded mid-axis
+    width = bar_phys * (len(problems) + 1.1)
+    overlay_drawn = False
+    eager_only_drawn = False  # any bar shown as eager because cudagraph is unsupported?
+    ticks, ticklabels = [], []
+    for gi, pname in enumerate(problems):
+        ticks.append(gi)
+        # Wrap model and recipe names; full ids remain in the CSV.
+        short = pname.split(" (")[0]
+        model, _, rest = short.partition(" ")
+        if short.startswith("unknown model "):  # a synthetic shape, no published checkpoint
+            model, rest = "synthetic", short.removeprefix("unknown model ")
+        model = model.split("/")[-1]
+        rest = rest.removesuffix(" qkv-shaped")
+        ticklabels.append(fill(model, 16) + (f"\n{fill(rest, 16)}" if rest else ""))
+        # bars speed-ranked within the group (fastest leftmost, crashed last),
+        # centered on the group's own arm count — colors identify the impls
+        group = [(i, r) for p, i, r, _par in cells if p == pname and i not in REFERENCE_ARMS]
+        # the reference arms are lines across the group, not bars ranked among the rivals
+        span = (len(group) / 2 + 0.25) * width
+        for ref_impl, style in (("runtime_dequant", (0, (4, 2))), ("loadtime_dequant", (0, (1, 1.5)))):
+            ref = next((r.get(solid_mode) for p, i, r, _par in cells if p == pname and i == ref_impl), None)
+            if ref is not None:
+                ax.hlines(ref, gi - span, gi + span, colors="#6b6a66", linestyles=[style], linewidth=1.1, zorder=4)
+                panel_refs.add(ref_impl)
+
+        def _drawn(res):
+            """The value this impl will actually show: its solid mode, else — on decode —
+            its eager number. An impl that cannot be graph-captured still HAS a latency,
+            and a red X hides it behind something that reads as total failure."""
+            v = res.get(solid_mode)
+            return v if v is not None else (res.get("eager") if solid_mode == "cudagraph" else None)
+
+        group.sort(key=lambda t: (_drawn(t[1]) is None, _drawn(t[1]) or 0.0))
+        for slot, (impl, res) in enumerate(group):
+            off = (slot - (len(group) - 1) / 2) * width
+            sval = res.get(solid_mode)
+            eager_fb = res.get("eager") if sval is None and solid_mode == "cudagraph" else None
+            panel_impls.add(impl)
+            if sval is not None:
+                ax.bar(gi + off, sval, width, color=IMPL_COLORS[impl], zorder=2)
+            elif eager_fb is not None:
+                # Cannot be graph-captured (megablocks' routing does a device->host copy;
+                # nvfp4_gemm's per-expert loop has data-dependent shapes) but DOES run. Show
+                # the eager cost, dot-hatched so it is never read as a cudagraph number —
+                # a red X here would say "broken" about something merely 5x slower.
+                ax.bar(
+                    gi + off,
+                    eager_fb,
+                    width,
+                    color=IMPL_COLORS[impl],
+                    alpha=0.55,
+                    edgecolor="black",
+                    hatch="..",
+                    linewidth=0.7,
+                    zorder=2,
+                )
+                eager_only_drawn = True
+            else:
+                # Deployment mode unavailable: keep its marker above the log-axis floor.
+                ax.plot(gi + off, floor * 1.25, "x", color="red", markersize=9, clip_on=False, zorder=4)
+                missing_drawn = True
+            # Overlay compile wins on the same implementation's eager/graph bar.
+            oval = res.get(overlay_mode)
+            if oval is not None and sval is not None and oval < sval:
+                ax.bar(
+                    gi + off, oval, width, facecolor="none", edgecolor="black", hatch="////", linewidth=0.8, zorder=3
+                )
+                overlay_drawn = True
+    # dotted separators between model groups (so adjacent models' edge bars
+    # don't read as one cluster)
+    for sep in range(len(problems) - 1):
+        ax.axvline(sep + 0.5, color="0.7", linestyle=":", linewidth=0.8, zorder=0)
+    # same x data-range on every axis; sparse rows sit centered
+    extent = max(ticks) if ticks else 0
+    ax.set_xlim(-0.55, extent + 0.55)
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(ticklabels, fontsize=8)
+    ax.set_ylim(bottom=floor)
+    ax.set_ylabel("latency (us, log scale)")
+    tok = REGIME_TOKENS[regime]
+    mode_note = f"solid={solid_mode}, hatch=compile-if-faster" if overlay_drawn else solid_mode
+    ax.set_title(f"{ROW_LABELS[row]} — {regime} (T={tok}; {mode_note})", loc="left")
+    # this panel's arms only, in one fixed order across panels (colors follow the arm)
+    handles = [
+        mpatches.Patch(color=IMPL_COLORS[i], label=_impl_label(i, regime)) for i in legend_order if i in panel_impls
+    ]
+    if overlay_drawn:
+        handles.append(mpatches.Patch(facecolor="none", edgecolor="black", hatch="////", label="compile (faster)"))
+    if eager_only_drawn:
+        handles.append(mpatches.Patch(facecolor="none", edgecolor="black", hatch="..", label="eager (no cudagraph)"))
+    if missing_drawn:
+        handles.append(Line2D([], [], color="red", marker="x", linestyle="none", label="unavailable"))
+    for ref_impl, style in (("runtime_dequant", (0, (4, 2))), ("loadtime_dequant", (0, (1, 1.5)))):
+        if ref_impl in panel_refs:
+            handles.append(Line2D([], [], color="#6b6a66", linestyle=style, linewidth=1.1, label=_impl_label(ref_impl)))
+    ax.legend(
+        handles=handles, loc="upper left", bbox_to_anchor=(1.005, 1.0), fontsize=8, frameon=False, borderaxespad=0.0
+    )
 cache_note = "cold weights (>2xL2)" if DEVICE == "cuda" else "backend cache defaults"
 fig.suptitle(
-    f"MoE bench — finegrained-kernels vs finegrained-fp8 + references  "
-    f"({device_name}, real model shapes; decode=cudagraph+compile, "
-    f"prefill=eager; {cache_note})",
+    f"GEMM + MoE quantization — finegrained-kernels vs references  "
+    f"({device_name}, real model shapes; decode=cudagraph, prefill=eager; "
+    f"hatch=compile-if-faster; {cache_note})",
     y=0.9995,
 )
-fig.tight_layout(rect=(0, 0, 1, 0.99))
+fig.tight_layout(rect=(0, 0, 1, 0.985))
 out_png = os.path.join(_HERE, f"bench_moe{suffix}.png")
 fig.savefig(out_png, dpi=120)
 print(f"wrote {out_png}" + ("" if REPLOT else f" + bench_moe{suffix}.csv"))
+
+
+# A comparison closer than this is a tie in the figures: medians from separate processes (rivals run in their own
+# venv) differ by a few percent run to run, more than the in-run p10-p90 shows.
+TIE_BAND = 0.03
+
+
+def _plot_summary(csv_path, out_path, reference, quantized, reference_label):
+    """One question per page: every implementation's speedup over ONE reference (the 1x line; right is faster), for
+    the quantized rows against loadtime or runtime dequant + BF16 GEMM, or for the BF16 MoE rows against torch
+    grouped_mm. Per row and regime: ours (filled, with its p10-p90) and the fastest rival (ring), joined by a bar
+    that is green where we win, red where the rival wins beyond the noise (named, with its lead), grey for a tie.
+    Medians of CUDA graph timings."""
+    import csv
+    import math
+    import re
+
+    ours = "finegrained-kernels"
+    not_rivals = {ours, "runtime_dequant", "loadtime_dequant", reference}
+    rival_names = {
+        "trtllm": "TRT-LLM",
+        "vllm": "vLLM fused_moe",
+        "vllm_mm": "vLLM CUTLASS",
+        "vllm_marlin": "vLLM Marlin",
+        "torch_mm": "torch scaled_mm",
+        "torch": "torch scaled_grouped_mm",
+        "transformers": "torch grouped_mm",
+        "transformers@main": "transformers@main",
+        "flashinfer_cutlass_moe": "FlashInfer CUTLASS",
+        "humming": "humming",
+        "sonicmoe": "SonicMoE",
+        "deepgemm": "DeepGEMM",
+        "deepgemm_bf16": "DeepGEMM",
+        "megablocks": "MegaBlocks",
+        "triton_kernels": "triton_kernels",
+        "flashinfer_mm": "FlashInfer",
+        "nvfp4_gemm": "nvfp4-gemm",
+    }
+    categories = {
+        "linear quantized": "Quantized linear",
+        "linear weight-only": "Weight-only linear",
+        "quantized": "Quantized MoE",
+        "quantized weight-only": "Weight-only MoE",
+        "unquantized": "BF16 MoE",
+    }
+    spread, order = {}, {}  # (problem, regime) -> {impl: (p10, p50, p90)}
+    with open(csv_path) as f:
+        for r in csv.DictReader(f):
+            if r["mode"] != "cudagraph" or not r["latency_us"] or r["impl"].endswith("unfused"):
+                continue
+            if (r["category"] != "unquantized") != quantized:
+                continue
+            lat = float(r["latency_us"])
+            q = tuple(float(r[c]) for c in ("p10_us", "p50_us", "p90_us")) if r.get("p50_us") else (lat, lat, lat)
+            order.setdefault(r["problem"], r["category"])
+            spread.setdefault((r["problem"], r["regime"]), {})[r["impl"]] = q
+
+    def cell(problem, regime):
+        """Speedups over the reference median (> 1 is faster), each as (at p90, median, at p10): ours, the fastest
+        rival's name and speedups, and whether ours and the rival tie; None without ours or the reference."""
+        times = spread.get((problem, regime), {})
+        ref = times.get(reference)
+        if ours not in times or ref is None:
+            return None
+        mine = times[ours]
+        rivals = {k: v for k, v in times.items() if k not in not_rivals}
+        rival = min(rivals, key=lambda k: rivals[k][1]) if rivals else None
+        tie = rival is not None and (
+            not (mine[2] < rivals[rival][0] or rivals[rival][2] < mine[0])
+            or abs(rivals[rival][1] / mine[1] - 1) < TIE_BAND
+        )
+        return (
+            tuple(ref[1] / v for v in reversed(mine)),
+            rival_names.get(rival, rival),
+            tuple(ref[1] / v for v in reversed(rivals[rival])) if rival else None,
+            tie,
+        )
+
+    regimes = (("decode", "decode (1 token)"), ("batch", "batch (64 tokens)"), ("prefill", "prefill (8192 tokens)"))
+    problems = [
+        p
+        for p in sorted(order, key=lambda p: (list(categories).index(order[p]) if order[p] in categories else 9, p))
+        if any(cell(p, r) for r, _ in regimes)
+    ]
+    rows, y, headers = {}, 0, []
+    for i, problem in enumerate(problems):
+        if i == 0 or order[problem] != order[problems[i - 1]]:
+            headers.append((y, categories.get(order[problem], order[problem])))
+            y += 1
+        rows[problem] = y
+        y += 1
+    if not rows:
+        return
+    speeds = [v for p in rows for r, _ in regimes if (c := cell(p, r)) for v in (c[0][1], c[2] and c[2][1]) if v]
+    lo = math.floor(math.log2(max(min(speeds), 1 / 64)))
+    hi = math.ceil(math.log2(min(max(speeds), 64)))
+    lo, hi = min(lo, -1), max(hi, 1)
+
+    def short(problem):  # "model · recipe": no org, no shape, no boilerplate
+        name = problem.split("/", 1)[-1] if "/" in problem.split(" ", 1)[0] else problem
+        name = re.sub(r"\s*\((?:N=|E\d)[^)]*\)", "", name)
+        name = name.replace("unknown model ", "").replace("-Instruct", "").replace("qkv-shaped", "qkv")
+        model, _, recipe = name.partition(" ")
+        label = f"{model} · {recipe}" if recipe else model
+        return label if len(label) <= 52 else label[:51] + "…"
+
+    def x(v):
+        return min(max(math.log2(v), lo), hi)
+
+    def halo(ax, q, row, color):
+        """A Gaussian around the median, its two halves fitted to p10 and p90 (z = 1.28) on the log axis."""
+        sd_lo, sd_hi = ((abs(x(q[1]) - x(e)) / 1.2816) or 1e-3 for e in (q[0], q[2]))
+        xs = [x(q[1]) + t / 40 * 3 * (sd_lo if t < 0 else sd_hi) for t in range(-40, 41)]
+        hs = [0.36 * math.exp(-0.5 * (t / 40 * 3) ** 2) for t in range(-40, 41)]
+        ax.fill_between(
+            xs, [row - h for h in hs], [row + h for h in hs], color=color, alpha=0.28, linewidth=0, zorder=3
+        )
+
+    ink, guide = "#0b0b0b", "#e6e4de"
+    ours_c, win_c, loss_c, tie_c = IMPL_COLORS[ours], "#9fd4a6", "#f0a8a0", "#d9d7d0"
+    fig_s, axes = plt.subplots(1, 3, figsize=(17, 0.36 * y + 1.9), sharey=True)
+    counts = {"ref": [0, 0], "rival": [0, 0, 0]}  # ref: faster, total; rival: faster, tie, slower
+    for ax_s, (regime, regime_title) in zip(axes, regimes):
+        for k, (problem, row) in enumerate(rows.items()):
+            ax_s.axhline(row, color=guide, linewidth=0.6, zorder=0)
+            c = cell(problem, regime)
+            if c is None:
+                continue
+            mine, rival_name, rival, tie = c
+            counts["ref"][0] += mine[1] > 1
+            counts["ref"][1] += 1
+            if rival is not None:
+                won = mine[1] >= rival[1]
+                counts["rival"][1 if tie else (0 if won else 2)] += 1
+                halo(ax_s, rival, row, "#3d3c39")
+                ax_s.plot(
+                    [x(rival[1]), x(mine[1])],
+                    [row, row],
+                    color=tie_c if tie else (win_c if won else loss_c),
+                    linewidth=4,
+                    solid_capstyle="round",
+                    zorder=2,
+                )
+                ax_s.scatter(
+                    x(rival[1]),
+                    row,
+                    marker="o",
+                    s=34,
+                    facecolor="#fcfcfb",
+                    edgecolor="#3d3c39",
+                    linewidth=1.2,
+                    zorder=4,
+                )
+                if not won and not tie:
+                    ax_s.annotate(
+                        f"{rival_name} {rival[1] / mine[1]:.2f}x",
+                        (x(rival[1]), row),
+                        xytext=(7, 0),
+                        textcoords="offset points",
+                        ha="left",
+                        va="center",
+                        fontsize=7,
+                        color="#a1352b",
+                    )
+            halo(ax_s, mine, row, ours_c)
+            ax_s.scatter(x(mine[1]), row, marker="o", s=44, color=ours_c, edgecolor="#fcfcfb", linewidth=0.8, zorder=5)
+        ax_s.axvline(0, color="#52514e", linewidth=1.1, zorder=1)
+        ticks = [2.0**e for e in range(lo, hi + 1)]
+        ax_s.set_xticks(
+            [math.log2(t) for t in ticks], [f"{t:g}x" if t >= 1 else f"1/{1 / t:g}x" for t in ticks], fontsize=8.5
+        )
+        ax_s.set_xlim(lo - 0.2, hi + 0.2)
+        ax_s.set_title(regime_title, fontsize=10.5, color=ink)
+        for side in ("top", "right", "left"):
+            ax_s.spines[side].set_visible(False)
+        ax_s.tick_params(axis="y", length=0)
+    axes[1].set_xlabel(f"speedup over {reference_label} (log; right of the 1x line is faster)", fontsize=9, color=ink)
+    axes[0].set_yticks(list(rows.values()), [short(p) for p in rows], fontsize=8.5)
+    for row, text in headers:
+        axes[0].annotate(
+            text,
+            (0, row),
+            xycoords=("axes fraction", "data"),
+            xytext=(-8, 0),
+            textcoords="offset points",
+            ha="right",
+            va="center",
+            fontsize=10,
+            fontweight="bold",
+            color=ink,
+        )
+    axes[0].set_ylim(y - 0.5, -0.8)
+    handles = [
+        plt.Line2D([], [], color="#52514e", linewidth=1.1, label=f"1x = {reference_label}"),
+        plt.Line2D([], [], marker="o", color=ours_c, markersize=7, linestyle="", label="finegrained-kernels"),
+        plt.Line2D(
+            [],
+            [],
+            marker="o",
+            color="#3d3c39",
+            markerfacecolor="#fcfcfb",
+            markersize=6.5,
+            linestyle="",
+            label="fastest rival",
+        ),
+        plt.Line2D([], [], color=win_c, linewidth=4, label="we are faster"),
+        plt.Line2D([], [], color=tie_c, linewidth=4, label="tie (within 3% or p10-p90 overlap)"),
+        mpatches.Patch(color="#3d3c39", alpha=0.28, linewidth=0, label="timing spread (Gaussian fit to p10-p90)"),
+        plt.Line2D([], [], color=loss_c, linewidth=4, label="rival is faster (named, with its lead)"),
+    ]
+    fig_s.legend(handles=handles, loc="upper center", ncol=4, frameon=False, fontsize=9, bbox_to_anchor=(0.57, 1.0))
+    f, t_, s_ = counts["rival"]
+    what = "quantized kernels" if quantized else "BF16 MoE"
+    fig_s.suptitle(
+        f"finegrained-kernels {what} on {device_name}, speedup over {reference_label} (cold weights, CUDA graph)\n"
+        f"faster than {reference_label} in {counts['ref'][0]} of {counts['ref'][1]} · vs the fastest rival: faster in "
+        f"{f}, tied in {t_}, slower in {s_}",
+        fontsize=11,
+        y=1.0 + 0.75 / fig_s.get_figheight(),
+        color=ink,
+    )
+    fig_s.tight_layout()
+    fig_s.savefig(out_path, dpi=130, bbox_inches="tight")
+    print(f"wrote {out_path}")
+
+
+def _plot_table(csv_path, out_path):
+    """The whole run as one table: rows are the problems (grouped by category), and three panels of decode / batch /
+    prefill columns give our speedup over the fastest rival, over loadtime and over runtime dequant + BF16 GEMM (other
+    median / ours, > 1 is faster), from CUDA graph timings. Blue is faster and orange slower; a cell whose p10-p90
+    overlaps the other's is a tie (grey). A lost rival cell names the rival. BF16 MoE rows have only the rival
+    panel."""
+    import csv
+    import math
+    import re
+
+    import matplotlib.colors as mcolors
+
+    ours, dequant = "finegrained-kernels", "runtime_dequant"
+    not_rivals = {ours, dequant, "loadtime_dequant"}
+    rival_names = {
+        "trtllm": "TRT-LLM",
+        "vllm": "vLLM fused_moe",
+        "vllm_mm": "vLLM CUTLASS",
+        "vllm_marlin": "vLLM Marlin",
+        "torch_mm": "torch scaled_mm",
+        "torch": "torch scaled_grouped_mm",
+        "transformers": "torch grouped_mm",
+        "transformers@main": "transformers@main",
+        "flashinfer_cutlass_moe": "FlashInfer",
+        "humming": "humming",
+        "sonicmoe": "SonicMoE",
+        "deepgemm": "DeepGEMM",
+        "deepgemm_bf16": "DeepGEMM",
+        "megablocks": "MegaBlocks",
+        "triton_kernels": "triton_kernels",
+        "flashinfer_mm": "FlashInfer",
+        "nvfp4_gemm": "nvfp4-gemm",
+    }
+    categories = {
+        "linear quantized": "Quantized linear",
+        "linear weight-only": "Weight-only linear",
+        "quantized": "Quantized MoE",
+        "quantized weight-only": "Weight-only MoE",
+        "unquantized": "BF16 MoE",
+    }
+    spread, order = {}, {}  # (problem, regime) -> {impl: (p10, p50, p90)}
+    with open(csv_path) as f:
+        for r in csv.DictReader(f):
+            if r["mode"] != "cudagraph" or not r["latency_us"] or r["impl"].endswith("unfused"):
+                continue
+            lat = float(r["latency_us"])
+            q = tuple(float(r[c]) for c in ("p10_us", "p50_us", "p90_us")) if r.get("p50_us") else (lat, lat, lat)
+            order.setdefault(r["problem"], r["category"])
+            spread.setdefault((r["problem"], r["regime"]), {})[r["impl"]] = q
+
+    def versus(mine, other):
+        """(speedup, tie): other median / ours, and whether it is a tie (ranges overlap, or within TIE_BAND)."""
+        speed = other[1] / mine[1]
+        return speed, not (mine[2] < other[0] or other[2] < mine[0]) or abs(speed - 1) < TIE_BAND
+
+    def cells(problem, regime):
+        """{panel: (speedup, tie, rival name or None)} for the panels that have a comparison."""
+        times = spread.get((problem, regime), {})
+        if ours not in times:
+            return {}
+        mine, out = times[ours], {}
+        reference = "loadtime_dequant"  # BF16 MoE rows have none: their own arm is the BF16 kernel
+        rivals = {k: v for k, v in times.items() if k not in not_rivals}
+        if rivals:
+            rival = min(rivals, key=lambda k: rivals[k][1])
+            out["rival"] = (*versus(mine, rivals[rival]), rival_names.get(rival, rival))
+        if reference in times:
+            out["bf16"] = (*versus(mine, times[reference]), None)
+        if dequant in times:
+            out["dequant"] = (*versus(mine, times[dequant]), None)
+        return out
+
+    regimes = (("decode", "decode"), ("batch", "batch 64"), ("prefill", "prefill 8k"))
+    panels = (
+        ("rival", "vs the fastest rival"),
+        ("bf16", "vs loadtime dequant + BF16 GEMM"),
+        ("dequant", "vs runtime dequant + BF16 GEMM"),
+    )
+    problems = [
+        p
+        for p in sorted(order, key=lambda p: (list(categories).index(order[p]) if order[p] in categories else 9, p))
+        if any(cells(p, r) for r, _ in regimes)
+    ]
+    rows, y, headers = {}, 0, []
+    for i, problem in enumerate(problems):
+        if i == 0 or order[problem] != order[problems[i - 1]]:
+            headers.append((y, categories.get(order[problem], order[problem])))
+            y += 1
+        rows[problem] = y
+        y += 1
+
+    def short(problem):  # "model · recipe": no org, no shape, no boilerplate
+        name = problem.split("/", 1)[-1] if "/" in problem.split(" ", 1)[0] else problem
+        name = re.sub(r"\s*\((?:N=|E\d)[^)]*\)", "", name)
+        name = name.replace("unknown model ", "").replace("-Instruct", "").replace("qkv-shaped", "qkv")
+        model, _, recipe = name.partition(" ")
+        label = f"{model} · {recipe}" if recipe else model
+        return label if len(label) <= 50 else label[:49] + "…"
+
+    # diverging: orange (slower) - neutral - blue (faster), on log2 speedup clipped to [1/4, 4]
+    cmap = mcolors.LinearSegmentedColormap.from_list("fgk", ["#b33a07", "#eb9b6a", "#f2f1ec", "#b9d3f0", "#1f63c6"])
+    ink, muted, tie_c = "#0b0b0b", "#6b6a66", "#e6e5e0"
+    ncol = len(panels) * len(regimes)
+    gap = 0.35  # between panels
+    xs = {(pi, ri): pi * (len(regimes) + gap) + ri for pi in range(len(panels)) for ri in range(len(regimes))}
+    fig, ax = plt.subplots(figsize=(4.2 + 1.25 * ncol, 0.33 * y + 1.6))
+    tally = {key: [0, 0] for key, _ in panels}
+    for problem, row in rows.items():
+        for ri, (regime, _) in enumerate(regimes):
+            hit = cells(problem, regime)
+            for pi, (key, _) in enumerate(panels):
+                cx = xs[(pi, ri)]
+                if key not in hit:
+                    ax.text(cx, row, "–", ha="center", va="center", fontsize=8, color="#b4b2ab")
+                    continue
+                speed, tie, rival = hit[key]
+                tally[key][0] += speed > 1 and not tie
+                tally[key][1] += 1
+                face = tie_c if tie else cmap((max(min(math.log2(speed), 2), -2) + 2) / 4)
+                ax.add_patch(plt.Rectangle((cx - 0.48, row - 0.46), 0.96, 0.92, facecolor=face, edgecolor="none"))
+                dark = not tie and (math.log2(speed) > 1.1 or math.log2(speed) < -0.6)
+                label = f"{speed:.2f}x" if speed < 10 else f"{speed:.0f}x"
+                if key == "rival" and speed < 1 and not tie:
+                    ax.text(
+                        cx,
+                        row - 0.13,
+                        label,
+                        ha="center",
+                        va="center",
+                        fontsize=8,
+                        color="#fcfcfb" if dark else ink,
+                        fontweight="bold",
+                    )
+                    ax.text(
+                        cx, row + 0.24, rival, ha="center", va="center", fontsize=5.8, color="#fcfcfb" if dark else ink
+                    )
+                else:
+                    ax.text(
+                        cx,
+                        row,
+                        label,
+                        ha="center",
+                        va="center",
+                        fontsize=8,
+                        color="#fcfcfb" if dark else ink,
+                        fontweight="bold" if not tie else "normal",
+                    )
+    for pi, (key, title) in enumerate(panels):
+        left, right = xs[(pi, 0)], xs[(pi, len(regimes) - 1)]
+        w, n = tally[key]
+        ax.text((left + right) / 2, -1.55, title, ha="center", va="bottom", fontsize=10.5, fontweight="bold", color=ink)
+        ax.text((left + right) / 2, -1.12, f"faster in {w} of {n}", ha="center", va="bottom", fontsize=8.5, color=muted)
+        for ri, (_, rt) in enumerate(regimes):
+            ax.text(xs[(pi, ri)], -0.62, rt, ha="center", va="bottom", fontsize=8.5, color=ink)
+    for row, text in headers:
+        ax.text(-0.62, row, text, ha="right", va="center", fontsize=9.5, fontweight="bold", color=ink)
+        ax.axhline(row - 0.5, color="#d7d5ce", linewidth=0.8)
+    for problem, row in rows.items():
+        ax.text(-0.62, row, short(problem), ha="right", va="center", fontsize=8.3, color=ink)
+    ax.set_xlim(-0.55, xs[(len(panels) - 1, len(regimes) - 1)] + 0.55)
+    ax.set_ylim(y - 0.5, -1.7)
+    ax.axis("off")
+    legend = [
+        mpatches.Patch(color=cmap(1.0), label="we are faster"),
+        mpatches.Patch(color=tie_c, label="tie (within 3% or p10-p90 overlap)"),
+        mpatches.Patch(color=cmap(0.0), label="we are slower (rival named)"),
+    ]
+    fig.legend(handles=legend, loc="lower center", ncol=3, frameon=False, fontsize=9, bbox_to_anchor=(0.6, -0.01))
+    fig.suptitle(
+        f"finegrained-kernels speedup (other / ours, median CUDA graph latency, cold weights) on {device_name}",
+        fontsize=11.5,
+        y=1.0,
+        color=ink,
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=140, bbox_inches="tight")
+    print(f"wrote {out_path}")
+
+
+_SUMMARY_CSV = os.path.join(_HERE, f"bench_moe{suffix}.csv") if not REPLOT else _CSV
+for _name, _ref, _quantized, _label in (
+    ("loadtime", "loadtime_dequant", True, "loadtime dequant + BF16 GEMM"),
+    ("runtime", "runtime_dequant", True, "runtime dequant + BF16 GEMM"),
+    ("bf16", "transformers", False, "torch grouped_mm"),
+):
+    _plot_summary(_SUMMARY_CSV, os.path.join(_HERE, f"bench_moe{suffix}_summary_{_name}.png"), _ref, _quantized, _label)
+_plot_table(
+    os.path.join(_HERE, f"bench_moe{suffix}.csv") if not REPLOT else _CSV,
+    os.path.join(_HERE, f"bench_moe{suffix}_table.png"),
+)
