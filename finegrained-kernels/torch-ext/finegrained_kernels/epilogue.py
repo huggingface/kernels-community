@@ -20,7 +20,7 @@ from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 from .compat import compile_time_only_triton_wrap, device_context, pdl_launch_kwargs
 from .mma import MMA_N_ATOM
 from .quant import fp8_act_quant_inline, mx_act_quant_inline
-from .loading.scales import apply_global_scale
+from .loading.scales import apply_global_scale, swizzled_scale_offsets
 
 
 @triton.jit
@@ -45,7 +45,8 @@ def store_masked(
     c = accumulator.to(C.dtype.element_ty)
     offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = C + stride_c_m * offs_cm[:, None] + stride_c_n * offs_cn[None, :]
+    # 64-bit rows: M x stride_c_m passes 2**31 on long prefills
+    c_ptrs = C + stride_c_m * offs_cm.to(tl.int64)[:, None] + stride_c_n * offs_cn[None, :]
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
     tl.store(c_ptrs, c, mask=c_mask)
 
@@ -100,21 +101,26 @@ def acc_init(
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     SWAP_AB: tl.constexpr,
+    DTYPE: tl.constexpr = tl.float32,
+    K_SLICES: tl.constexpr = 1,
 ):
     """Zero accumulator shaped for the layout: swapped scalar reduces into ``[1, N]``; any other
     swapped mode keeps the ``[N, M]`` MMA acc (weight rows in M, act tile in N — padded up to
     the ``MMA_N_ATOM`` when the caller is the single-token decode GEVM, col 0 taken after the
-    K-loop); no-swap uses ``[M, N]``. ``COMPUTE_MODE`` matters only under swap — kernels with no
+    K-loop); no-swap uses ``[M, N]``. INT8 SmoothQuant selects INT32; other callers keep FP32.
+    ``COMPUTE_MODE`` matters only under swap — kernels with no
     mode axis (fp8 ``tl.dot``) pass ``"dot"``. ``N`` is the weight-output tile (``BLOCK_SIZE_H``
     for the fp8 down projection). Single return: only the taken branch compiles."""
-    if SWAP_AB and COMPUTE_MODE == "scalar":
-        acc = tl.zeros((1, BLOCK_SIZE_N), dtype=tl.float32)
+    if K_SLICES > 1:  # the in-CTA K split (plain_dot)
+        acc = tl.zeros((K_SLICES, BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=DTYPE)
+    elif SWAP_AB and COMPUTE_MODE == "scalar":
+        acc = tl.zeros((1, BLOCK_SIZE_N), dtype=DTYPE)
     elif SWAP_AB and BLOCK_SIZE_M < MMA_N_ATOM:
-        acc = tl.zeros((BLOCK_SIZE_N, MMA_N_ATOM), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_SIZE_N, MMA_N_ATOM), dtype=DTYPE)
     elif SWAP_AB:
-        acc = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=DTYPE)
     else:
-        acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=DTYPE)
     return acc
 
 
@@ -285,7 +291,7 @@ def _glu_kernel(
     materializes), so the two are bit-identical."""
     if PDL:
         gdc_wait()
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)  # flat offsets past 2**31 elements
     mask = offs < n_out
     # gate|up columns alternate (gate 2j, up 2j+1) — the interleaved row order the GEMM emits
     base = (offs // INTER) * 2 * INTER + 2 * (offs % INTER)
@@ -384,6 +390,7 @@ def fused_glu(
         out = torch.empty(*gate_up.shape[:-1], inter_dim, dtype=out_dtype or gate_up.dtype, device=gate_up.device)
         n = out.numel()
         with device_context(gate_up.device):
+            # Explicit defaults keep torch.compile's Triton argument analysis consistent.
             compile_time_only_triton_wrap(_glu_kernel)[(triton.cdiv(n, 1024),)](
                 gate_up,
                 out,
@@ -394,6 +401,8 @@ def fused_glu(
                 swiglu_alpha,
                 swiglu_limit,
                 BLOCK=1024,
+                QUANT_GROUP=128,
+                UE8M0=False,
                 **pdl_launch_kwargs(),
             )
         return out
@@ -443,6 +452,9 @@ def split_gate_up_glu(
     """Gate|up epilogue in one step: split the finalized stacked tile into its (gate, up) pair
     (``split_gate_up``) and apply the ``ACT_FN``/SwiGLU gated linear unit (``glu``), returning
     the combined intermediate. See those two for the orientation and activation details."""
+    # Materialize before the layout split so it can move narrow values through shared memory.
+    if SIMULATE_UNFUSED:
+        flat = flat.to(INTERMEDIATE_DTYPE)
     gate, up = split_gate_up(flat, BLOCK_SIZE_M, BLOCK_SIZE_N, SWAP_AB)
     return glu(
         gate,
@@ -483,7 +495,8 @@ def _store_out(
         c_ptrs = C + offs_cm[:, None] * 0 + stride_c_n * offs_cn[None, :]
         tl.store(c_ptrs, c, mask=(offs_cm == 0)[:, None] & col_ok[None, :])
     else:
-        c_ptrs = C + stride_c_m * out_row[:, None] + stride_c_n * offs_cn[None, :]
+        # 64-bit rows: out_row x stride_c_m passes 2**31 on long prefills (131072 rows x N=28672)
+        c_ptrs = C + stride_c_m * out_row.to(tl.int64)[:, None] + stride_c_n * offs_cn[None, :]
         tl.store(c_ptrs, c, mask=row_mask[:, None] & col_ok[None, :])
 
 
@@ -540,6 +553,7 @@ def _epilogue_requant_mx(
     SWIZZLED_OUT: tl.constexpr,
     FAKE_BATCH: tl.constexpr,
     N_COLS: tl.constexpr,
+    scale_rows=None,
 ):
     """Requantize the SwiGLU intermediate to MX group-``SCALE_GROUP_K`` (mxfp8 UE8M0 / mxfp4 / nvfp4
     E4M3 — the fp4 formats pack nibble pairs so ``C`` halves). ``SWIZZLED_OUT`` writes ``Cs`` straight
@@ -567,7 +581,13 @@ def _epilogue_requant_mx(
         FAKE_BATCH,
         N_COLS if OUTPUT_FORMAT == "mxfp8" else N_COLS // 2,
     )
-    if SWIZZLED_OUT:
+    if SWIZZLED_OUT and BLOCK_SIZE_M < 128:
+        # a swapped token tile scatters its rows' scales into the swizzled slab by byte address (the
+        # load_swizzled_rows_scale map): ``scale_rows`` are its rows inside their expert's 128-padded slab
+        cols = pid_n * (BLOCK_SIZE_N // SCALE_GROUP_K) + tl.arange(0, BLOCK_SIZE_N // SCALE_GROUP_K)
+        off = swizzled_scale_offsets(scale_rows // 128, scale_rows % 128, cols, (N_COLS // SCALE_GROUP_K + 3) // 4)
+        tl.store(Cs + off, q_s, mask=row_mask[:, None] & (cols < N_COLS // SCALE_GROUP_K)[None, :])
+    elif SWIZZLED_OUT:
         # group scales straight into the down proj's SWIZZLE_32_4_4 layout (inverse of
         # load_swizzled_scale) at block (pid_m, pid_n) — BM/BN pinned 128.
         REP_K_CS: tl.constexpr = (BLOCK_SIZE_N // SCALE_GROUP_K) // 4
@@ -593,7 +613,9 @@ def _epilogue_requant_mx(
 @triton.jit
 def gemm_epilogue(
     C,
-    Cs,  # row-major requant-scale pointer (None under SWIZZLED_OUT — CSDescriptor writes instead)
+    # row-major requant-scale pointer; under SWIZZLED_OUT the swizzled buffer itself (BM < 128 tiles scatter into
+    # it, 128-row tiles store via CSDescriptor)
+    Cs,
     acc,
     out_row,
     pid_n,
@@ -619,11 +641,13 @@ def gemm_epilogue(
     FAKE_BATCH: tl.constexpr = False,
     N_COLS: tl.constexpr = 0,  # >0 masks the column tail (2D dense N isn't BN-aligned); 0 = no mask
     CSDescriptor=0,  # SWIZZLE_32_4_4 requant-scale descriptor; read only under SWIZZLED_OUT (else dummy)
+    # a swapped (BM < 128) tile's rows inside their expert's 128-padded slab; SWIZZLED_OUT scatters there
+    scale_rows=None,
     # fp32 NVFP4 output global (the NEXT proj's provided input_scale), per tensor or per expert; normalizes the
     # requant, None folds out
     CsGlobal=None,
     stride_cs_global=0,  # expert stride of CsGlobal (0 broadcasts a scalar)
-    GlobalScale=None,  # fp32 NVFP4 weight global g_b, per tensor or per expert; applied PRE-GLU, None folds out
+    GlobalScale=None,  # weight global or per-channel pointer tile; applied before bias/GLU, None folds out
     stride_global_e=0,  # expert stride of GlobalScale (global_scale_stride; 0 broadcasts a scalar)
     global_row=0,  # expert id indexing the globals and the bias (0 for the 2D case)
     # fp32 NVFP4 activation global g_a, per tensor or per expert; multiplied in-register with GlobalScale
@@ -645,8 +669,12 @@ def gemm_epilogue(
     descriptor at block ``(pid_m, pid_n)`` (the tcgen05 fast path, BM/BN pinned 128). ``FAKE_BATCH``
     shims the store: value masks to lane 0 (``C`` pre-advanced), the scale collapses the replicated
     rows with ``tl.max``; else a real BM-row scatter (``out_row`` + ``row_mask``).
-    ``COMPUTE_MODE``/``SWAP_AB`` orient the decode GLU/finalize (grouped passes ``"dot"``/no-swap,
-    both no-ops there). Every arm is constexpr-pruned."""
+    ``SWAP_AB`` takes the accumulator as ``[BN, BM]`` (weight rows on the MMA's M): a tile of at least the MMA atom's
+    real tokens is transposed back to ``[BM, BN]`` here, a decode tile (``FAKE_BATCH``, or one token padded to the
+    atom) collapses to its token in ``acc_finalize``. Every arm is constexpr-pruned."""
+    COLLAPSE: tl.constexpr = SWAP_AB and (FAKE_BATCH or BLOCK_SIZE_M < MMA_N_ATOM)
+    if SWAP_AB and not COLLAPSE and COMPUTE_MODE != "scalar":  # the swapped scalar reduce is already [1, BN]
+        acc = tl.trans(acc)
     # The globals fold on the FINALIZED tile: a swapped accumulator still carries the token dim
     # padded to the MMA atom, so folding before the collapse costs 16x the multiplies.
     if GATE:
@@ -654,7 +682,7 @@ def gemm_epilogue(
         # the pre-activation, so PreAct below has to see it too.
         flat = add_bias(
             apply_global_scale(
-                acc_finalize(acc, COMPUTE_MODE, 2 * BLOCK_SIZE_N, SWAP_AB),
+                acc_finalize(acc, COMPUTE_MODE, 2 * BLOCK_SIZE_N, COLLAPSE),
                 GlobalScale,
                 stride_global_e,
                 GlobalScaleA,
@@ -705,7 +733,7 @@ def gemm_epilogue(
                 flat,
                 BLOCK_SIZE_M,
                 BLOCK_SIZE_N,
-                SWAP_AB,
+                COLLAPSE,
                 ACT_FN,
                 SWIGLU_ALPHA,
                 SWIGLU_LIMIT,
@@ -752,6 +780,7 @@ def gemm_epilogue(
                     SWIZZLED_OUT,
                     FAKE_BATCH,
                     N_COLS,
+                    scale_rows=scale_rows,
                 )
             else:  # bf16 (unquantized) SwiGLU output
                 _store_out(
@@ -770,7 +799,7 @@ def gemm_epilogue(
     else:  # plain GEMM: cast + store the accumulator (no fused requant on the non-gate path)
         acc = add_bias(
             apply_global_scale(
-                acc_finalize(acc, COMPUTE_MODE, BLOCK_SIZE_N, SWAP_AB),
+                acc_finalize(acc, COMPUTE_MODE, BLOCK_SIZE_N, COLLAPSE),
                 GlobalScale,
                 stride_global_e,
                 GlobalScaleA,
