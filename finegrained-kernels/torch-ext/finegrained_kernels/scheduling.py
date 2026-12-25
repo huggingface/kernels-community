@@ -321,7 +321,7 @@ def _compute_grouped_scheduling(
 
 
 # The Triton kernels' packed schedule exists for ONE tile size: BM=128, the only region the resolve trade wins
-# (packed_schedule_scope_pruner). The table is a single
+# (packed_schedule_scope_pruner); the Gluon grouped kernels build it at their own token tile. The table is a single
 # section: header slot 0 = total_m_tiles, then (expert_id, m_start, row_end) per tile.
 PACKED_SCHEDULE_BM = 128
 
@@ -339,6 +339,16 @@ def packed_schedule_buffer(
     configs see identical args; ``fill_packed_schedule`` writes it for the configs that read it."""
     capacity = packed_schedule_capacity(num_routed_tokens, num_experts, block_m)
     return torch.empty(1 + 3 * capacity, dtype=torch.int32, device=device)
+
+
+def fill_packed_schedule_rows(expert_start: torch.Tensor, schedule: torch.Tensor, block_m: int) -> None:
+    """Write the packed schedule of ``block_m``-row tiles into ``schedule`` (one launch), a buffer sized for that or a
+    smaller tile (``packed_schedule_buffer``)."""
+    pow2 = triton.next_power_of_2(expert_start.shape[0] - 1)
+    with device_context(expert_start.device):
+        compile_time_only_triton_wrap(_packed_schedule_kernel)[(pow2,)](
+            expert_start, schedule, NUM_EXPERTS=pow2, BM=block_m
+        )
 
 
 def fill_packed_schedule(nargs):

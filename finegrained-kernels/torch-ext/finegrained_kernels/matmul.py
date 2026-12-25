@@ -90,6 +90,7 @@ from .quant import (
     permute_act_cols,
     svdquant_act_quant,
 )
+from .gluon import nvfp4_svdquant_matmul_gluon, svdquant_rank_fits
 from .loading.scales import (
     apply_row_scale,
     dequant_block_fp8_weight,
@@ -2731,8 +2732,28 @@ def w8a8_tensor_dynamic_fp8_matmul(
     return [C]
 
 
+def _gluon_svdquant_offered(
+    B, b_global_scale, a_global_scale, lora_input, lora_b, gate, quantize_output, swizzled_scales, output_dtype
+) -> bool:
+    """Whether the two-CTA Gluon kernel (``gluon/svdquant_nvfp4.py``) can run an SVDQuant GEMM, on sm_10x under Triton
+    >= 3.9: plain NVFP4 output (no GLU or requant) over swizzled scales, per-tensor globals, an unsplit ``(M, rank)``
+    down projection in ``lora_b``'s dtype with a rank the kernel fits, and 16-byte output rows for its TMA stores."""
+    if nvfp4_svdquant_matmul_gluon is None or not is_sm10x() or gate or quantize_output or not swizzled_scales:
+        return False
+    per_tensor = all(g is None or g.numel() == 1 for g in (a_global_scale, b_global_scale))
+    return (
+        per_tensor
+        and lora_input.ndim == 2
+        and lora_input.dtype == lora_b.dtype
+        and lora_b.stride(-1) == 1
+        and svdquant_rank_fits(lora_b.shape[1])
+        and output_dtype in (torch.bfloat16, torch.float16)
+        and B.shape[0] % 8 == 0
+    )
+
+
 @compile_time_only_triton_op(add_op_namespace_prefix("mx_dynamic_matmul"), mutates_args=(), opaque=True)
-@path_autotune(("triton", "cublas", "inline_quant", "offline_quant"))
+@path_autotune(("triton", "cublas", "inline_quant", "offline_quant", "gluon"))
 def mx_dynamic_matmul(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -2895,6 +2916,38 @@ def mx_dynamic_matmul(
         a_vals, as_scales, lora_input = svdquant_act_quant(
             A, svdquant_lora_a, a_pre_quant_scale, act_global_scale, swizzled_scales
         )
+        if (
+            _gluon_svdquant_offered(
+                B,
+                input_global_scale,
+                act_global_scale,
+                lora_input,
+                svdquant_lora_b,
+                gate,
+                quantize_output,
+                swizzled_scales,
+                output_dtype,
+            )
+            and mx_dynamic_matmul.paths.choose(
+                (N, K, M.bit_length(), bias is None, simulate_unfused, A.dtype),
+                offered=("triton", "gluon"),
+            )
+            == "gluon"
+        ):
+            C = nvfp4_svdquant_matmul_gluon(
+                a_vals,
+                as_scales,
+                B,
+                Bs,
+                lora_input,
+                svdquant_lora_b,
+                act_global_scale,
+                input_global_scale,
+                bias,
+                output_dtype,
+                simulate_unfused,
+            )[0]
+            return [C.view(A.shape[:-1] + (N,))]
     elif As is not None:
         assert (As.dtype == torch.float8_e4m3fn) == (Bs.dtype == torch.float8_e4m3fn), (
             f"activation scales ({As.dtype}) must match the weight scale family ({Bs.dtype})"
