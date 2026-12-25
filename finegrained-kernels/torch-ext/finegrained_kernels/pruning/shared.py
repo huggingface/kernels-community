@@ -60,14 +60,11 @@ def config_dim(c, all_args, name):
 
 
 def config_filter(ok, when=None, on_empty=None):
-    """Wrap a per-config predicate into an ``early_config_prune``: keeps the configs where
-    ``ok(config, all_args)`` (``all_args`` = launch args + autotune kwargs). Every pruner
-    below is one of these — the predicate is always named ``ok``, so the factories differ
-    only in their rule, not their plumbing. ``when(all_args)`` gates the whole filter —
-    hardware/launch-regime checks live there, per-config logic in ``ok``. When nothing
-    survives, the untouched grid is returned (guards are advisory) unless ``on_empty(configs,
-    all_args)`` is given — correctness vetoes pass one that raises, because falling back to
-    configs that compute wrong results must be loud."""
+    """Adapt a per-config predicate to Triton's early-config-prune callback.
+
+    ``when`` gates the filter for the launch. An empty result preserves the input
+    grid by default. Correctness and resource checks can raise via ``on_empty``.
+    """
 
     def prune(configs, named_args, **kwargs):
         all_args = {**named_args, **kwargs}
@@ -993,20 +990,29 @@ def tcgen05_dot(m_rows: int, num_warps: int) -> bool:
 
 
 def exact_memory_pruner(smem, tmem=None, fallback=None):
-    """``early_config_prune`` keeping the configs whose modeled shared memory (``smem(config, args)``, bytes) fits
-    the device and whose modeled tensor memory (``tmem(config, args)``, fp32 columns) fits ``TMEM_COLUMNS``, on sm_10x
-    where the models were derived; ``fallback`` (the lower-bound ``smem_pruner``) elsewhere. Non-empty fallback, like
-    every advisory guard."""
+    """Filter by allocation bytes and optional tensor-memory columns.
 
-    def ok(c, args):
-        return smem(c, args) <= sm_shared_memory_limit() and (tmem is None or tmem(c, args) <= TMEM_COLUMNS)
-
-    exact = config_filter(ok, when=lambda args: is_sm10x())
+    A model returns None when it does not cover a candidate.
+    """
 
     def prune(configs, named_args, **kwargs):
-        if fallback is None or is_sm10x():
-            return exact(configs, named_args, **kwargs)
-        return fallback(configs, named_args, **kwargs)
+        args = {**named_args, **kwargs}
+        if not is_nvidia():
+            return configs if fallback is None else fallback(configs, named_args, **kwargs)
+        limit = sm_shared_memory_limit()
+        sizes = [(c, smem(c, args)) for c in configs]
+        compatibility = None
+        if fallback is not None and any(size is None for _, size in sizes):
+            compatibility = {id(c) for c in fallback(configs, named_args, **kwargs)}
+        kept = [
+            c for c, size in sizes
+            if (size <= limit if size is not None else compatibility is None or id(c) in compatibility)
+        ]
+        if tmem is not None:
+            kept = [c for c in kept if tmem(c, args) <= TMEM_COLUMNS]
+        if not kept:
+            raise ValueError("no GEMM config fits shared and tensor memory")
+        return kept
 
     return prune
 
@@ -1289,3 +1295,31 @@ def int_split_k_pruner(
         return args[m_arg] <= max_m and k_tiles % split == 0 and k_tiles >= split
 
     return config_filter(ok)
+
+
+def legacy_memory_pruner(smem, tmem=None, fallback=None):
+    """Keep the original SM10x-only filter for forward kernels awaiting their model update."""
+
+    def ok(c, args):
+        return smem(c, args) <= sm_shared_memory_limit() and (tmem is None or tmem(c, args) <= TMEM_COLUMNS)
+
+    exact = config_filter(ok, when=lambda args: is_sm10x())
+
+    def prune(configs, named_args, **kwargs):
+        if fallback is None or is_sm10x():
+            return exact(configs, named_args, **kwargs)
+        return fallback(configs, named_args, **kwargs)
+
+    return prune
+
+
+def swizzled_scale_tma(rows, groups):
+    """The descriptor holds complete 128-row blocks and four-group bands."""
+    return rows % 128 == 0 and groups >= 4 and groups % 4 == 0
+
+
+def vectorizable_rows(tensor, alignment=16):
+    return (
+        tensor.stride(-1) == 1 and tensor.data_ptr() % 16 == 0
+        and all(stride > 0 and stride * tensor.element_size() % alignment == 0 for stride in tensor.stride()[:-1])
+    )
