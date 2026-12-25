@@ -130,7 +130,20 @@ from .loading.tiles import (
     operand_tile_ptrs,
     swizzle_offsets,
 )
-from .epilogue import acc_finalize, acc_init, add_bias, bias_strides, gemm_epilogue, store_masked, store_masked_oriented
+from .epilogue import (
+    acc_finalize,
+    acc_init,
+    add_bias,
+    bias_strides,
+    gemm_epilogue,
+    store_masked,
+    store_masked_oriented,
+    pre_activation_buffer,
+    pre_activation_strides,
+    with_pre_activation,
+    dispatcher_outputs,
+    needs_pre_activation,
+)
 from .pruning.shared import (
     PATH_ANCHOR_AXES,
     block_fp8_scale_mode_pruner,
@@ -141,9 +154,13 @@ from .pruning.shared import (
     fp8_dot_smem,
     fp8_dot_warp_pruner,
     gate_stacked_tmem_trap_pruner,
+    group_size_m_pruner,
     int_scale_group_tile_pruner,
+    int_split_k_pruner,
+    k_slices_pruner,
     mx_config_pruner,
     smem_pruner,
+    swap_max_m_pruner,
     swizzled_out_bm_pruner,
     swizzled_scale_config_pruner,
     warp_spec_compile_guard_pruner,
@@ -164,10 +181,7 @@ from .pruning.dense import (
     fp4_act_gate_warp_spec_pruner,
     fp4_activation_unpack_pruner,
     fp8_dot_tmem,
-    group_size_m_pruner,
     int_2d_warp_spec_pruner,
-    int_split_k_pruner,
-    k_slices_pruner,
     matched_memory_modes_pruner,
     mx_2d_dot_scope_pruner,
     mx_2d_swap_scope_pruner,
@@ -180,7 +194,6 @@ from .pruning.dense import (
     scalar_block_m_pruner,
     scalar_max_m_pruner,
     swap_decode_scope_pruner,
-    swap_max_m_pruner,
     tensor_2d_configs,
     weight_only_2d_smem,
 )
@@ -298,6 +311,7 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
     Bs,  # (N // block_n, K // block_k) weight scales (fp32 or uint8/UE8M0)
     C,  # (M, N) output
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     Partials,  # (SPLIT_K_MAX, tiles, BM, n_width) fp32 split-K partial sums; read iff SPLIT_K > 1
     TileCounters,  # (tiles,) int32 split-K arrival counters, zero between launches; read iff SPLIT_K > 1
     # Shape
@@ -320,6 +334,8 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
     stride_c_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -538,6 +554,9 @@ def w8a8_block_dynamic_fp8_matmul_kernel(
                     Bias=Bias,
                     stride_bias_e=stride_bias_e,
                     stride_bias_n=stride_bias_n,
+                    PreAct=PreAct,
+                    stride_pa_m=stride_pa_m,
+                    stride_pa_n=stride_pa_n,
                 )
             else:
                 accumulator = add_bias(
@@ -607,6 +626,7 @@ def w8a8_tensor_dynamic_fp8_matmul_kernel(
     Bs,  # (N, 1) row-wise weight scales, or one per-tensor scale (stride_bs_n 0)
     C,  # (M, N) output
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     # Shape
     M,
     N,
@@ -623,6 +643,8 @@ def w8a8_tensor_dynamic_fp8_matmul_kernel(
     stride_c_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -762,6 +784,9 @@ def w8a8_tensor_dynamic_fp8_matmul_kernel(
                 Bias=Bias,
                 stride_bias_e=stride_bias_e,
                 stride_bias_n=stride_bias_n,
+                PreAct=PreAct,
+                stride_pa_m=stride_pa_m,
+                stride_pa_n=stride_pa_n,
             )
         else:
             accumulator = add_bias(
@@ -838,6 +863,7 @@ def w8a8_block_static_fp8_matmul_kernel(
     Bs,  # (N // block_n, K // block_k) weight scales (fp32 or uint8/UE8M0)
     C,  # (M, N) output
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     # Shape
     M,
     N,
@@ -854,6 +880,8 @@ def w8a8_block_static_fp8_matmul_kernel(
     stride_c_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -995,6 +1023,9 @@ def w8a8_block_static_fp8_matmul_kernel(
             Bias=Bias,
             stride_bias_e=stride_bias_e,
             stride_bias_n=stride_bias_n,
+            PreAct=PreAct,
+            stride_pa_m=stride_pa_m,
+            stride_pa_n=stride_pa_n,
         )
     else:
         accumulator = add_bias(
@@ -1144,6 +1175,7 @@ def mx_dynamic_matmul_kernel(
     C,  # (M, N) output (the GLU intermediate under GATE)
     Cs,  # (M, N // group) row-major requant output scale — written iff OUTPUT_FORMAT and not SWIZZLED_OUT
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     CSDescriptor,  # SWIZZLE_32_4_4 requant-scale descriptor — written iff SWIZZLED_OUT (dummy else), like AS/BS
     # (1,) fp32 NVFP4 activation global g_a — SOLELY normalizes the inline raw-A quant (A/g_a); read iff not None
     AsGlobal,
@@ -1178,6 +1210,8 @@ def mx_dynamic_matmul_kernel(
     stride_cs_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     stride_as_global,  # expert stride of AsGlobal (0 broadcasts a shared scalar)
     stride_bs_global,  # expert stride of AsBsGlobal (``global_scale_stride``)
     stride_cs_global,  # expert stride of CsGlobal (0 broadcasts a shared scalar)
@@ -1436,6 +1470,9 @@ def mx_dynamic_matmul_kernel(
                 Bias=Bias,
                 stride_bias_e=stride_bias_e,
                 stride_bias_n=stride_bias_n,
+                PreAct=PreAct,
+                stride_pa_m=stride_pa_m,
+                stride_pa_n=stride_pa_n,
                 LoraInput=LoraInput,
                 LoraWeight=LoraWeight,
                 stride_li_m=stride_li_m,
@@ -1504,6 +1541,7 @@ def mx_weight_only_matmul_2d_kernel(
     BsGlobal,  # scalar fp32 NVFP4 per-tensor global — recovers on the accumulator; read iff not None
     C,  # (M, N) output (GLU intermediate under GATE)
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     M,
     N,
     K,
@@ -1520,6 +1558,8 @@ def mx_weight_only_matmul_2d_kernel(
     stride_c_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -1655,6 +1695,9 @@ def mx_weight_only_matmul_2d_kernel(
         Bias=Bias,
         stride_bias_e=stride_bias_e,
         stride_bias_n=stride_bias_n,
+        PreAct=PreAct,
+        stride_pa_m=stride_pa_m,
+        stride_pa_n=stride_pa_n,
     )
 
 
@@ -1770,6 +1813,7 @@ def int_weight_only_matmul_2d_kernel(
     BsGlobal,  # fp32 W4A8 second-level weight scale; None otherwise
     C,  # (M, N) output (GLU intermediate under GATE)
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     M,
     N,
     K,
@@ -1786,6 +1830,8 @@ def int_weight_only_matmul_2d_kernel(
     stride_c_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -2016,6 +2062,9 @@ def int_weight_only_matmul_2d_kernel(
         Bias=Bias,
         stride_bias_e=stride_bias_e,
         stride_bias_n=stride_bias_n,
+        PreAct=PreAct,
+        stride_pa_m=stride_pa_m,
+        stride_pa_n=stride_pa_n,
     )
 
 
@@ -2063,6 +2112,7 @@ def block_fp8_weight_only_matmul_2d_kernel(
     Bs,
     C,
     Bias,
+    PreAct,
     M,
     N,
     K,
@@ -2077,6 +2127,8 @@ def block_fp8_weight_only_matmul_2d_kernel(
     stride_c_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -2181,6 +2233,9 @@ def block_fp8_weight_only_matmul_2d_kernel(
         Bias=Bias,
         stride_bias_e=stride_bias_e,
         stride_bias_n=stride_bias_n,
+        PreAct=PreAct,
+        stride_pa_m=stride_pa_m,
+        stride_pa_n=stride_pa_n,
         # "post": one scale block spans K, so the weight scale is a per-column output scale
         GlobalScale=Bs + weight_scale_rows(offs_bn, BLOCK_N, GATE_SCALES) * stride_bs_n if MODE == "post" else None,
     )
@@ -2230,6 +2285,7 @@ def full_precision_matmul_2d_kernel(
     BDescriptor,
     C,  # (M, N) output; under GATE the GLU intermediate
     Bias,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; read iff not None
+    PreAct,  # (rows, 2N) gated pre-activation, written iff not None (the GLU backward's Z)
     # Shape
     M,
     N,
@@ -2244,6 +2300,8 @@ def full_precision_matmul_2d_kernel(
     stride_c_n,
     stride_bias_e,
     stride_bias_n,
+    stride_pa_m,
+    stride_pa_n,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -2339,6 +2397,9 @@ def full_precision_matmul_2d_kernel(
             Bias=Bias,
             stride_bias_e=stride_bias_e,
             stride_bias_n=stride_bias_n,
+            PreAct=PreAct,
+            stride_pa_m=stride_pa_m,
+            stride_pa_n=stride_pa_n,
         )
     else:
         accumulator = add_bias(
@@ -2384,6 +2445,7 @@ def w8a8_block_dynamic_fp8_matmul(
     swiglu_limit: float | None = None,
     simulate_unfused: bool = False,
     bias: torch.Tensor | None = None,
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Block-scale FP8 matmul: ``C = A @ B.T``; activations quantized offline in one pass.
 
@@ -2456,6 +2518,7 @@ def w8a8_block_dynamic_fp8_matmul(
     a_descriptor = TensorDescriptor(A_q, [a_rows, K], [K, 1], [1, block_k])
     b_descriptor = weight_descriptor(B, [1, block_k])
 
+    pre_act = pre_activation_buffer(M, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(w8a8_block_dynamic_fp8_matmul_kernel)[_dense_2d_grid(M, N, A.device.index or 0)](
@@ -2467,6 +2530,7 @@ def w8a8_block_dynamic_fp8_matmul(
             bs_u8,
             C,
             bias,
+            pre_act,
             partials,
             counters,
             M,
@@ -2485,6 +2549,7 @@ def w8a8_block_dynamic_fp8_matmul(
             C.stride(-1),
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             block_n=block_n,
             block_k=block_k,
             GATE=gate,
@@ -2496,7 +2561,7 @@ def w8a8_block_dynamic_fp8_matmul(
             **pdl_launch_kwargs(),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 @compile_time_only_triton_op(
@@ -2518,6 +2583,7 @@ def w8a8_block_static_fp8_matmul(
     swiglu_limit: float | None = None,
     simulate_unfused: bool = False,
     bias: torch.Tensor | None = None,
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Block-scale FP8 matmul with static (per-tensor) activation quantization.
 
@@ -2575,6 +2641,7 @@ def w8a8_block_static_fp8_matmul(
     a_descriptor = maybe_descriptor(A_q, [1, block_k])
     b_descriptor = weight_descriptor(B, [1, block_k])
 
+    pre_act = pre_activation_buffer(M, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(w8a8_block_static_fp8_matmul_kernel)[grid](
@@ -2586,6 +2653,7 @@ def w8a8_block_static_fp8_matmul(
             bs_u8,
             C,
             bias,
+            pre_act,
             M,
             N,
             K,
@@ -2600,6 +2668,7 @@ def w8a8_block_static_fp8_matmul(
             C.stride(-1),
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             # Meta-parameters (BM and BN come from the config; BK is the caller's
             # block_k — see the block-dynamic kernel)
             block_n=block_n,
@@ -2613,7 +2682,7 @@ def w8a8_block_static_fp8_matmul(
             **pdl_launch_kwargs(),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 @compile_time_only_triton_op(
@@ -2635,6 +2704,7 @@ def w8a8_tensor_dynamic_fp8_matmul(
     simulate_unfused: bool = False,
     bias: torch.Tensor | None = None,
     activation_scale_ub: float | None = None,
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Tensor-scale / row-wise FP8 matmul: ``C = A @ B.T``; activations quantized offline per row.
 
@@ -2695,6 +2765,7 @@ def w8a8_tensor_dynamic_fp8_matmul(
     a_descriptor = TensorDescriptor(qA, [a_rows, K], [K, 1], [1, 16])
     b_descriptor = weight_descriptor(B, [1, 16])
 
+    pre_act = pre_activation_buffer(M, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(w8a8_tensor_dynamic_fp8_matmul_kernel)[_dense_2d_grid(M, N, A.device.index or 0)](
@@ -2706,6 +2777,7 @@ def w8a8_tensor_dynamic_fp8_matmul(
             Bs,
             C,
             bias,
+            pre_act,
             M,
             N,
             K,
@@ -2720,6 +2792,7 @@ def w8a8_tensor_dynamic_fp8_matmul(
             C.stride(-1),
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             GATE=gate,
             ACT_FN=act_fn,
             SWIGLU_ALPHA=swiglu_alpha,
@@ -2729,7 +2802,7 @@ def w8a8_tensor_dynamic_fp8_matmul(
             **pdl_launch_kwargs(),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 def _gluon_svdquant_offered(
@@ -2774,6 +2847,7 @@ def mx_dynamic_matmul(
     a_pre_quant_scale: torch.Tensor | None = None,
     svdquant_lora_a: torch.Tensor | None = None,
     svdquant_lora_b: torch.Tensor | None = None,
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """MX/NVFP4 matmul ``C = A @ B.T``; activations quantized offline or inline, as the path tuner timed it.
     ``activation_format`` sets the
@@ -2825,6 +2899,7 @@ def mx_dynamic_matmul(
                 b_global_scale=b_global_scale,
                 a_global_scale=a_global_scale,
                 bias=bias,
+                save_pre_activation=save_pre_activation,
             )
     assert B.dtype in (torch.int8, torch.float8_e4m3fn), (
         f"B must be int8 (packed E2M1) or float8_e4m3fn (E4M3), got {B.dtype}"
@@ -3046,6 +3121,7 @@ def mx_dynamic_matmul(
             triton.cdiv(N, MX_SPLIT_K_MIN_BLOCK_N),
         )
 
+    pre_act = pre_activation_buffer(M, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(mx_dynamic_matmul_kernel)[grid](
@@ -3064,6 +3140,7 @@ def mx_dynamic_matmul(
             C,
             Cs,
             bias,
+            pre_act,
             CSDescriptor,
             act_global_scale,  # AsGlobal: g_a for the inline-quant arm (A/g_a)
             input_global_scale,  # AsBsGlobal = g_b (acc; g_a folds in-kernel via AsGlobal)
@@ -3095,6 +3172,7 @@ def mx_dynamic_matmul(
             stride_cs_n,
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             global_scale_stride(act_global_scale),
             global_scale_stride(input_global_scale),
             global_scale_stride(out_global_scale),
@@ -3117,7 +3195,7 @@ def mx_dynamic_matmul(
     # output_global_scale) at requant, so the caller pairs cs_ret with that global as the down's As.
     if swizzle_after:
         cs_ret = swizzle_mx_scales(cs_ret)
-    return [C, cs_ret] if cs_ret is not None else [C]
+    return with_pre_activation([C, cs_ret] if cs_ret is not None else [C], pre_act)
 
 
 @compile_time_only_triton_op(add_op_namespace_prefix("full_precision_matmul_2d"), mutates_args=(), opaque=True)
@@ -3132,6 +3210,7 @@ def full_precision_matmul_2d(
     swiglu_limit: float | None = None,
     simulate_unfused: bool = False,
     bias: torch.Tensor | None = None,
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Full-precision (BF16/FP16) 2D matmul ``C = A @ B.T``; no quantization anywhere. ``gate``
     fuses the ``(2N, K)`` gate|up projection into one stacked GEMM + SwiGLU, returning the
@@ -3166,6 +3245,7 @@ def full_precision_matmul_2d(
             triton.cdiv(N, META["BLOCK_SIZE_N"]),
         )
 
+    pre_act = pre_activation_buffer(M, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(full_precision_matmul_2d_kernel)[grid](
@@ -3175,6 +3255,7 @@ def full_precision_matmul_2d(
             b_descriptor,
             C,
             bias,
+            pre_act,
             M,
             N,
             K,
@@ -3187,6 +3268,7 @@ def full_precision_matmul_2d(
             C.stride(-1),
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             GATE=gate,
             ACT_FN=act_fn,
             SWIGLU_ALPHA=swiglu_alpha,
@@ -3196,7 +3278,7 @@ def full_precision_matmul_2d(
             **pdl_launch_kwargs(),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 @compile_time_only_triton_op(
@@ -3217,6 +3299,7 @@ def mx_weight_only_matmul_2d(
     b_global_scale: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     a_global_scale: torch.Tensor | None = None,
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """weight-only dense matmul ``C = A @ B.T``: a RAW bf16/fp16 activation (no quant) against an
     MXFP4/NVFP4/MXFP8 weight upcast to bf16 in-loop (NVFP4's per-tensor fp32 ``b_global_scale``
@@ -3260,6 +3343,7 @@ def mx_weight_only_matmul_2d(
             triton.cdiv(N, META["BLOCK_SIZE_N"]),
         )
 
+    pre_act = pre_activation_buffer(M, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(mx_weight_only_matmul_2d_kernel)[grid](
@@ -3272,6 +3356,7 @@ def mx_weight_only_matmul_2d(
             b_global_scale,
             C,
             bias,
+            pre_act,
             M,
             N,
             K,
@@ -3288,6 +3373,7 @@ def mx_weight_only_matmul_2d(
             C.stride(-1),
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             SCALE_GROUP_K=scale_group,
             WEIGHT_VALUES_PER_BYTE=WEIGHT_VALUES_PER_BYTE,
             GATE=gate,
@@ -3299,7 +3385,7 @@ def mx_weight_only_matmul_2d(
             **pdl_launch_kwargs(),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 @compile_time_only_triton_op(
@@ -3319,6 +3405,7 @@ def block_fp8_weight_only_matmul_2d(
     swiglu_limit: float | None = None,
     simulate_unfused: bool = False,
     bias: torch.Tensor | None = None,
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Block/per-tensor FP8 weights with unquantized activations (ModelOpt FP8_PB_WO)."""
     assert A.dtype in (torch.bfloat16, torch.float16), "weight-only FP8 expects BF16/FP16 activations"
@@ -3347,6 +3434,7 @@ def block_fp8_weight_only_matmul_2d(
             swiglu_limit,
             simulate_unfused,
             bias=bias,
+            save_pre_activation=save_pre_activation,
         )
 
     Bs, scale_block_n, scale_block_k = block_fp8_weight_scale_grid(B, Bs, gate)
@@ -3356,6 +3444,7 @@ def block_fp8_weight_only_matmul_2d(
     a_descriptor = maybe_descriptor(A.view(M, K), [1, 32])
     b_descriptor = weight_descriptor(B, [1, 32])
 
+    pre_act = pre_activation_buffer(M, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(block_fp8_weight_only_matmul_2d_kernel)[
@@ -3368,6 +3457,7 @@ def block_fp8_weight_only_matmul_2d(
             Bs,
             C,
             bias,
+            pre_act,
             M,
             N,
             K,
@@ -3383,6 +3473,7 @@ def block_fp8_weight_only_matmul_2d(
             C.stride(-1),
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             BLOCK_N=scale_block_n,
             BLOCK_K=scale_block_k,
             GATE=gate,
@@ -3396,7 +3487,7 @@ def block_fp8_weight_only_matmul_2d(
             **pdl_launch_kwargs(),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 @compile_time_only_triton_op(
@@ -3421,6 +3512,7 @@ def int_weight_only_matmul_2d(
     a_pre_quant_scale: torch.Tensor | None = None,
     a_scale: torch.Tensor | None = None,
     b_scale2: torch.Tensor | None = None,
+    save_pre_activation: bool = False,  # also return the fused GLU's (rows, 2N) pre-activation, for its backward
 ) -> List[torch.Tensor]:
     """Dense integer GEMM with interleaved uint32 weights and optional fused GLU.
 
@@ -3497,6 +3589,7 @@ def int_weight_only_matmul_2d(
     def grid(META):
         return (triton.cdiv(M, META["BLOCK_SIZE_M"]), triton.cdiv(N, META["BLOCK_SIZE_N"]))
 
+    pre_act = pre_activation_buffer(M, N, C, save_pre_activation and gate and act_fn is not None)
     with device_context(A.device):
         bias_stride_e, bias_stride_n = bias_strides(bias)
         compile_time_only_triton_wrap(int_weight_only_matmul_2d_kernel)[grid](
@@ -3510,6 +3603,7 @@ def int_weight_only_matmul_2d(
             b_scale2,
             C,
             bias,
+            pre_act,
             M,
             N,
             K,
@@ -3526,6 +3620,7 @@ def int_weight_only_matmul_2d(
             C.stride(-1),
             bias_stride_e,
             bias_stride_n,
+            *pre_activation_strides(pre_act),
             SCALE_GROUP_K=K // Bs.shape[1],
             INT_BITS=bits,
             ACT_QUANT=("int8" if smoothquant else "fp8") if quantize_on_load else None,
@@ -3538,7 +3633,7 @@ def int_weight_only_matmul_2d(
             **pdl_launch_kwargs(),
         )
 
-    return [C]
+    return with_pre_activation([C], pre_act)
 
 
 # ── torch scaled_mm fast path (2D dense, Blackwell) ──────────────────────────
@@ -3828,6 +3923,7 @@ def matmul_2d(
     ``activation_scale_ub`` caps the dynamic per-token amax for row-wise FP8;
     it requires raw activations and applies before conversion to E4M3.
     """
+    save_pre_activation = needs_pre_activation(A, gate, act_fn)
     if b_scale_exceptions is not None:  # one prepared matrix decodes as a 1-expert stack
         Bs = csf_weight_scales(Bs, b_scale_exceptions, b_scale_exception_offsets)[0]
     validate_quantization_args(
@@ -3852,7 +3948,7 @@ def matmul_2d(
 
     def _unwrap(ret: list[torch.Tensor]) -> torch.Tensor | tuple[torch.Tensor, ...]:
         # tuple, matching the routed siblings — callers branch on isinstance(out, tuple)
-        return ret[0] if len(ret) == 1 else tuple(ret)
+        return dispatcher_outputs(ret, save_pre_activation)
 
     if Bs is None:  # unquantized BF16/FP16 weights — plain dot, no scales
         assert As is None and a_global_scale is None and activation_format in (None, "bf16") and not quantize_output, (
@@ -3860,7 +3956,16 @@ def matmul_2d(
         )
         return _unwrap(
             full_precision_matmul_2d(
-                A, B, output_dtype, gate, act_fn, swiglu_alpha, swiglu_limit, simulate_unfused, bias=bias
+                A,
+                B,
+                output_dtype,
+                gate,
+                act_fn,
+                swiglu_alpha,
+                swiglu_limit,
+                simulate_unfused,
+                bias=bias,
+                save_pre_activation=save_pre_activation,
             )
         )
 
@@ -3882,6 +3987,7 @@ def matmul_2d(
                 a_pre_quant_scale=a_pre_quant_scale,
                 a_scale=As,
                 b_scale2=b_global_scale,
+                save_pre_activation=save_pre_activation,
             )
         )
 
@@ -3906,6 +4012,7 @@ def matmul_2d(
                     simulate_unfused,
                     b_global_scale=b_global_scale,
                     bias=bias,
+                    save_pre_activation=save_pre_activation,
                 )
             )
         return _unwrap(
@@ -3929,13 +4036,24 @@ def matmul_2d(
                 a_pre_quant_scale=a_pre_quant_scale,
                 svdquant_lora_a=svdquant_lora_a,
                 svdquant_lora_b=svdquant_lora_b,
+                save_pre_activation=save_pre_activation,
             )
         )
     if activation_format == "bf16":
         assert As is None and not quantize_output, "weight-only takes raw activations without requantization"
         return _unwrap(
             block_fp8_weight_only_matmul_2d(
-                A, B, Bs, output_dtype, gate, act_fn, swiglu_alpha, swiglu_limit, simulate_unfused, bias=bias
+                A,
+                B,
+                Bs,
+                output_dtype,
+                gate,
+                act_fn,
+                swiglu_alpha,
+                swiglu_limit,
+                simulate_unfused,
+                bias=bias,
+                save_pre_activation=save_pre_activation,
             )
         )
     # FP8 activations are always E4M3 with the weight-implied scale granularity, so "fp8" is a
@@ -3967,6 +4085,7 @@ def matmul_2d(
                 simulate_unfused,
                 bias=bias,
                 activation_scale_ub=activation_scale_ub,
+                save_pre_activation=save_pre_activation,
             )
         )
     # Block-wise FP8: a per-tensor scalar As is the static (calibrated) activation scale; else dynamic.
@@ -3986,10 +4105,22 @@ def matmul_2d(
                 swiglu_limit,
                 simulate_unfused,
                 bias=bias,
+                save_pre_activation=save_pre_activation,
             )
         )
     return _unwrap(
         w8a8_block_dynamic_fp8_matmul(
-            A, B, Bs, block_size, output_dtype, gate, act_fn, swiglu_alpha, swiglu_limit, simulate_unfused, bias=bias
+            A,
+            B,
+            Bs,
+            block_size,
+            output_dtype,
+            gate,
+            act_fn,
+            swiglu_alpha,
+            swiglu_limit,
+            simulate_unfused,
+            bias=bias,
+            save_pre_activation=save_pre_activation,
         )
     )

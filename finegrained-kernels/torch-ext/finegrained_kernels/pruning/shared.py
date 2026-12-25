@@ -1203,3 +1203,77 @@ def block_fp8_scale_mode_pruner():
         return True
 
     return config_filter(ok)
+
+
+def group_size_m_pruner():
+    """``early_config_prune`` keeping a tuned ``GROUP_SIZE_M`` only below the M-tile count: a depth that groups every
+    M-tile reorders nothing beyond the deepest such value, so those rows (every decode tile, where M fits one or a
+    few tiles) would only duplicate configs and spend trials. The kernel's default (``None``) always stays."""
+
+    def ok(c, args):
+        group = c.kwargs.get("GROUP_SIZE_M")
+        return group is None or group < triton.cdiv(args["M"], config_dim(c, args, "BLOCK_SIZE_M"))
+
+    return config_filter(ok)
+
+
+def k_slices_pruner(
+    max_bm: int = 32, max_bn: int = 64, reduce_tile: str = "BLOCK_SIZE_K", out_tile: str = "BLOCK_SIZE_N"
+):
+    """``early_config_prune`` keeping ``K_SLICES > 1`` (the in-CTA K split of ``plain_dot``) to the tiles it serves:
+    non-swapped, ``BLOCK_SIZE_M <= max_bm`` (from M=64 the tile already holds enough independent MMA chains: no gain
+    measured), ``BLOCK_SIZE_N <= max_bn`` (every K-split winner measured was BN32; the wider tiles only dilute the
+    trial budget: FP8 W8A16 M=32 crowned a 11% slower unsplit tile with them in the grid), no warp specialization, and
+    a K slice of at least one 16-deep MMA step. ``reduce_tile``/``out_tile`` name the reduction and output tiles (the
+    dgrad reduces over ``BLOCK_SIZE_N`` into ``BLOCK_SIZE_K`` columns)."""
+
+    def ok(c, args):
+        s = c.kwargs.get("K_SLICES", 1)
+        if s == 1:
+            return True
+        bk = config_dim(c, args, reduce_tile)
+        return (
+            c.kwargs.get("COMPUTE_MODE", "dot") == "dot"
+            and not c.kwargs.get("SWAP_AB")
+            and not c.kwargs.get("WARP_SPEC")
+            and c.kwargs.get("BLOCK_SIZE_M", 16) <= max_bm
+            and config_dim(c, args, out_tile) <= max_bn
+            and bk // s >= 16
+        )
+
+    return config_filter(ok)
+
+
+def swap_max_m_pruner(m_arg: str, max_m: int):
+    """Keep measured small-row swaps in one M tile, retaining BM1/2 candidates for M1."""
+
+    def ok(c, args):
+        if not c.kwargs.get("SWAP_AB"):
+            return True
+        m = args[m_arg]
+        bm = c.kwargs["BLOCK_SIZE_M"]
+        return m <= max_m and m <= bm <= triton.next_power_of_2(max(2, m))
+
+    return config_filter(ok)
+
+
+def int_split_k_pruner(
+    m_arg: str, max_m: int, block_k_arg: str | None = None, dim: str = "K", tile: str = "BLOCK_SIZE_K"
+):
+    """``early_config_prune`` for a split-K axis: splits only in the decode band (``m_arg`` <= ``max_m``, where the
+    launch allocates the partials) and only where the split divides the reduction tiles. Sub-16 dot tiles cover the
+    launch's rows in one tile, keeping the counter grid within its allocation and avoiding repeated weight reads.
+    ``block_k_arg`` names the launch arg holding the K tile when the configs do not tune one (block FP8);
+    ``dim``/``tile`` name the reduction axis and its tile (the dgrad reduces over ``N`` in ``BLOCK_SIZE_N``)."""
+
+    def ok(c, args):
+        bm = c.kwargs.get("BLOCK_SIZE_M", 16)
+        if bm < 16 and c.kwargs.get("COMPUTE_MODE", "dot") != "scalar" and bm != triton.next_power_of_2(args[m_arg]):
+            return False
+        split = c.kwargs.get("SPLIT_K", 1)
+        if split == 1:
+            return True
+        k_tiles = args[dim] // (args[block_k_arg] if block_k_arg else c.kwargs[tile])
+        return args[m_arg] <= max_m and k_tiles % split == 0 and k_tiles >= split
+
+    return config_filter(ok)

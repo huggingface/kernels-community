@@ -47,6 +47,48 @@ from .shared import (
 )
 
 
+def warp_spec_small_act_box_pruner(
+    row_tile: str = "BLOCK_SIZE_M", col_tile: str = "BLOCK_SIZE_N", min_box_bytes: int = 128
+):
+    """Miscompile gate: warp specialization with a host-TMA activation box under ``min_box_bytes`` traps the device
+    (sticky CUDA 716 "misaligned address"). Charted on B200 / Triton 3.9 on the 2D dgrad, one fresh process per
+    config (swapped, BM 1-16, BN 32/64/128, BK 64/128, stages 2-5, both weight memory modes, INT4 and MXFP4):
+    - every ``[1, 32]`` bf16 box (64 B) traps;
+    - the same tile with a pointer activation, or without warp specialization, runs correct;
+    - every box of 128 B or more runs correct."""
+
+    def ok(c, args):
+        if not c.kwargs.get("WARP_SPEC") or c.kwargs.get("A_MEMORY_MODE", "pointer") == "pointer":
+            return True
+        cols = config_dim(c, args, col_tile) // c.kwargs.get("N_SUBTILES", 1)  # the dgrad loads one sub-step per box
+        return config_dim(c, args, row_tile) * cols * args["A"].element_size() >= min_box_bytes
+
+    return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
+
+
+def dgrad_subtile_pruner(min_rows: int = 16):
+    """Dgrad ``N_SUBTILES``:
+    - a sub-step keeps at least ``min_rows`` reduction rows (the MMA's K atom);
+    - only a warp-specialized loop overlaps one sub-step's decode with the other's MMA, so the axis is dropped
+      elsewhere;
+    - miscompile gate: sub-steps with a host-TMA activation and a pointer weight return wrong results (block FP8,
+      MXFP8, MXFP4, per-tensor FP8; 0.17-0.63 relative error). Charted on B200 / Triton 3.9 over
+      warp specialization x both memory modes x sub-steps, one fresh process per config: only that pair
+      under warp specialization is wrong; the swapped pair, matched modes and one sub-step run correct."""
+
+    def ok(c, args):
+        sub = c.kwargs.get("N_SUBTILES", 1)
+        if sub == 1:
+            return True
+        mixed = (
+            c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
+            and c.kwargs.get("B_MEMORY_MODE", "pointer") == "pointer"
+        )
+        return bool(c.kwargs.get("WARP_SPEC")) and not mixed and config_dim(c, args, "BLOCK_SIZE_N") // sub >= min_rows
+
+    return config_filter(ok)
+
+
 def grouped_pre_hook(nargs):
     """Per-config pre_hook of the grouped kernels: the operand descriptor boxes, and the packed schedule for the
     configs that read it."""
