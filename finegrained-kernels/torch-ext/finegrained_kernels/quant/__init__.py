@@ -34,6 +34,7 @@ from .fp8 import (
     quantize_rows_static,
     quantize_routed_rows_per_expert,
     fp8_act_quant_tensor_wide,
+    prepare_fp8_mx_inputs,
 )
 from .mx import (
     mx_act_quant_inline,
@@ -92,6 +93,7 @@ __all__ = [
     "nvfp4_quantize_two_level",
     "permute_act_cols",
     "permute_routed_rows",
+    "prepare_fp8_mx_inputs",
     "quantize_calibrated_act",
     "quantize_routed_rows_per_expert",
     "quantize_rows_static",
