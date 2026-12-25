@@ -1557,6 +1557,36 @@ def mx_grouped_tmem(c, args):
     return allocated_tmem_columns(columns)
 
 
+def _hopper_mx_weight_only_grouped_smem(c, args):
+    """BF16 activations and one decoded MX weight tile for the Hopper WGMMA loop."""
+    m = c.kwargs
+    bm, bn, bk = (m[f"BLOCK_SIZE_{axis}"] for axis in "MNK")
+    a, b, scales = args["A"], args["B"], args["Bs"]
+    if not (
+        is_triton_greater_or_equal("3.8") and bm >= 64 and c.num_warps in (4, 8)
+        and a.dtype == args["C"].dtype == torch.bfloat16 and b.dtype in (torch.uint8, FP8_DTYPE)
+        and vectorizable_rows(a, alignment=32) and vectorizable_rows(b, alignment=32)
+        and scales.dtype == torch.uint8 and vectorizable_rows(scales)
+        and args["SCALE_GROUP_K"] == MX_SCALE_GROUP_K and args["K"] % bk == 0 and args["N"] % bn == 0
+        and all(args.get(name) is None for name in ("AsGlobal", "BsGlobal", "PreAct"))
+        and all(args.get(name) is None or args[name].dtype == torch.int32 for name in ("GatherIdx", "ScatterIdx"))
+        and (not args.get("GATE") or args.get("ACT_FN") is not None)
+        and m["COMPUTE_MODE"] == "dot" and not m.get("WARP_SPEC") and not m.get("SWAP_AB")
+    ):
+        return None
+
+    rows = weight_rows(args, bn)
+    sets = c.num_stages - 1
+    tma_a, tma_b = tma_operands(c)
+    packed = rows * k_bytes(b, bk)
+    weights = sets * packed if tma_b or packed >= 128 * c.num_warps else 0
+    # WGMMA keeps one extra A tile live. Both TMA queues use the values
+    # in flight, and the scales are read into the weight decode registers.
+    activation = c.num_stages * bm * bk * a.element_size()
+    decoded = rows * bk * a.element_size()
+    return shared_memory_end(activation + weights + decoded, (8 * sets,) * (tma_a + tma_b))
+
+
 def mx_weight_only_grouped_smem(c, args) -> int | None:
     """``mx_weight_only_matmul_grouped_kernel``: bf16/fp16 A tiles and raw MX weight tiles (FP4 packed), each
     ``num_stages`` deep under warp specialization with a TMA load, else ``num_stages - 1``, plus the arm's restaged
@@ -1588,6 +1618,8 @@ def mx_weight_only_grouped_smem(c, args) -> int | None:
         sums = 4 * min(weight_rows(args, k["BLOCK_SIZE_N"]) * bk // group, panel) if group == MX_SCALE_GROUP_K else 0
         return max(token, sums)
 
+    if is_sm90():
+        return _hopper_mx_weight_only_grouped_smem(c, args)
     if not is_sm10x():
         return None
 
