@@ -25,7 +25,7 @@ from transformers.integrations.finegrained_fp8 import (
     fp8_grouped_mm_experts_forward,
 )
 
-__all__ = ["transformers_arm", "transformers_main_arm"]
+__all__ = ["grouped_mm_experts_forward", "transformers_arm", "transformers_main_arm"]
 
 
 def _check_upstream_fp8_offsets(cfg, grouped, gu, dn):

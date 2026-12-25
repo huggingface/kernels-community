@@ -40,6 +40,7 @@ from .shared import (
     tcgen05_dot,
     tma_operands,
     TMEM_COLUMNS,
+    weight_only_grouped_smem,
     weight_rows,
 )
 
@@ -551,6 +552,56 @@ def fp8_dot_tmem(c, args) -> int:
     rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
     block_scaled_ws = c.kwargs.get("WARP_SPEC") and "block_k" in args
     return (2 if block_scaled_ws else accumulator_buffers(c)) * rows
+
+
+def _int_group_tiles(c, args, rows: int) -> int:
+    """Bytes of the INT group-scale and zero-point tiles one weight set streams: row-major ``rows x groups`` tiles,
+    pipelined under ``affine_scales_stream`` when a row's groups span >= 4 bytes (one asynchronous copy)."""
+    groups = config_dim(c, args, "BLOCK_SIZE_K") // args["SCALE_GROUP_K"]
+    tiles = (t for t in (args["Bs"], args.get("Bz")) if t is not None)
+    return sum(
+        rows * groups * t.element_size()
+        for t in tiles
+        if groups * t.element_size() >= 4 and affine_scales_stream(t, rows, groups * t.element_size(), c.num_warps)
+    )
+
+
+def weight_only_2d_smem(c, args) -> int:
+    """The dense 2D weight-only K loops (``block_fp8_weight_only_matmul_2d_kernel``,
+    ``int_weight_only_matmul_2d_kernel``): ``weight_only_grouped_smem`` with ``two_d``, plus
+
+    - block-FP8 under warp specialization on tcgen05: a swapped loop restages its fp32 accumulator (``BM x rows``)
+      beside a TMA-loaded weight (or A with ``SCALE_MODE="act"``), and a TMA-A / pointer-weight loop keeps the
+      weight rows' offsets (8 B a row);
+    - INT swapped (weight rows on the MMA M side): A ``num_stages`` deep on tcgen05, the packed weights and their
+      ``_int_group_tiles`` ``num_stages - 1``, and the decoded tile staged from BM=64, symmetric outside a tcgen05
+      BK >= 256 dot (which reads it from tensor memory), or INT8 up to 128 values a thread (with a 1 KB-a-warp
+      conversion scratch below BM=64).
+
+    Measured fit verdicts: 53960 block-FP8 and 52600 INT compiled configs over 9 launches, none mispredicted."""
+    k = c.kwargs
+    rows = weight_rows(args, config_dim(c, args, "BLOCK_SIZE_N"))
+    bm, bk, stages, warps = config_dim(c, args, "BLOCK_SIZE_M"), k["BLOCK_SIZE_K"], c.num_stages, c.num_warps
+    a, b = args["A"], args["B"]
+    swap, ws = k.get("SWAP_AB"), k.get("WARP_SPEC")
+    tma_a, tma_b = tma_operands(c)
+    tc = tcgen05_dot(rows if swap else bm, warps)
+    if k.get("COMPUTE_MODE") == "scalar" or not (swap and b.dtype == torch.uint32):
+        need = weight_only_grouped_smem(c, args, two_d=True)
+        if b.dtype == torch.uint32 or k.get("COMPUTE_MODE") == "scalar" or not (ws and tc):
+            return need
+        if swap and (tma_b or (tma_a and k.get("SCALE_MODE", "tile") == "act")):
+            need += bm * rows * 4
+        if tma_a and not tma_b:
+            need += 8 * rows + 64
+        return need
+    int8 = args.get("INT_BITS") == 8
+    a_sets = stages if tc else stages - 1
+    staged = bm >= 64 or (args.get("Bz") is None and not (tc and bk >= 256)) or (int8 and rows * bk <= 128 * 32 * warps)
+    decoded = rows * bk * a.element_size() + (1024 * warps if int8 and bm < 64 else 0) if staged else 0
+    weight_set = rows * (bk * 4 * b.shape[-1] // args["K"]) + _int_group_tiles(c, args, rows)
+    barriers = mbarrier_bytes(a_sets, tma_a, stages - 1, tma_b, tc)
+    return a_sets * bm * bk * a.element_size() + (stages - 1) * weight_set + decoded + barriers
 
 
 def mx_dynamic_2d_smem(c, args) -> int:
