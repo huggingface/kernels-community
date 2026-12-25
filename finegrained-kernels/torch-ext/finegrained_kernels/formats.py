@@ -477,6 +477,49 @@ def validate_int_operands(A, B, Bs, b_zero, b_perm, a_scale, b_scale2) -> int:
     return bits
 
 
+def validate_svdquant_operands(A, B, As, Bs, activation_format, output_dtype, lora_a, lora_b, pre_quant_scale):
+    """SVDQuant's low-rank correction ``lora_a`` / ``lora_b`` (both or neither) against the NVFP4 GEMM
+    it rides on; no factors, no checks."""
+
+    if lora_a is None and lora_b is None:
+        return
+
+    assert lora_a is not None and lora_b is not None, "SVDQuant requires both low-rank factors"
+    assert (
+        B.ndim == 2
+        and B.dtype == torch.int8
+        and Bs is not None
+        and weight_format(B, Bs) == "nvfp4"
+        and mx_scale_family(Bs, A.shape[-1]) == NVFP4_SCALE_GROUP_K
+        and activation_format in (None, "nvfp4")
+    ), "SVDQuant requires NVFP4 W4A4 weights"
+    assert As is None and A.dtype == torch.bfloat16 and output_dtype in (None, torch.bfloat16), (
+        "SVDQuant requires raw BF16 activations and BF16 output"
+    )
+    assert A.shape[-1] % 64 == 0, "SVDQuant's fused input preparation requires K divisible by 64"
+    assert (
+        lora_a.ndim == lora_b.ndim == 2
+        and lora_a.shape[1] == A.shape[-1]
+        and lora_b.shape == (B.shape[0], lora_a.shape[0])
+    ), "SVDQuant factors must have shapes (rank, K) and (N, rank)"
+
+    if pre_quant_scale is not None:
+        assert pre_quant_scale.shape == (A.shape[-1],) and pre_quant_scale.is_contiguous(), (
+            "pre_quant_scale must be contiguous (K,)"
+        )
+        assert pre_quant_scale.dtype == A.dtype and pre_quant_scale.device == A.device, (
+            "pre_quant_scale must match the BF16 activation device and dtype"
+        )
+
+    assert not torch.is_grad_enabled() or not any(t.requires_grad for t in (A, lora_a, lora_b)), (
+        "SVDQuant currently supports inference only"
+    )
+    assert lora_a.shape[0] > 0 and lora_a.shape[0] % 32 == 0, "SVDQuant rank must be a positive multiple of 32"
+    assert lora_a.dtype == lora_b.dtype == A.dtype and lora_a.device == lora_b.device == A.device, (
+        "SVDQuant factors must match the BF16 activation device and dtype"
+    )
+
+
 def weight_format(B: torch.Tensor, Bs: torch.Tensor) -> str:
     """The format the weights are ALREADY in, read off their dtypes — what ``activation_format=None``
     resolves to. E4M3 scales -> ``"nvfp4"``; else packed E2M1 -> ``"mxfp4"``, MX E4M3 -> ``"mxfp8"``,

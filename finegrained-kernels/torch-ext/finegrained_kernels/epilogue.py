@@ -611,6 +611,67 @@ def _epilogue_requant_mx(
 
 
 @triton.jit
+def add_low_rank(
+    acc,
+    LoraInput,
+    LoraWeight,
+    out_row,
+    row_mask,
+    pid_n,
+    stride_li_m,
+    stride_li_r,
+    stride_lw_n,
+    stride_lw_r,
+    BLOCK_SIZE_M: tl.constexpr,
+    WIDTH: tl.constexpr,
+    RANK: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    GATE: tl.constexpr,
+    N_COLS: tl.constexpr,
+    SIMULATE_UNFUSED: tl.constexpr,
+    INTERMEDIATE_DTYPE: tl.constexpr,
+):
+    """SVDQuant's BF16 correction, after dequantization/bias and before GLU/requant."""
+    if LoraInput is not None:
+        cols = pid_n * WIDTH + tl.arange(0, WIDTH)
+        col_mask = cols < (2 * N_COLS if GATE else N_COLS)
+        rank = tl.arange(0, triton.next_power_of_2(RANK))
+        w = tl.load(
+            LoraWeight + cols[:, None] * stride_lw_n + rank[None, :] * stride_lw_r,
+            mask=col_mask[:, None] & (rank[None, :] < RANK),
+            other=0,
+        )
+        if SPLIT_K > 1:
+            # Decode has one row: finish the split reduction here, without a launch.
+            splits = tl.arange(0, triton.next_power_of_2(SPLIT_K))
+            parts = tl.load(
+                LoraInput + splits[:, None] * RANK + rank[None, :],
+                mask=(splits[:, None] < SPLIT_K) & (rank[None, :] < RANK),
+                other=0,
+            )
+            x = tl.sum(parts, 0).to(LoraWeight.dtype.element_ty)
+            correction = tl.sum(w.to(tl.float32) * x.to(tl.float32)[None, :], 1)[None, :]
+        else:
+            x = tl.load(
+                LoraInput + out_row[:, None] * stride_li_m + rank[None, :] * stride_li_r,
+                mask=row_mask[:, None] & (rank[None, :] < RANK),
+                other=0,
+            )
+            if BLOCK_SIZE_M < 16:
+                correction = tl.sum(x.to(tl.float32)[:, None, :] * w.to(tl.float32)[None, :, :], 2)
+            else:
+                correction = tl.dot(x, tl.trans(w))
+        if SIMULATE_UNFUSED:
+            # ModelOpt materializes both linear outputs before their BF16 addition.
+            acc = acc.to(INTERMEDIATE_DTYPE).to(tl.float32)
+            correction = correction.to(INTERMEDIATE_DTYPE).to(tl.float32)
+        acc = acc + correction
+        if SIMULATE_UNFUSED:
+            acc = acc.to(INTERMEDIATE_DTYPE).to(tl.float32)
+    return acc
+
+
+@triton.jit
 def gemm_epilogue(
     C,
     # row-major requant-scale pointer; under SWIZZLED_OUT the swizzled buffer itself (BM < 128 tiles scatter into
@@ -659,6 +720,14 @@ def gemm_epilogue(
     Bias=None,  # (E, N_out) per-expert output bias, N_out = 2N under GATE; row is `global_row`
     stride_bias_e=0,
     stride_bias_n=0,
+    LoraInput=None,
+    LoraWeight=None,
+    stride_li_m=0,
+    stride_li_r=0,
+    stride_lw_n=0,
+    stride_lw_r=0,
+    LORA_RANK: tl.constexpr = 0,
+    LORA_SPLIT_K: tl.constexpr = 1,
 ):
     """Unified output epilogue for grouped (a real scatter tile) and batched (fake-batch decode:
     one token replicated across the BM lanes) GEMMs. Plain: cast + store the accumulator. ``GATE``:
@@ -696,6 +765,26 @@ def gemm_epilogue(
             pid_n,
             2 * BLOCK_SIZE_N,
             2 * N_COLS if N_COLS > 0 else 0,
+        )
+        flat = add_low_rank(
+            flat,
+            LoraInput,
+            LoraWeight,
+            out_row,
+            row_mask,
+            pid_n,
+            stride_li_m,
+            stride_li_r,
+            stride_lw_n,
+            stride_lw_r,
+            BLOCK_SIZE_M,
+            2 * BLOCK_SIZE_N,
+            LORA_RANK,
+            LORA_SPLIT_K,
+            True,
+            N_COLS,
+            SIMULATE_UNFUSED,
+            INTERMEDIATE_DTYPE,
         )
         # SAVE_PREACT: the GLU backward needs Z, the 2*BN-wide pre-activation. Interleaved, that
         # tile IS an ungated output tile at doubled width (pid_n * 2BN == 2 * pid_n * BN), so the
@@ -813,6 +902,26 @@ def gemm_epilogue(
             pid_n,
             BLOCK_SIZE_N,
             N_COLS,
+        )
+        acc = add_low_rank(
+            acc,
+            LoraInput,
+            LoraWeight,
+            out_row,
+            row_mask,
+            pid_n,
+            stride_li_m,
+            stride_li_r,
+            stride_lw_n,
+            stride_lw_r,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_N,
+            LORA_RANK,
+            LORA_SPLIT_K,
+            False,
+            N_COLS,
+            SIMULATE_UNFUSED,
+            INTERMEDIATE_DTYPE,
         )
         _store_out(
             C, acc, out_row, pid_n, row_mask, stride_c_m, stride_c_n, BLOCK_SIZE_M, BLOCK_SIZE_N, FAKE_BATCH, N_COLS

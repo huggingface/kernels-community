@@ -71,10 +71,11 @@ from .formats import (
     validate_dense_2d_operands,
     weight_format,
     validate_int_operands,
+    validate_svdquant_operands,
     INT_WEIGHT_DTYPES,
 )
 from .autotune.timing import gemm_cold_banks
-from .scheduling import specialize_tile_loop
+from .scheduling import single_buffered_acc, specialize_tile_loop
 from .swizzle import swizzle_mx_scales, swizzled_scale_descriptor
 from .quant import (
     MX_ACT_QUANT,
@@ -87,6 +88,7 @@ from .quant import (
     tensor_wide_act_operands,
     prepare_fp8_mx_inputs,
     permute_act_cols,
+    svdquant_act_quant,
 )
 from .loading.scales import (
     apply_row_scale,
@@ -1086,10 +1088,12 @@ def split_k_workspace(device: torch.device, partials_numel: int, counters_numel:
         "GATE",
         "OUTPUT_FORMAT",
         "SWIZZLED_OUT",
+        "LORA_RANK",
+        "LORA_SPLIT_K",
     ],
     n_trials=100,
     cold_banks=gemm_cold_banks,
-    path_anchor_axes=(*PATH_ANCHOR_AXES, "SPLIT_K"),
+    path_anchor_axes=(*PATH_ANCHOR_AXES, "SPLIT_K", "PERSISTENT"),
     # 2D outputs are fully written (no sentinel/padding contract), so the numerics veto is safe
     finite_check_args=("C", "Cs"),
     # BK-within-K veto (the loop loads are unmasked) + the sm_10x dot_scaled shape guards
@@ -1105,7 +1109,7 @@ def split_k_workspace(device: torch.device, partials_numel: int, counters_numel:
             mx_auxiliary_pruner(),
             mx_2d_swap_scope_pruner(),
             mx_2d_dot_scope_pruner(),
-            # a BM=1 GEVM reads the weight once per row: 26-74x off the best tile at M=64 (NVFP4 linear)
+            # a BM=1 GEVM reads the weight once per row: 26-74x off the best tile at M=64 (SVDQuant, NVFP4 linear)
             scalar_max_m_pruner("M", max_m=16),
             exact_memory_pruner(mx_dynamic_2d_smem, fallback=smem_pruner()),
             descriptor_support_pruner(),
@@ -1125,12 +1129,15 @@ def mx_dynamic_matmul_kernel(
     # BM<128 gather) or (M, K // 32) UE8M0 affine
     As,
     ASDescriptor,  # host TMA descriptor over the SWIZZLE_32_4_4 A scales (BM=128 bulk load); read iff SWIZZLED_SCALES
+    # (M, rank) SVDQuant BF16 down projection, or (LORA_SPLIT_K, M, rank) FP32 partials; None without SVDQuant
+    LoraInput,
     B,  # (N, K) E4M3 (MXFP8) or (N, K // 2) packed E2M1 (MXFP4) weights
     BDescriptor,  # host TMA descriptor over B (N, K_bytes), box (BN, BK_bytes); read iff B_MEMORY_MODE != "pointer"
     # weight scales: SWIZZLE_32_4_4 (swizzled arm — bulk via BSDescriptor at BN=128, or this pointer for the
     # BN<128 gather) or (N, K // SCALE_GROUP_K) affine
     Bs,
     BSDescriptor,  # host TMA descriptor over the SWIZZLE_32_4_4 B scales (BN=128 bulk load); read iff SWIZZLED_SCALES
+    LoraWeight,  # (N_out, rank) BF16 SVDQuant up projection; read iff LoraInput is not None
     Partials,  # (SPLIT_K_MAX, tiles, 1, n_width) fp32 split-K partial sums; read iff SPLIT_K > 1
     TileCounters,  # (tiles,) int32 split-K arrival counters, zero between launches; read iff SPLIT_K > 1
     C,  # (M, N) output (the GLU intermediate under GATE)
@@ -1156,10 +1163,14 @@ def mx_dynamic_matmul_kernel(
     stride_as_k,  # activation-scale group-axis stride, in GROUPS (see the affine advance below):
     # 1 for the row-major (M, K // SCALE_GROUP_K) grid, a real stride under a transposed view.
     # Dead on the swizzled arm, which re-derives its block offsets instead of walking pointers.
+    stride_li_m,  # LoraInput strides (dead without SVDQuant)
+    stride_li_r,
     stride_b_k,
     stride_b_n,
     stride_bs_k,
     stride_bs_n,
+    stride_lw_n,  # LoraWeight strides (dead without SVDQuant)
+    stride_lw_r,
     stride_c_m,
     stride_c_n,
     stride_cs_m,  # requant output-scale strides (dead unless OUTPUT_FORMAT)
@@ -1181,6 +1192,9 @@ def mx_dynamic_matmul_kernel(
     SWAP_AB: tl.constexpr = False,  # swapped decode orientation (BM=1); scoped by mx_2d_swap_scope_pruner
     SWIZZLED_SCALES: tl.constexpr = False,  # scales pre-swizzled (5D weight + matching acts); else affine/inline
     WARP_SPEC: tl.constexpr = False,  # tuner axis; +4% at prefill (guard: num_warps%4, BM>=64)
+    # tuner axis: warp-specialize the K loop, or the persistent tile loop ("tile_loop"/"flattened")
+    PIPELINE: tl.constexpr = "k_loop",
+    PERSISTENT: tl.constexpr = False,  # one program per SM looping over output tiles (persistent native tiles)
     GROUP_SIZE_M: tl.constexpr = None,
     SPLIT_K: tl.constexpr = 1,  # single-token decode: K split across SPLIT_K programs (grid axis 2), reduced in-kernel
     # Dense gate|up fusion: B is the (2N, K) gate|up stack, C the [M, N] GLU output. Every arm
@@ -1193,6 +1207,8 @@ def mx_dynamic_matmul_kernel(
     SWIZZLED_OUT: tl.constexpr = False,  # requant emits Cs in SWIZZLE_32_4_4 (CSDescriptor); single source: wrapper
     SIMULATE_UNFUSED: tl.constexpr = False,
     INTERMEDIATE_DTYPE: tl.constexpr = tl.bfloat16,
+    LORA_RANK: tl.constexpr = 0,  # SVDQuant low-rank correction rank (0 without SVDQuant)
+    LORA_SPLIT_K: tl.constexpr = 1,  # FP32 LoraInput partials the epilogue sums (decode); 1 for a BF16 LoraInput
     PDL: tl.constexpr = False,
 ):
     """Unified MXFP4/MXFP8 (W4A8/W8A8; a ``uint8`` ``A`` is packed E2M1 — W4A4) GEMM.
@@ -1215,200 +1231,219 @@ def mx_dynamic_matmul_kernel(
     WEIGHT_VALUES_PER_BYTE: tl.constexpr = 2 if B.dtype.element_ty == tl.uint8 else 1
     n_width: tl.constexpr = 2 * BLOCK_SIZE_N if GATE else BLOCK_SIZE_N
     SCALE_COLS: tl.constexpr = BLOCK_SIZE_K // SCALE_GROUP_K
-    offs_ka = tl.arange(0, BLOCK_SIZE_K // ACT_VALUES_PER_BYTE)
-    offs_kb = tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE)
-    # packed-fp4 weights (WEIGHT_VALUES_PER_BYTE==2) route swizzle_offsets to full L2 grouping
-    pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
-        M,
-        N,
-        None,
-        BLOCK_SIZE_M,
-        BLOCK_SIZE_N,
-        BLOCK_SIZE_K,
-        WEIGHT_VALUES_PER_BYTE,
-        GATE=GATE,
-        GROUP_SIZE_M=GROUP_SIZE_M,
-    )
-    # Scales read affine off row/col offsets + bounds masks (the %-wrapped operand offsets would
-    # make the scale load a non-affine gather); the SWIZZLED arm reads them via the SA/BS
-    # descriptors in the loop instead, so its pointer tiles are dead (base scalars + null masks).
-    # (chosen here, not in the helper: Triton 3.6 cannot return None from a jit function)
-    if SWIZZLED_SCALES:
-        as_ptrs, bs_ptrs, as_mask, bs_mask = As, Bs, None, None
-    else:
-        as_ptrs, bs_ptrs, as_mask, bs_mask = mx_2d_scale_ptrs(
-            As,
-            Bs,
-            pid_m,
-            pid_n,
+    tile_start, tile_end, tile_step = output_tile_range(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, PERSISTENT)
+    for tile_id in tl.range(
+        tile_start,
+        tile_end,
+        tile_step,
+        flatten=PIPELINE == "flattened",
+        warp_specialize=specialize_tile_loop(PIPELINE, WARP_SPEC),
+        disallow_acc_multi_buffer=single_buffered_acc(PIPELINE, n_width),
+    ):
+        offs_ka = tl.arange(0, BLOCK_SIZE_K // ACT_VALUES_PER_BYTE)
+        offs_kb = tl.arange(0, BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE)
+        # packed-fp4 weights (WEIGHT_VALUES_PER_BYTE==2) route swizzle_offsets to full L2 grouping
+        pid_m, pid_n, offs_am, offs_bn, offs_k = swizzle_offsets(
             M,
             N,
-            stride_as_m,
-            stride_bs_n,
-            stride_bs_k,
+            tile_id,
             BLOCK_SIZE_M,
             BLOCK_SIZE_N,
-            SCALE_COLS,
-            GATE,
-        )
-    # Operand tiles: activation + the (GATE-stacked-aware) weight, both single leaf calls (the
-    # descriptor-vs-pointer and gate|up-stack branches fold inside the leaves). The swap arm
-    # loads both naturally — mx_compute reorients at the dot under SWAP_AB, flattening the token tile.
-    if SWAP_AB:
-        tl.static_assert(BLOCK_SIZE_M == 1, "the mx swap arm flattens the single-token tile")
-    a_ptrs = operand_tile_ptrs(A, offs_am, offs_ka, stride_a_m, stride_a_k, A_MEMORY_MODE, True)
-    b_ptrs = matmul_weight_ptrs(B, offs_bn, offs_kb, stride_b_n, stride_b_k, B_MEMORY_MODE, SWAP_AB)
-
-    split = tl.program_id(2) if SPLIT_K > 1 else 0
-    a_ptrs += split * (BLOCK_SIZE_K // ACT_VALUES_PER_BYTE) * stride_a_k
-    b_ptrs += split * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE) * stride_b_k
-    if not SWIZZLED_SCALES:
-        as_ptrs += split * (BLOCK_SIZE_K // SCALE_GROUP_K) * stride_as_k
-        bs_ptrs += split * (BLOCK_SIZE_K // SCALE_GROUP_K) * stride_bs_k
-    accumulator = acc_init(COMPUTE_MODE if SWAP_AB else "dot", BLOCK_SIZE_M, n_width, SWAP_AB)
-    for k in tl.range(split, tl.cdiv(K, BLOCK_SIZE_K), SPLIT_K, warp_specialize=WARP_SPEC):
-        a, a_s = load_act_mx(
-            a_ptrs,
-            as_ptrs,
-            AsGlobal,
-            0,
-            None,
-            as_mask,
-            ADescriptor,
-            pid_m * BLOCK_SIZE_M,
-            k * (BLOCK_SIZE_K // ACT_VALUES_PER_BYTE),
-            ASDescriptor,
-            As,
-            0,
-            0,
-            pid_m,
-            k,
-            M,
-            K,
-            A_MEMORY_MODE,
-            False,
-            False,
-            SWIZZLED_SCALES,
-            BLOCK_SIZE_M,
             BLOCK_SIZE_K,
-            SCALE_GROUP_K,
-            ACTIVATION_FORMAT,
-        )
-        b, b_s = load_weight_mx(
-            b_ptrs,
-            BDescriptor,
-            bs_ptrs,
-            bs_mask,
-            BSDescriptor,
-            Bs,
-            0,
-            pid_n * n_width,
-            k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
-            0,
-            0,
-            pid_n,
-            k,
-            N,
-            K,
-            0,
-            stride_bs_n,
-            stride_bs_k,
-            GATE,
-            False,
-            False,
-            B_MEMORY_MODE,
-            SWAP_AB,
-            SWIZZLED_SCALES,
-            BLOCK_SIZE_N,
-            BLOCK_SIZE_K,
-            SCALE_GROUP_K,
             WEIGHT_VALUES_PER_BYTE,
+            GATE=GATE,
+            GROUP_SIZE_M=GROUP_SIZE_M,
         )
-        accumulator = mx_compute(
-            accumulator,
-            a,
-            a_s,
-            b,
-            b_s,
-            COMPUTE_MODE,
-            n_width,
-            BLOCK_SIZE_K,
-            SCALE_GROUP_K,
-            SWAP_AB,
-        )
-        a_ptrs, as_ptrs, b_ptrs, bs_ptrs, _, _ = advance_ptrs(
-            a_ptrs,
-            as_ptrs,
-            b_ptrs,
-            bs_ptrs,
-            b_ptrs,
-            bs_ptrs,
-            SPLIT_K * (BLOCK_SIZE_K // ACT_VALUES_PER_BYTE) * stride_a_k,
-            SPLIT_K * (BLOCK_SIZE_K // SCALE_GROUP_K) * stride_as_k,
-            SPLIT_K * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE) * stride_b_k,
-            SPLIT_K * (BLOCK_SIZE_K // SCALE_GROUP_K) * stride_bs_k,
-            A_MEMORY_MODE,
-            B_MEMORY_MODE,
-            not SWIZZLED_SCALES,
-            (not SWIZZLED_SCALES) and not GATE,
-            False,
-        )
+        # Scales read affine off row/col offsets + bounds masks (the %-wrapped operand offsets would
+        # make the scale load a non-affine gather); the SWIZZLED arm reads them via the SA/BS
+        # descriptors in the loop instead, so its pointer tiles are dead (base scalars + null masks).
+        # (chosen here, not in the helper: Triton 3.6 cannot return None from a jit function)
+        if SWIZZLED_SCALES:
+            as_ptrs, bs_ptrs, as_mask, bs_mask = As, Bs, None, None
+        else:
+            as_ptrs, bs_ptrs, as_mask, bs_mask = mx_2d_scale_ptrs(
+                As,
+                Bs,
+                pid_m,
+                pid_n,
+                M,
+                N,
+                stride_as_m,
+                stride_bs_n,
+                stride_bs_k,
+                BLOCK_SIZE_M,
+                BLOCK_SIZE_N,
+                SCALE_COLS,
+                GATE,
+            )
+        # Operand tiles: activation + the (GATE-stacked-aware) weight, both single leaf calls (the
+        # descriptor-vs-pointer and gate|up-stack branches fold inside the leaves). The swap arm
+        # loads both naturally — mx_compute reorients at the dot under SWAP_AB, flattening the token tile.
+        if SWAP_AB:
+            tl.static_assert(BLOCK_SIZE_M == 1, "the mx swap arm flattens the single-token tile")
+        a_ptrs = operand_tile_ptrs(A, offs_am, offs_ka, stride_a_m, stride_a_k, A_MEMORY_MODE, True)
+        b_ptrs = matmul_weight_ptrs(B, offs_bn, offs_kb, stride_b_n, stride_b_k, B_MEMORY_MODE, SWAP_AB)
 
-    if PDL:
-        gdc_launch_dependents()
-    if SPLIT_K > 1:
-        # Decode's padded MMA rows are identical; reduce only the real row.
-        first = tl.gather(accumulator, tl.full((1, n_width), 0, tl.int32), 0)
-        accumulator, last = split_k_reduce(
-            first, Partials, TileCounters, tl.program_id(1), tl.num_programs(1), 1, n_width, SPLIT_K
-        )
-    else:
-        last = True
-    STORE_M: tl.constexpr = 1 if SPLIT_K > 1 else BLOCK_SIZE_M
-    if last:
-        # NVFP4 two-level: block e4m3 scales rode through dot_scaled; recover the combined per-tensor
-        # one epilogue for both arms: GATE splits+SwiGLUs (+ optional requant), plain casts+stores.
-        # affine output rows (swizzle's offs_am is %-wrapped — the store scatters to real rows);
-        # N_COLS masks the 2D-dense column tail.
-        out_row = pid_m * BLOCK_SIZE_M + tl.arange(0, STORE_M)
-        gemm_epilogue(
-            C,
-            Cs,
-            accumulator,
-            out_row,
-            pid_n,
-            pid_m,
-            out_row < M,
-            stride_c_m,
-            stride_c_n,
-            stride_cs_m,
-            stride_cs_n,
-            STORE_M,
-            BLOCK_SIZE_N,
-            GATE,
-            OUTPUT_FORMAT,
-            SCALE_GROUP_K,
-            ACT_FN,
-            SWIGLU_ALPHA,
-            SWIGLU_LIMIT,
-            SIMULATE_UNFUSED,
-            INTERMEDIATE_DTYPE,
-            COMPUTE_MODE=COMPUTE_MODE,
-            SWAP_AB=False if SPLIT_K > 1 else SWAP_AB,
-            N_COLS=N,
-            SWIZZLED_OUT=SWIZZLED_OUT,
-            CSDescriptor=CSDescriptor,
-            CsGlobal=CsGlobal,
-            stride_cs_global=stride_cs_global,
-            GlobalScale=AsBsGlobal,
-            stride_global_e=stride_bs_global,
-            GlobalScaleA=AsGlobal,
-            stride_global_a=stride_as_global,
-            global_row=0,
-            Bias=Bias,
-            stride_bias_e=stride_bias_e,
-            stride_bias_n=stride_bias_n,
-        )
+        split = tl.program_id(2) if SPLIT_K > 1 else 0
+        a_ptrs += split * (BLOCK_SIZE_K // ACT_VALUES_PER_BYTE) * stride_a_k
+        b_ptrs += split * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE) * stride_b_k
+        if not SWIZZLED_SCALES:
+            as_ptrs += split * (BLOCK_SIZE_K // SCALE_GROUP_K) * stride_as_k
+            bs_ptrs += split * (BLOCK_SIZE_K // SCALE_GROUP_K) * stride_bs_k
+        accumulator = acc_init(COMPUTE_MODE if SWAP_AB else "dot", BLOCK_SIZE_M, n_width, SWAP_AB)
+        for k in tl.range(split, tl.cdiv(K, BLOCK_SIZE_K), SPLIT_K, warp_specialize=WARP_SPEC and PIPELINE == "k_loop"):
+            a, a_s = load_act_mx(
+                a_ptrs,
+                as_ptrs,
+                AsGlobal,
+                0,
+                None,
+                as_mask,
+                ADescriptor,
+                pid_m * BLOCK_SIZE_M,
+                k * (BLOCK_SIZE_K // ACT_VALUES_PER_BYTE),
+                ASDescriptor,
+                As,
+                0,
+                0,
+                pid_m,
+                k,
+                M,
+                K,
+                A_MEMORY_MODE,
+                False,
+                False,
+                SWIZZLED_SCALES,
+                BLOCK_SIZE_M,
+                BLOCK_SIZE_K,
+                SCALE_GROUP_K,
+                ACTIVATION_FORMAT,
+            )
+            b, b_s = load_weight_mx(
+                b_ptrs,
+                BDescriptor,
+                bs_ptrs,
+                bs_mask,
+                BSDescriptor,
+                Bs,
+                0,
+                pid_n * n_width,
+                k * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE),
+                0,
+                0,
+                pid_n,
+                k,
+                N,
+                K,
+                0,
+                stride_bs_n,
+                stride_bs_k,
+                GATE,
+                False,
+                False,
+                B_MEMORY_MODE,
+                SWAP_AB,
+                SWIZZLED_SCALES,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                SCALE_GROUP_K,
+                WEIGHT_VALUES_PER_BYTE,
+            )
+            accumulator = mx_compute(
+                accumulator,
+                a,
+                a_s,
+                b,
+                b_s,
+                COMPUTE_MODE,
+                n_width,
+                BLOCK_SIZE_K,
+                SCALE_GROUP_K,
+                SWAP_AB,
+            )
+            a_ptrs, as_ptrs, b_ptrs, bs_ptrs, _, _ = advance_ptrs(
+                a_ptrs,
+                as_ptrs,
+                b_ptrs,
+                bs_ptrs,
+                b_ptrs,
+                bs_ptrs,
+                SPLIT_K * (BLOCK_SIZE_K // ACT_VALUES_PER_BYTE) * stride_a_k,
+                SPLIT_K * (BLOCK_SIZE_K // SCALE_GROUP_K) * stride_as_k,
+                SPLIT_K * (BLOCK_SIZE_K // WEIGHT_VALUES_PER_BYTE) * stride_b_k,
+                SPLIT_K * (BLOCK_SIZE_K // SCALE_GROUP_K) * stride_bs_k,
+                A_MEMORY_MODE,
+                B_MEMORY_MODE,
+                not SWIZZLED_SCALES,
+                (not SWIZZLED_SCALES) and not GATE,
+                False,
+            )
+
+        # a persistent program still has tiles ahead: releasing on its first would co-schedule the
+        # dependents against its remaining main loops, so it releases only at exit
+        if PDL and not PERSISTENT:
+            gdc_launch_dependents()
+        if SPLIT_K > 1:
+            # Decode's padded MMA rows are identical; reduce only the real row.
+            first = tl.gather(accumulator, tl.full((1, n_width), 0, tl.int32), 0)
+            accumulator, last = split_k_reduce(
+                first, Partials, TileCounters, tl.program_id(1), tl.num_programs(1), 1, n_width, SPLIT_K
+            )
+        else:
+            last = True
+        STORE_M: tl.constexpr = 1 if SPLIT_K > 1 else BLOCK_SIZE_M
+        if last:
+            # NVFP4 two-level: block e4m3 scales rode through dot_scaled; recover the combined per-tensor
+            # one epilogue for both arms: GATE splits+SwiGLUs (+ optional requant), plain casts+stores.
+            # affine output rows (swizzle's offs_am is %-wrapped — the store scatters to real rows);
+            # N_COLS masks the 2D-dense column tail.
+            out_row = pid_m * BLOCK_SIZE_M + tl.arange(0, STORE_M)
+            gemm_epilogue(
+                C,
+                Cs,
+                accumulator,
+                out_row,
+                pid_n,
+                pid_m,
+                out_row < M,
+                stride_c_m,
+                stride_c_n,
+                stride_cs_m,
+                stride_cs_n,
+                STORE_M,
+                BLOCK_SIZE_N,
+                GATE,
+                OUTPUT_FORMAT,
+                SCALE_GROUP_K,
+                ACT_FN,
+                SWIGLU_ALPHA,
+                SWIGLU_LIMIT,
+                SIMULATE_UNFUSED,
+                INTERMEDIATE_DTYPE,
+                COMPUTE_MODE=COMPUTE_MODE,
+                SWAP_AB=False if SPLIT_K > 1 else SWAP_AB,
+                N_COLS=N,
+                SWIZZLED_OUT=SWIZZLED_OUT,
+                CSDescriptor=CSDescriptor,
+                CsGlobal=CsGlobal,
+                stride_cs_global=stride_cs_global,
+                GlobalScale=AsBsGlobal,
+                stride_global_e=stride_bs_global,
+                GlobalScaleA=AsGlobal,
+                stride_global_a=stride_as_global,
+                global_row=0,
+                Bias=Bias,
+                stride_bias_e=stride_bias_e,
+                stride_bias_n=stride_bias_n,
+                LoraInput=LoraInput,
+                LoraWeight=LoraWeight,
+                stride_li_m=stride_li_m,
+                stride_li_r=stride_li_r,
+                stride_lw_n=stride_lw_n,
+                stride_lw_r=stride_lw_r,
+                LORA_RANK=LORA_RANK,
+                LORA_SPLIT_K=LORA_SPLIT_K,
+            )
 
 
 assert all(
@@ -2716,6 +2751,8 @@ def mx_dynamic_matmul(
     output_global_scale: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     a_pre_quant_scale: torch.Tensor | None = None,
+    svdquant_lora_a: torch.Tensor | None = None,
+    svdquant_lora_b: torch.Tensor | None = None,
 ) -> List[torch.Tensor]:
     """MX/NVFP4 matmul ``C = A @ B.T``; activations quantized offline or inline, as the path tuner timed it.
     ``activation_format`` sets the
@@ -2729,9 +2766,10 @@ def mx_dynamic_matmul(
         leading dims are flattened to (M, K) and restored on the output
     """
     assert B.ndim == 2 and Bs.ndim in (2, 5, 6)  # 5D = pre-swizzled; 6D = the gate|up artifact
-    if a_pre_quant_scale is not None and activation_format != "fp8":
+    if a_pre_quant_scale is not None and activation_format != "fp8" and svdquant_lora_a is None:
         assert As is None, "pre_quant_scale applies before activation quantization; pass raw inputs"
         A = permute_act_cols(A, None, a_pre_quant_scale)
+    lora_input = None
     if activation_format == "fp8":
         assert not quantize_output and a_global_scale is None, (
             "ordinary FP8 inputs use As=input_scale and no fused requant"
@@ -2784,7 +2822,7 @@ def mx_dynamic_matmul(
     # hangs on this op and saves INPUTS, so the registered dgrad serves a scaled_mm forward
     # unchanged. Measured 1.4-4.8x over the Triton kernel at every M (B200, 2026-08-27); a None
     # falls through to the Triton launch exactly as before.
-    if not gate and not quantize_output and bias is None and not simulate_unfused:
+    if not gate and not quantize_output and bias is None and not simulate_unfused and svdquant_lora_a is None:
         _smm = _torch_scaled_mm_2d(
             A,
             B,
@@ -2853,7 +2891,11 @@ def mx_dynamic_matmul(
     out_global_scale = normalize_global_scale(output_global_scale, 1)
     # As given ⇒ A is already quantized (the routed-op parity: a pre-quantized activation + its
     # scales); else quantize raw A (offline or inline, as the path tuner timed it).
-    if As is not None:
+    if svdquant_lora_a is not None:
+        a_vals, as_scales, lora_input = svdquant_act_quant(
+            A, svdquant_lora_a, a_pre_quant_scale, act_global_scale, swizzled_scales
+        )
+    elif As is not None:
         assert (As.dtype == torch.float8_e4m3fn) == (Bs.dtype == torch.float8_e4m3fn), (
             f"activation scales ({As.dtype}) must match the weight scale family ({Bs.dtype})"
         )
@@ -2931,6 +2973,9 @@ def mx_dynamic_matmul(
     bs_descriptor = swizzled_scale_descriptor(bs_u8) if swizzled_scales else b_descriptor
 
     def grid(META):
+        if META["PERSISTENT"]:
+            tiles = triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"])
+            return (min(tiles, persistent_program_count(A.device.index or 0)),)
         return (
             triton.cdiv(M, META["BLOCK_SIZE_M"]),
             triton.cdiv(N, META["BLOCK_SIZE_N"]),
@@ -2955,10 +3000,12 @@ def mx_dynamic_matmul(
             a_descriptor,
             as_u8,
             as_descriptor,
+            lora_input,
             b_u8,
             b_descriptor,
             bs_u8,
             bs_descriptor,
+            svdquant_lora_b,
             partials,
             counters,
             C,
@@ -2981,10 +3028,14 @@ def mx_dynamic_matmul(
             A_q.stride(1),
             as_u8.stride(0),  # As row stride (affine act-scale read; dead on the swizzled arm)
             as_u8.stride(-1),  # As group-axis stride (1 when row-major; see stride_as_k)
+            lora_input.stride(-2) if lora_input is not None else 0,
+            lora_input.stride(-1) if lora_input is not None else 0,
             b_u8.stride(1),
             b_u8.stride(0),
             bs_u8.stride(1),
             bs_u8.stride(0),
+            svdquant_lora_b.stride(0) if svdquant_lora_b is not None else 0,
+            svdquant_lora_b.stride(1) if svdquant_lora_b is not None else 0,
             C.stride(-2),
             C.stride(-1),
             stride_cs_m,
@@ -2995,6 +3046,8 @@ def mx_dynamic_matmul(
             global_scale_stride(input_global_scale),
             global_scale_stride(out_global_scale),
             SCALE_GROUP_K=scale_group,
+            LORA_RANK=svdquant_lora_a.shape[0] if svdquant_lora_a is not None else 0,
+            LORA_SPLIT_K=lora_input.shape[0] if lora_input is not None and lora_input.ndim == 3 else 1,
             ACTIVATION_FORMAT=activation_format,
             SWIZZLED_SCALES=swizzled_scales,
             SWIZZLED_OUT=swizzled_out,
@@ -3673,6 +3726,8 @@ def matmul_2d(
     b_zero: torch.Tensor | None = None,
     b_perm: torch.Tensor | None = None,
     a_pre_quant_scale: torch.Tensor | None = None,
+    svdquant_lora_a: torch.Tensor | None = None,
+    svdquant_lora_b: torch.Tensor | None = None,
 ) -> torch.Tensor | list[torch.Tensor]:
     """Dense (2D) quantized matmul dispatcher (W8A8 FP8, W4A8/W4A4 FP4) — the single-GEMM sibling of
     ``matmul_grouped``/``matmul_batched``, taking the same ``As``/``Bs`` scale spec,
@@ -3698,6 +3753,13 @@ def matmul_2d(
     ``[..., N]`` intermediate (``act_fn=None``: the raw ``[..., 2N]`` gate|up output instead);
     ``quantize_output=True`` (MX weights only) stores that intermediate in
     ``activation_format`` and returns ``(C, Cs)`` for the next op.
+
+    ``svdquant_lora_a`` (rank, K) and ``svdquant_lora_b`` (N_out, rank) add ModelOpt's
+    BF16 low-rank correction to dense NVFP4 W4A4. Both branches read the smoothed input before
+    quantization. The correction is fused before GLU/requant; gate/up factor rows use the same
+    interleaved order as B. ``simulate_unfused=True`` also matches ModelOpt's materialized
+    BF16 linear outputs and addition; otherwise the final sum stays FP32 until the output cast.
+    This recipe currently supports inference only.
 
     Routes by weight dtype + inferred block:
     - ``Bs`` None → full-precision.
@@ -3731,6 +3793,9 @@ def matmul_2d(
         activation_scale_ub,
     )
     assert act_fn is not None or not quantize_output, "the raw gate|up output (act_fn=None) is not requantized"
+    validate_svdquant_operands(
+        A, B, As, Bs, activation_format, output_dtype, svdquant_lora_a, svdquant_lora_b, a_pre_quant_scale
+    )
 
     def _unwrap(ret: list[torch.Tensor]) -> torch.Tensor | tuple[torch.Tensor, ...]:
         # tuple, matching the routed siblings — callers branch on isinstance(out, tuple)
@@ -3809,6 +3874,8 @@ def matmul_2d(
                 output_global_scale,
                 bias=bias,
                 a_pre_quant_scale=a_pre_quant_scale,
+                svdquant_lora_a=svdquant_lora_a,
+                svdquant_lora_b=svdquant_lora_b,
             )
         )
     if activation_format == "bf16":

@@ -19,6 +19,7 @@
 - ``fp4``: the E2M1 grid of MXFP4 and NVFP4
 - ``mx``: the block-scaled activation quant of every microscaling format, MXFP8 / MXFP4 entry points
 - ``nvfp4``: NVFP4 entry points
+- ``svdquant``: SVDQuant activations
 - ``permute``: act-order / AWQ activation passes
 - ``integer``: GPTQ / AWQ / ModelOpt integer repacks
 - ``gguf``: GGML ``Q4_0`` / ``Q8_0`` repacks
@@ -48,6 +49,7 @@ from .mx import (
     _launch_act_quant,
 )
 from .nvfp4 import nvfp4_act_quant, nvfp4_quantize_two_level
+from .svdquant import svdquant_act_quant
 from .permute import permute_act_cols, permute_routed_rows
 from .integer import (
     interleave_int_words,
@@ -103,6 +105,7 @@ __all__ = [
     "repack_modelopt_int4",
     "repack_modelopt_int8",
     "static_expert_act_operands",
+    "svdquant_act_quant",
     "swizzle_grouped_mx_scales",
     "tensor_wide_act_operands",
 ]
