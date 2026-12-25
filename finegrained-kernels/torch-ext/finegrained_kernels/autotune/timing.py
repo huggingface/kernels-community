@@ -12,14 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Timing shared by autotuning and benchmarks."""
+"""Timing shared by the tuners and the benchmarks: ``do_bench``, and the cold operand sets both tuners time over.
+
+A tuner times a candidate as a model step runs it: weights (and prefill activations) read from HBM, not from the L2
+that replaying one call leaves warm. Each builder returns operand sets that together read more than twice L2
+(``rotation_count``):
+
+- ``gemm_cold_banks``: a GEMM kernel's launch arguments, rerouted to other experts of its stack (``routed_banks``)
+  or with copies of its weight;
+- ``call_cold_banks``: a host function's arguments with copies of its large tensors (the path tuner).
+"""
 
 import torch
 from triton.tools.tensor_descriptor import TensorDescriptor
 from triton.testing import do_bench as _do_bench
 from triton.testing import do_bench_cudagraph as _do_bench_cudagraph
 
-from .descriptors import maybe_descriptor
+from ..descriptors import maybe_descriptor
 
 
 def do_bench(fn, quantiles=None, *, cudagraph=False, **kwargs):
@@ -147,3 +156,31 @@ def gemm_cold_banks(nargs):
         copies = _weight_copies(nargs, weight, -(-count // len(banks)) - 1)
     banks = [dict(bank, **copy) for copy in [{}, *copies] for bank in banks][:count]
     return banks, len(banks) == count
+
+
+def call_cold_banks(args, kwargs, min_bytes=1 << 20):
+    """The path tuner's operand sets: the call's arguments plus calls on fresh copies of its large tensors (weights,
+    and activations at prefill), within half the free memory. A call whose operands already exceed twice L2 (a MoE
+    weight stack) is timed as it is."""
+    tensors = {
+        id(t): t
+        for t in (*args, *kwargs.values())
+        if isinstance(t, torch.Tensor) and t.is_cuda and t.untyped_storage().nbytes() >= min_bytes
+    }
+    if not tensors:
+        return [(args, kwargs)]
+
+    nbytes = sum(t.untyped_storage().nbytes() for t in tensors.values())
+    # the call's tensors share one device; only its L2 size and free memory are read
+    device = next(iter(tensors.values())).device
+    count = min(rotation_count(nbytes, device), max(1, free_device_bytes(device) // 2 // nbytes + 1))
+
+    def bank():
+        copies = {key: t.clone() for key, t in tensors.items()}
+
+        def swap(v):
+            return copies.get(id(v), v) if isinstance(v, torch.Tensor) else v
+
+        return tuple(swap(a) for a in args), {k: swap(v) for k, v in kwargs.items()}
+
+    return [(args, kwargs)] + [bank() for _ in range(count - 1)]

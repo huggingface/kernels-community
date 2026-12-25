@@ -123,6 +123,12 @@ _SKIP_LAUNCHES = contextvars.ContextVar("finegrained_kernels_skip_launches", def
 _SKIP_LAUNCHES_MIRROR = False
 
 
+def launches_skipped() -> bool:
+    """Whether this call runs inside an opaque op's fake impl, where only output allocation counts
+    (see ``compile_time_only_triton_wrap``) — for the non-Triton launches an op makes."""
+    return _SKIP_LAUNCHES_MIRROR
+
+
 # torch 2.10 / 2.11 report is_compiling() False inside a triton_op that torch.compile traces (2.13 reports True; 2.12
 # unchecked), so there an active fake mode marks the trace instead; newer torch skips the check (~1.5us per eager
 # launch)
