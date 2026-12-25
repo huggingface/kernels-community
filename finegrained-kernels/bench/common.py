@@ -186,7 +186,7 @@ def _preswizzle_moe_scale(scale):
     return fgm.swizzle_mx_scales(scale)
 
 
-from utils import WEIGHTS, dq_nvfp4_two_level  # noqa: E402
+from utils import INT_BITS, WEIGHTS, dq_int, dq_nvfp4_two_level  # noqa: E402
 import transformers.utils.import_utils as _tf_import_utils  # noqa: E402
 
 # Bench-only: transformers 5.22 caps `kernels` below 0.18.0, which turns its hub-kernel arms (DeepGEMM, SonicMoE,
@@ -213,6 +213,14 @@ def _mark_static(*tensors):
             # call (~150us/GB DtoD, measured 95% of compiled decode) — mark static.
             # Captured views need their own mark; it is not inherited from their base.
             torch._dynamo.mark_static_address(t)
+
+
+def _integer_values(weight, bits):
+    """Internal interleaved words -> unsigned logical values, for offline backend packing."""
+    vpw = 32 // bits
+    shifts = bits * torch.arange(vpw, device=weight.device, dtype=torch.int32)
+    q = (weight.view(torch.int32)[..., None] >> shifts) & ((1 << bits) - 1)
+    return torch.stack((q[..., : vpw // 2], q[..., vpw // 2 :]), -1).flatten(-3)
 
 
 def _glu(gate, up, cfg):
@@ -308,9 +316,11 @@ def _trtllm_fp4_pad(t, rows, cols, gated):
     return torch.nn.functional.pad(t, (0, cols - t.shape[2], 0, rows - t.shape[1])).contiguous()
 
 
-def _dequant_weight(cfg, W, Ws, W_g=None):
+def _dequant_weight(cfg, W, Ws, W_g=None, Wz=None):
     """A checkpoint slab back to fp32 (expert-batched or 2D), for rivals that quantize it their
-    own way."""
+    own way. Integer rows carry their group and zero points, which the registry dequant drops."""
+    if cfg["weights"] in INT_BITS:
+        return dq_int(W, Ws, Wz, group=cfg["group"])
     g = W_g if W_g is not None else torch.ones(1, device=W.device)
     return WEIGHTS[cfg["weights"]]["dequant"](W, Ws, g)
 

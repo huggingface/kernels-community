@@ -6,8 +6,8 @@ tags:
 
 # finegrained-kernels
 
-Triton GEMM + MoE kernels for fine-grained quantization — block/tensor/row-wise FP8, MXFP8, MXFP4 and
-two-level NVFP4 weights, with fused gate|up GLU epilogues, fused intermediate requantization, and
+Triton GEMM + MoE kernels for fine-grained quantization — block/tensor/row-wise FP8, MXFP8, MXFP4,
+two-level NVFP4, and INT2/INT4/INT8 weights, with fused gate|up GLU epilogues, fused intermediate requantization, and
 expert routing — developed as part of the HuggingFace Transformers FP8 + MoE optimization effort.
 
 All tuning and validation is on NVIDIA Blackwell (SM100 / B200), whose tcgen05 scaled-MMA the MX
@@ -64,7 +64,7 @@ matmul_grouped(A, B, As, Bs, *, expert_start, gather_idx=None, scatter_idx=None,
   (see the format matrix below).
 - `activation_format` is the activations' quantization, in the same vocabulary as transformers'
   `FineGrainedConfig`: `None` (default) = the weights' own format, `"bf16"` = weight-only (W4A16 /
-  W8A16), or an explicit `"fp8"` / `"mxfp8"` / `"mxfp4"` / `"nvfp4"` (`"mxfp8"` on MXFP4 weights =
+  W8A16), or an explicit `"fp8"` / `"int8"` / `"mxfp8"` / `"mxfp4"` / `"nvfp4"` (`"mxfp8"` on MXFP4 weights =
   the W4A8 chain). The weight format is never named — it is read off `B`/`Bs`.
 - `gate=True, act_fn="silu", swiglu_alpha=..., swiglu_limit=...` fuses the gate|up GLU: `B` holds
   the interleaved `(2N, K)` gate|up rows (see the layout contract below) and the op returns the
@@ -98,15 +98,56 @@ matmul_grouped(A, B, As, Bs, *, expert_start, gather_idx=None, scatter_idx=None,
 | MXFP8 | `float8_e4m3fn` | UE8M0 `(N, K/32)` (raw `uint8` accepted) | — |
 | MXFP4 | packed E2M1 (`int8`, 2/byte) | UE8M0 `(N, K/32)` | — |
 | NVFP4 | packed E2M1 (`int8`, 2/byte) | E4M3 `(N, K/16)` | fp32 global(s) |
+| INT2 / INT4 / INT8 | interleaved `uint32` words (`32 / bits` values/word) | bf16 / fp16 / fp32 `(N, K/group)` | — |
 
-AWQ `pre_quant_scale` (NVFP4 AWQ on the MX/FP4 activation-quantized paths):
+Integer weights run weight-only on raw bf16/fp16 activations unless a ModelOpt recipe below quantizes the
+activations. Per checkpoint recipe:
 
-- Pass it as `a_pre_quant_scale`, or fuse it upstream. It multiplies the raw input columns, rounded in the
-  activation dtype.
+| Checkpoint recipe | Weight helper | `activation_format` | `As` | `b_global_scale` |
+| --- | --- | --- | --- | --- |
+| naturally packed integer words | `interleave_int_words` | raw (`None`) | — | — |
+| GPTQ v1 / v2, including act-order | `repack_gptq_int4` (also returns `b_perm` when K is reordered) | raw | — | — |
+| AWQ GEMM | `repack_awq_int4` | raw | — | — |
+| ModelOpt INT4 (signed, `uint8` `(N/2, K)`, two output channels per byte) | `repack_modelopt_int4` | raw | — | — |
+| ModelOpt INT8 (signed `int8` `(N, K)`, one scale per output channel) | `repack_modelopt_int8` | raw | — | — |
+| ModelOpt `W4A8_AWQ` (symmetric INT4, original group scales) | `repack_modelopt_int4` | `"fp8"` | `input_scale` | `weight_scale_2` |
+| ModelOpt INT8 SmoothQuant (symmetric per-channel INT8) | `repack_modelopt_int8` | `"int8"` | `input_scale` | — |
+| GGML `Q4_0` / `Q8_0` | `repack_ggml_int` | raw | — | — |
+
+Integer weights:
+
+- `b_zero` (optional) is shaped like `Bs`; the default zero point is `2 ** (bits - 1)`.
+- Dequantization rounds `(q - zero) * scale` in the scale dtype, then casts each weight to the activation
+  dtype before multiplication, including per-channel scales (`group=K`, one scale per output row).
+- Group widths and K tiles must divide one another; K must contain whole groups.
+- Natural `int32` checkpoint words are rejected, so the two word layouts cannot be confused.
+- The ModelOpt repacks also accept expert stacks and return `(weight, scale, None)`.
+- `repack_ggml_int(payload, "Q4_0" | "Q8_0")` reads canonical little-endian `uint8` GGML blocks
+  `(..., N, K/32, 18 | 34)` and returns FP32 group scales. Q8_0 is also a ModelOpt GGML recipe; Q4_0 follows
+  upstream GGML. A GGUF loader supplies the payload and its logical shape (no container parsing). IQ codebooks,
+  Q4_1 affine minima and Q5 formats are unsupported.
+- Fused integer MoE blocks require matching widths, group recipes and zero-point presence across gate/up and
+  down. Both projections may use per-channel scales despite their different K; scale dtypes and calibrated
+  values may differ between projections.
+
+AWQ `pre_quant_scale`:
+
+- Pass it as `a_pre_quant_scale` to an integer GEMM, or fuse it upstream. It multiplies the raw input columns
+  before any act-order permutation, rounded in the activation dtype.
 - Dense scales are contiguous `(K,)`; routed scales are shared `(K,)` / `(1, K)` or per expert `(E, K)`, on the
   activation's device and in its dtype.
 - MoE forwards accept `gate_up_proj_pre_quant_scale` and `down_proj_pre_quant_scale`, the down's optionally per
   expert. A fused gate/up stack uses one input transform for both halves, as after ModelOpt's resmoothing.
+- It also applies on the MX/FP4 activation-quantized paths, including NVFP4 AWQ.
+
+ModelOpt activation-quantized recipes:
+
+- `W4A8_AWQ` reconstructs the weight, rounds it to E4M3 against `weight_scale_2`, and restores both calibrated
+  factors before the FP32 bias/GLU.
+- INT8 SmoothQuant accumulates the dot in INT32, then applies the per-channel weight scales and the input scale
+  in FP32.
+- Both take raw activations and keep the intermediate unquantized between projections; the down's own
+  calibration and optional input transform apply before its quantization.
 
 ### Gate|up layout contract
 

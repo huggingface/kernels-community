@@ -45,6 +45,25 @@ from .shared import (
 )
 
 
+def int_2d_warp_spec_pruner():
+    """``early_config_prune`` for the integer 2D kernel: ``warp_specialize`` with a host-TMA activation and a pointer
+    weight (A descriptor, B pointer) fails ``TritonGPUOptimizePartitionWarps`` (``PassManager::run failed``).
+    Charted on B200 / Triton 3.8 over the kernel's own WS neighbourhood (4- and 8-bit, warps {4, 8, 16}, BM {64, 128},
+    BK {128, 256, 512}, BN {32, 64, 128}, stages {2, 4}, all four operand-mode pairs): every lowering failure is in
+    that pair, at warps 4 and 8 (68 of the 100 cells there that fit shared memory; warps 16 lowers), and none in the
+    other pairs. The pair is fenced whole: its cells that do lower never came within 1.6x of a crown in any recorded
+    tune (decode 5-10x off), so the exact boundary (tile bytes, width, warps) buys nothing. CUDA-only."""
+
+    def ok(c, args):
+        mixed = (
+            c.kwargs.get("A_MEMORY_MODE", "pointer") != "pointer"
+            and c.kwargs.get("B_MEMORY_MODE", "pointer") == "pointer"
+        )
+        return not (c.kwargs.get("WARP_SPEC") and mixed)
+
+    return config_filter(ok, when=lambda args: get_active_device_type() == "cuda")
+
+
 # ``GROUP_SIZE_M`` depths the dense tiles are tuned over: ``None`` is ``swizzle_offsets``'s 512KB rule. A fixed rule
 # cannot follow the shape (fresh 100-trial tunes, B200, bf16 M=8192: N=8192 K=29568 crowns 16 at 1.07x the rule,
 # N=16384 K=16384 crowns 16/32 at 1.04-1.08x), and depths below 16 never won a dense prefill shape.
@@ -440,6 +459,34 @@ def swap_max_m_pruner(m_arg: str, max_m: int):
         m = args[m_arg]
         bm = c.kwargs["BLOCK_SIZE_M"]
         return m <= max_m and m <= bm <= triton.next_power_of_2(max(2, m))
+
+    return config_filter(ok)
+
+
+def block_m_cap_pruner(m_arg: str, min_bm: int = 16):
+    """``early_config_prune`` dropping configs whose ``BLOCK_SIZE_M`` exceeds the launch's row count rounded up to a
+    power of two (floor ``min_bm``, the MMA atom): a dense GEMM with M below the tile has one M tile either way, so
+    the extra rows only pad the MMA and shrink the grid, and benching them dilutes a decode tune (int4 2D, B200:
+    the 4096x12288 M=16 tune crowned 28.2us against the 25.2us its BM=16 basin holds). Non-empty: ``min_bm`` stays."""
+
+    def ok(c, args):
+        bm = c.kwargs.get("BLOCK_SIZE_M")
+        return bm is None or bm <= max(min_bm, triton.next_power_of_2(args[m_arg]))
+
+    return config_filter(ok)
+
+
+def scalar_block_m_pruner(m_arg: str):
+    """``early_config_prune`` keeping only the ``scalar`` configs whose ``BLOCK_SIZE_M`` is the launch's row count
+    rounded up to a power of two: the reduce dequantizes each weight word once for its BM rows, so a smaller BM
+    re-dequantizes per program and a larger one reduces padding rows (int4 2D, B200, 4096x4096: M=2 BM 1/2/4 =
+    9.0/7.7/10.2us, M=4 14.2/11.2/9.9us), and the TPE missed the matched tile at the default budget. Non-empty:
+    the dot configs stay."""
+
+    def ok(c, args):
+        return c.kwargs.get("COMPUTE_MODE") != "scalar" or c.kwargs["BLOCK_SIZE_M"] == triton.next_power_of_2(
+            args[m_arg]
+        )
 
     return config_filter(ok)
 
