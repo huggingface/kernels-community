@@ -35,6 +35,27 @@ class LigerRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
+class LigerRMSNormZeroCentered(nn.Module):
+    weight: nn.Parameter
+    eps: float
+
+    can_torch_compile = True
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return LigerRMSNormFunction.apply(
+            hidden_states,
+            self.weight,
+            self.eps,
+            1.0,
+            "gemma",
+            False,
+            None,
+        )
+
+    def extra_repr(self):
+        return f"{tuple(self.weight.shape)}, eps={self.eps}"
+
+
 class LigerLinear(nn.Module):
     weight: nn.Parameter
     bias: nn.Parameter | None
@@ -332,6 +353,7 @@ class LigerForCausalLMLossLayer(nn.Module):
 
 __all__ = [
     "LigerRMSNorm",
+    "LigerRMSNormZeroCentered",
     "LigerLinear",
     "LigerSwiGLUMLP",
     "LigerGEGLUMLP",
