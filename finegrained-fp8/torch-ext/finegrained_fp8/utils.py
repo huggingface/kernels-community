@@ -593,7 +593,8 @@ def fp8_act_quant_inline(a_raw):
     → cast values to FP8. Returns ``(a_fp8, a_s)`` with shapes ``(M, K)`` and
     ``(M,)``.
     """
-    a_s = tl.max(tl.abs(a_raw), axis=1) / 448.0
+    # Not `/ 448.0`, which ROCm rounds differently from PyTorch (#1439)
+    a_s = tl.max(tl.abs(a_raw), axis=1) * (1.0 / 448.0)
     a_fp8 = (a_raw / tl.maximum(a_s[:, None], 1e-12)).to(tl.float8e4nv)
     return a_fp8, a_s
 
@@ -948,7 +949,8 @@ def _fp8_act_quant_kernel(
     mask = cols < BLOCK_SIZE
     offs = pid * BLOCK_SIZE + cols
     x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    s = tl.max(tl.abs(x)) / 448.0  # float8_e4m3fn max
+    # Not `/ 448.0`, which ROCm rounds differently from PyTorch (#1439)
+    s = tl.max(tl.abs(x)) * (1.0 / 448.0)  # float8_e4m3fn max
     y = (x / tl.maximum(s, 1e-12)).to(y_ptr.dtype.element_ty)
     tl.store(y_ptr + offs, y, mask=mask)
     tl.store(s_ptr + pid, s)
