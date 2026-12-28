@@ -40,7 +40,8 @@ class chunk_kimi_delta_attention(nn.Module):
         **kwargs,
     ):
         # Keep internal consistency between transformers and fla to allow both
-        cu_seqlens = kwargs.pop("cu_seq_lens_q", kwargs.pop("cu_seqlens", None))
+        cu_seq_lens_q = kwargs.pop("cu_seq_lens_q", None)
+        cu_seqlens = kwargs.pop("cu_seqlens", cu_seq_lens_q)
 
         return chunk_kda(
             query,
@@ -64,7 +65,8 @@ class recurrent_kimi_delta_attention(nn.Module):
         self, query, key, value, g, beta, initial_state, output_final_state, use_qk_l2norm_in_kernel=False, **kwargs,
     ):
         # Keep internal consistency between transformers and fla to allow both
-        cu_seqlens = kwargs.pop("cu_seq_lens_q", kwargs.pop("cu_seqlens", None))
+        cu_seq_lens_q = kwargs.pop("cu_seq_lens_q", None)
+        cu_seqlens = kwargs.pop("cu_seqlens", cu_seq_lens_q)
 
         return fused_recurrent_kda(
             query,
@@ -97,7 +99,8 @@ class chunk_gated_delta_rule(nn.Module):
         **kwargs,
     ):
         # Keep internal consistency between transformers and fla to allow both
-        cu_seqlens = kwargs.pop("cu_seq_lens_q", kwargs.pop("cu_seqlens", None))
+        cu_seq_lens_q = kwargs.pop("cu_seq_lens_q", None)
+        cu_seqlens = kwargs.pop("cu_seqlens", cu_seq_lens_q)
 
         return chunk_gdn(
             query,
@@ -121,7 +124,8 @@ class recurrent_gated_delta_rule(nn.Module):
         self, query, key, value, g, beta, initial_state, output_final_state, use_qk_l2norm_in_kernel=False, **kwargs,
     ):
         # Keep internal consistency between transformers and fla to allow both
-        cu_seqlens = kwargs.pop("cu_seq_lens_q", kwargs.pop("cu_seqlens", None))
+        cu_seq_lens_q = kwargs.pop("cu_seq_lens_q", None)
+        cu_seqlens = kwargs.pop("cu_seqlens", cu_seq_lens_q)
 
         return fused_recurrent_gdn(
             query,

@@ -296,3 +296,38 @@ def test_lin_attention_compiled_outputs_and_gradients_match_eager(
     ):
         assert expected.abs().max() > 0, f"No gradient signal for {label}"
         _check(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(name, marks=pytest.mark.kernels_ci if name == "recurrent_gated_delta_rule" else ())
+        for name in LIN_ATTENTION
+    ],
+)
+def test_lin_attention_explicit_cu_seqlens_wins_over_cu_seq_lens_q(fla, device, name):
+    lengths = (32, 32) if name.startswith("chunk_") else (2, 3)
+    module = getattr(fla.layers, name)().eval()
+    inputs, initial_state, kwargs = _lin_attention_case(name, device, "packed", 1, 2, 32, lengths)
+    cu_seqlens = kwargs.pop("cu_seq_lens_q")
+    other_cu_seq_lens_q = torch.tensor((0, 1, sum(lengths)), device=device, dtype=torch.int32)
+
+    with torch.inference_mode():
+        expected = module(
+            *inputs,
+            initial_state=initial_state,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            **kwargs,
+        )
+        actual = module(
+            *inputs,
+            initial_state=initial_state,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            cu_seq_lens_q=other_cu_seq_lens_q,
+            **kwargs,
+        )
+
+    for a, b in zip(actual, expected, strict=True):
+        _check(a, b)
