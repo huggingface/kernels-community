@@ -1,0 +1,25 @@
+[general]
+name = "fla-metal"
+version = 1
+edition = 6
+license = "MIT"
+backends = ["metal"]
+
+[general.hub]
+repo-id = "kernels-community/fla-metal"
+
+[torch]
+src = ["torch-ext/torch_binding.cpp", "torch-ext/torch_binding.h"]
+
+[kernel.fla_metal]
+language = "cpp-metal"
+depends = ["torch"]
+include = ["fla_metal", "torch-ext"]
+src = [
+    "fla_metal/common.h",
+    "fla_metal/fla_metal.cpp",
+    "fla_metal/dispatch.mm",
+    "fla_metal/recurrent.metal",
+    "fla_metal/chunk.metal",
+    "fla_metal/rms_norm_gate.metal",
+]
