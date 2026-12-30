@@ -40,6 +40,13 @@ unpacking the mask or storing a score matrix. Boolean masks use the same prepara
 when the attention replacement is used without the encoder replacement. Other attention
 implementations keep their original mask preparation and forward.
 
+If the model passes its mesh nodes' positions (`mesh_spatial_features`), nodes are attended in
+Hilbert-curve order inside each block, following
+[Faster-WeatherNext](https://github.com/Raymondlol/Faster-WeatherNext), which applies the curve to
+the whole mesh. No node changes block, so the mask stays banded. On the released geometries this
+needs 2.08x fewer 64 x 32 tiles at 0.25 degrees (233,749 to 112,304) and 1.86x fewer at 1 degree
+(20,035 to 10,777). Each attention layer restores the model's node order in its output.
+
 The fused Triton API is forward only. The model-facing layer uses the differentiable
 fallback when gradients are required.
 
