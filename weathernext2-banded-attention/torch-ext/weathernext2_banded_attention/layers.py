@@ -114,19 +114,28 @@ def _blockwise_attention(query, key, value, mask, scaling):
     )
 
 
+def _reorder_nodes(hidden_states: torch.Tensor, order: torch.Tensor | None) -> torch.Tensor:
+    """Permute the mesh nodes of `[batch, blocks, block, hidden]` states."""
+    if order is None:
+        return hidden_states
+    return hidden_states.flatten(1, 2).index_select(1, order).view_as(hidden_states)
+
+
 class WeatherNext2MeshEncoder(nn.Module):
     """Prepare one packed geometry mask per forward, shared by all transformer layers."""
 
     can_torch_compile = True
 
     def forward(self, hidden_states, attention_mask, conditioning, **kwargs):
+        # Optional, so that models which do not pass node positions keep their original node order.
+        spatial_features = kwargs.pop("mesh_spatial_features", None)
         kernel_path = not self.training and not torch.is_grad_enabled() and not hidden_states.is_cpu
         if isinstance(attention_mask, torch.Tensor) and kernel_path and self.config._attn_implementation == "sdpa":
             num_nodes = hidden_states.shape[1]
             block_size = min(self.config.attention_bandwidth, num_nodes)
             num_blocks = (num_nodes + block_size - 1) // block_size
             if attention_mask.shape == (num_blocks, 1, block_size, 3 * block_size):
-                attention_mask = _prepare_mask(attention_mask[:, 0])
+                attention_mask = _prepare_mask(attention_mask[:, 0], spatial_features)
 
         return type(self).forward(self, hidden_states, attention_mask, conditioning, **kwargs)
 
@@ -139,6 +148,9 @@ class WeatherNext2Attention(nn.Module):
             return type(self).forward(self, hidden_states, attention_mask, **kwargs)
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
+        # Reordering here rather than around the encoder keeps every layer's hidden states in model order.
+        if isinstance(attention_mask, PreparedMask):
+            hidden_states = _reorder_nodes(hidden_states, attention_mask.order)
 
         # [batch, blocks, block, hidden] -> [batch, blocks, heads, block, head_dim]
         query = self.q_proj(hidden_states).view(hidden_shape).transpose(2, 3)
@@ -154,4 +166,7 @@ class WeatherNext2Attention(nn.Module):
             attn_output = _reference_attention(query, key, value, mask, self.scaling)
 
         attn_output = attn_output.to(hidden_states.dtype).transpose(2, 3).reshape(*input_shape, -1).contiguous()
-        return self.o_proj(attn_output), None
+        attn_output = self.o_proj(attn_output)
+        if isinstance(attention_mask, PreparedMask):
+            attn_output = _reorder_nodes(attn_output, attention_mask.inverse_order)
+        return attn_output, None

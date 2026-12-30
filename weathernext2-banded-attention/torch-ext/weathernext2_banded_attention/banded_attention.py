@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .ordering import block_order, reorder_mask
 from .utils import device_context
 
 
@@ -34,6 +35,9 @@ class PreparedMask(NamedTuple):
     tiles: torch.Tensor
     offsets: torch.Tensor
     shape: tuple[int, int, int]
+    # Flat indices into `[num_blocks * block_size]` nodes when the mask was reordered, else None.
+    order: torch.Tensor | None = None
+    inverse_order: torch.Tensor | None = None
 
 
 @triton.jit
@@ -227,8 +231,18 @@ def _banded_attention_kernel(
     )
 
 
-def _prepare_mask(mask):
+def _prepare_mask(mask, spatial_features=None):
+    """Pack the mask's active tiles, reordering nodes inside each block if their positions are given.
+
+    Attention inputs must then follow `order`, and its output be restored with `inverse_order`.
+    """
     blocks, block_size, _ = mask.shape
+    order = inverse_order = None
+    if spatial_features is not None:
+        local_order = block_order(spatial_features, blocks, block_size)
+        mask = reorder_mask(mask, local_order)
+        order = (local_order + block_size * torch.arange(blocks, device=mask.device)[:, None]).flatten()
+        inverse_order = order.argsort()
     query_tiles, key_tiles = triton.cdiv(block_size, 64), triton.cdiv(block_size, 32)
     counts = torch.empty((blocks, query_tiles, 3), dtype=torch.int32, device=mask.device)
     tiles = torch.empty((*counts.shape, key_tiles), dtype=torch.int32, device=mask.device)
@@ -252,7 +266,7 @@ def _prepare_mask(mask):
             BLOCK_N=32,
             num_warps=4,
         )
-    return PreparedMask(packed, compact_tiles, offsets, tuple(mask.shape))
+    return PreparedMask(packed, compact_tiles, offsets, tuple(mask.shape), order, inverse_order)
 
 
 def banded_attention(
