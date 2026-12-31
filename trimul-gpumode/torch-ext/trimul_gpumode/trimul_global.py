@@ -1,11 +1,11 @@
 # from utils import make_match_reference, DisableCuDNNTF32
 from .task import input_t, output_t
+from .trimul_mi300 import kernel_mi300
 
 import torch
 from torch import nn, einsum
 import math
 import os
-import requests
 
 import triton
 import triton.language as tl
@@ -167,75 +167,8 @@ def two_mm_kernel_configs_wrapper():
             }
             return configs.get((B, seq_len, dim), (64, 64, 32, 2, 8))  # default fallback
 
-        def two_mm_kernel_configs():
-            # This function is kept for compatibility but will be overridden for H100
-            return [
-                triton.Config({'BLOCK_M': 128, 'BLOCK_N': 64, 'BLOCK_K': 128, 'GROUP_SIZE_M': 8}, num_stages=2, num_warps=8),
-                triton.Config({'BLOCK_M': 128, 'BLOCK_N': 64, 'BLOCK_K': 64, 'GROUP_SIZE_M': 8}, num_stages=3, num_warps=8),
-                triton.Config({'BLOCK_M': 128, 'BLOCK_N': 64, 'BLOCK_K': 64, 'GROUP_SIZE_M': 8}, num_stages=2, num_warps=8),
-            ]
-        
-    elif torch.cuda.get_device_capability()[0] == 10 and False:
-        def get_optimal_two_mm_config(B, seq_len, dim):
-            configs = {
-                (1, 128, 128): (64, 128, 64, 2, 8),
-                (1, 128, 256): (128, 64, 128, 2, 8),
-                (1, 128, 384): (128, 64, 128, 2, 8),
-                (1, 128, 512): (128, 64, 128, 2, 8),
-                (1, 128, 768): (128, 64, 64, 3, 8),
-                (1, 128, 1024): (128, 64, 64, 3, 8),
-                (1, 256, 128): (128, 64, 128, 2, 8),
-                (1, 256, 256): (128, 64, 128, 2, 8),
-                (1, 256, 384): (128, 64, 128, 2, 8),
-                (1, 256, 512): (128, 64, 64, 3, 8),
-                (1, 256, 768): (128, 64, 64, 3, 8),
-                (1, 256, 1024): (128, 64, 64, 3, 8),
-                (1, 512, 128): (128, 64, 128, 2, 8),
-                (1, 512, 256): (128, 64, 128, 2, 8),
-                (1, 512, 384): (128, 64, 128, 2, 8),
-                (1, 512, 512): (128, 64, 128, 2, 8),
-                (1, 512, 768): (128, 64, 64, 3, 8),
-                (1, 512, 1024): (128, 64, 64, 3, 8),
-                (1, 1024, 128): (128, 64, 128, 2, 8),
-                (1, 1024, 256): (128, 64, 128, 2, 8),
-                (1, 1024, 384): (128, 64, 128, 2, 8),
-                (1, 1024, 512): (128, 64, 128, 2, 8),
-                (1, 1024, 768): (128, 64, 64, 3, 8),
-                (1, 1024, 1024): (128, 64, 64, 3, 8),
-                (2, 128, 128): (128, 64, 128, 2, 8),
-                (2, 128, 256): (128, 64, 128, 2, 8),
-                (2, 128, 384): (128, 64, 128, 2, 8),
-                (2, 128, 512): (128, 64, 64, 3, 8),
-                (2, 128, 768): (128, 64, 64, 3, 8),
-                (2, 128, 1024): (128, 64, 64, 3, 8),
-                (2, 256, 128): (128, 64, 128, 2, 8),
-                (2, 256, 256): (128, 64, 128, 2, 8),
-                (2, 256, 384): (128, 64, 128, 2, 8),
-                (2, 256, 512): (128, 64, 64, 3, 8),
-                (2, 256, 768): (128, 64, 64, 3, 8),
-                (2, 256, 1024): (128, 64, 64, 3, 8),
-                (2, 512, 128): (128, 64, 128, 2, 8),
-                (2, 512, 256): (128, 64, 128, 2, 8),
-                (2, 512, 384): (128, 64, 128, 2, 8),
-                (2, 512, 512): (128, 64, 128, 2, 8),
-                (2, 512, 768): (128, 64, 64, 3, 8),
-                (2, 512, 1024): (128, 64, 64, 3, 8),
-                (2, 1024, 128): (128, 64, 128, 2, 8),
-                (2, 1024, 256): (128, 64, 128, 2, 8),
-                (2, 1024, 384): (128, 64, 128, 2, 8),
-                (2, 1024, 512): (128, 64, 128, 2, 8),
-                (2, 1024, 768): (128, 64, 64, 3, 8),
-                (2, 1024, 1024): (128, 64, 64, 3, 8),
-            }
-            return configs.get((B, seq_len, dim), (64, 64, 32, 2, 8))  # default fallback
+        return get_optimal_two_mm_config_h100
 
-        def two_mm_kernel_configs():
-            # This function is kept for compatibility but will be overridden
-            return [
-                triton.Config({'BLOCK_M': 64, 'BLOCK_N': 128, 'BLOCK_K': 64, 'GROUP_SIZE_M': 8}, num_stages=2, num_warps=8),
-                triton.Config({'BLOCK_M': 128, 'BLOCK_N': 64, 'BLOCK_K': 128, 'GROUP_SIZE_M': 8}, num_stages=2, num_warps=8),
-                triton.Config({'BLOCK_M': 128, 'BLOCK_N': 64, 'BLOCK_K': 64, 'GROUP_SIZE_M': 8}, num_stages=3, num_warps=8),
-            ]
     elif torch.cuda.get_device_capability()[0] == 8:
         # A100
         def two_mm_kernel_configs():
@@ -410,37 +343,37 @@ def two_mm_kernel_wrapper():
             num_tiles = num_pid_m * num_pid_n
 
             # Create on-device TMA descriptors
-            a_desc = tl._experimental_make_tensor_descriptor(
+            a_desc = tl.make_tensor_descriptor(
                 a_ptr,
                 shape=[M, K],
                 strides=[stride_a2, stride_a3],
                 block_shape=[BLOCK_M, BLOCK_K],
             )
-            b1_desc = tl._experimental_make_tensor_descriptor(
+            b1_desc = tl.make_tensor_descriptor(
                 b1_ptr,
                 shape=[N, K],
                 strides=[stride_bn, stride_bk],
                 block_shape=[BLOCK_N, BLOCK_K],
             )
-            b2_desc = tl._experimental_make_tensor_descriptor(
+            b2_desc = tl.make_tensor_descriptor(
                 b2_ptr,
                 shape=[N, K],
                 strides=[stride_bn, stride_bk],
                 block_shape=[BLOCK_N, BLOCK_K],
             )
-            b3_desc = tl._experimental_make_tensor_descriptor(
+            b3_desc = tl.make_tensor_descriptor(
                 b3_ptr,
                 shape=[N, K],
                 strides=[stride_bn, stride_bk],
                 block_shape=[BLOCK_N, BLOCK_K],
             )
-            b4_desc = tl._experimental_make_tensor_descriptor(
+            b4_desc = tl.make_tensor_descriptor(
                 b4_ptr,
                 shape=[N, K],
                 strides=[stride_bn, stride_bk],
                 block_shape=[BLOCK_N, BLOCK_K],
             )
-            b5_desc = tl._experimental_make_tensor_descriptor(
+            b5_desc = tl.make_tensor_descriptor(
                 b5_ptr,
                 shape=[N, K],
                 strides=[stride_bn, stride_bk],
@@ -625,25 +558,8 @@ def two_mm(A, left_proj, right_proj, left_gate, right_gate, out_gate, mask):
     C_strides = C1.stride()  # (stride_0, stride_1, stride_2, stride_3)
     D_strides = D.stride()   # (stride_0, stride_1, stride_2, stride_3)
 
-    # Use optimal configuration for B200/H100 or fallback to autotuning for other GPUs
-    if torch.cuda.get_device_capability()[0] == 10:
-        # Get optimal configuration for B200
-        BLOCK_M, BLOCK_N, BLOCK_K, num_stages, num_warps = (two_mm_kernel_configs_wrapper())(B, seq_len, K)
-        grid_size = min(NUM_SMS, triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N))
-
-        two_mm_kernel_wrapper()[(grid_size,)](
-            A_2d, left_proj, right_proj, left_gate, right_gate, out_gate,
-            C1, C2, D, mask,
-            M, N, K,
-            *A_strides,  # 4D strides for A
-            left_proj.stride(1), left_proj.stride(0),  # B matrices [N, K] shape strides
-            *C_strides,  # 4D strides for C
-            seq_len,
-            *D_strides,  # 4D strides for D
-            BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, GROUP_SIZE_M=8, NUM_SMS=NUM_SMS,
-            num_stages=num_stages, num_warps=num_warps
-        )
-    elif torch.cuda.get_device_capability()[0] == 9:
+    # Use optimal configuration for H100 or fallback to autotuning for other GPUs
+    if torch.cuda.get_device_capability()[0] == 9:
         # Get optimal configuration for H100
         BLOCK_M, BLOCK_N, BLOCK_K, num_stages, num_warps = (two_mm_kernel_configs_wrapper())(B, seq_len, K)
         grid_size = min(NUM_SMS, triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N))
@@ -903,6 +819,9 @@ def kernel_global(data: input_t) -> output_t:
             - weights: Dictionary containing model weights
             - config: Dictionary containing model configuration parameters
     """
+    if torch.version.hip is not None:
+        return kernel_mi300(data)
+
     input_tensor, mask, weights, config = data
 
     left_proj_weight = weights["left_proj.weight"].to(torch.float16)
