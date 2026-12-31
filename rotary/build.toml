@@ -5,6 +5,7 @@ edition = 6
 license = "BSD-3-Clause"
 backends = [
     "cuda",
+    "rocm",
     "xpu",
     "cpu",
 ]
@@ -38,6 +39,29 @@ src = [
 language = "cpp-cuda"
 depends = ["torch"]
 src = ["rotary/rotary_cuda.cu"]
+
+[kernel.rotary_rocm]
+language = "cpp-rocm"
+depends = ["torch"]
+rocm-archs = [
+    "gfx906",
+    "gfx908",
+    "gfx90a",
+    "gfx940",
+    "gfx941",
+    "gfx942",
+    "gfx950",
+    "gfx1030",
+    "gfx1100",
+    "gfx1101",
+    "gfx1102",
+    "gfx1103",
+    "gfx1150",
+    "gfx1151",
+    "gfx1200",
+    "gfx1201",
+]
+src = ["rotary-rocm/rotary_rocm.cu"]
 
 [kernel.rotary_cpu_avx512]
 language = "cpp-cpu"

@@ -2,7 +2,7 @@
 
 #if defined(CUDA_KERNEL)
 #include <c10/cuda/CUDAGuard.h>
-#elif defined(XPU_KERNEL)
+#elif defined(ROCM_KERNEL) || defined(XPU_KERNEL)
 #include <c10/core/DeviceGuard.h>
 #endif
 
@@ -35,7 +35,7 @@ void apply_rotary(torch::Tensor const &x1, torch::Tensor const &x2,
 #if defined(CUDA_KERNEL)
     // Otherwise the kernel will be launched from cuda:0 device
     at::cuda::CUDAGuard device_guard{x1.device()};
-#elif defined(XPU_KERNEL)
+#elif defined(ROCM_KERNEL) || defined(XPU_KERNEL)
     c10::DeviceGuard device_guard{x1.device()};
 #endif
     _apply_rotary(x1, x2, cos, sin, out1, out2, conj);
@@ -44,7 +44,7 @@ void apply_rotary(torch::Tensor const &x1, torch::Tensor const &x2,
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.def("apply_rotary(Tensor x1, Tensor x2, Tensor cos, Tensor sin,"
           "Tensor! out1, Tensor! out2, bool conj) -> ()");
-#if defined(CUDA_KERNEL)
+#if defined(CUDA_KERNEL) || defined(ROCM_KERNEL)
     ops.impl("apply_rotary", torch::kCUDA, &apply_rotary);
 #elif defined(XPU_KERNEL)
     ops.impl("apply_rotary", torch::kXPU, &apply_rotary);
